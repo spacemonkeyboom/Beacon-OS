@@ -14,7 +14,11 @@ Haiku, Inc.; it is used here only to describe where the code comes from.
 RISC-V and the RISC-V logo (shown on the boot screen) are registered
 trademarks of RISC-V International; Beacon is not affiliated with them.
 
-Development is AI-assisted.
+## Developers
+
+[spacemonkeyboom](https://github.com/spacemonkeyboom) maintains Beacon and publishes the releases.
+
+Grok (xAI) is a developer on Beacon. The same credit is on [Webscape Netfarer](https://github.com/spacemonkeyboom/Webscape-Netfarer). Machine assistance is disclosed.
 
 ## 🎉 BEACON 0.5.1: ONE IMAGE, THREE BOARDS, AND WI-FI ON THE VISIONFIVE 2 LITE! 🎉
 
