@@ -905,3 +905,13 @@ guard the CPUID block with `#if defined(__x86_64__) || defined(__i386__)`.
 Other architectures still get the core count and frequency from
 `get_cpu_info()`. The patch is in the Netfarer repository
 (`firefox/patches/beacon-firefox-160.0.1-riscv64.patch`).
+
+## Netfarer 160 on the Orange Pi RV: JIT reservation hint, then the window on HDMI
+
+*2026-11-30. Confirmed on the board's HDMI display. The running binary uses mmapfix.so. The source fix is not rebuilt.*
+
+`./netfarer --version` prints `Beacon Project Netfarer 160.0.1`. `run.sh shot` fails immediately: headless mode is not supported on this platform. `run.sh gui` died with SIGILL in `nsXPConnect::InitJSContext`. That instruction is SpiderMonkey's crash trap. `gMozCrashReason` was `js::jit::InitializeJit() failed`.
+
+`InitProcessExecutableMemory` reserves about 2 GiB with a 46-bit mmap hint. Haiku on this Sv39 board returns EFAULT for a hint at or above `0x8000000000` instead of ignoring it. A null hint of the same size succeeds. The board has 8 GiB RAM.
+
+Workaround on the board, not a rebuild: `~/nf/mmapfix.so` retries a failed non-MAP_FIXED mmap with a null hint. `~/nf/run.sh` sets `LD_PRELOAD` to it. With that loaded, the parent and content processes stayed up. The HDMI screenshot shows the window titled "YouTube — Webscape Netfarer" with `www.youtube.com` in the address bar. The page skeleton is up and the status line says it is transferring fonts; the video images were still gray placeholders. Screenshot: `docs/beacon/screenshots/beacon-netfarer-2026-11-30.png`. The source change for the next build is in `js/src/jit/ProcessExecutableMemory.cpp`: on Haiku, `ComputeRandomAllocationAddress` returns nullptr, same as OpenBSD.

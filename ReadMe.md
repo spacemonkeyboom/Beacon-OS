@@ -48,8 +48,15 @@ This is the first step toward **Firefox on RISC-V Beacon**. See
 
 Beacon's own browser, **Webscape Netfarer**, is a Firefox-based fork with a classic interface and an
 animated W emblem. It lives in its own repository so other distributions can use it too:
-[spacemonkeyboom/Webscape-Netfarer](https://github.com/spacemonkeyboom/Webscape-Netfarer). Early work: the
-riscv64 build is compiling now.
+[spacemonkeyboom/Webscape-Netfarer](https://github.com/spacemonkeyboom/Webscape-Netfarer).
+
+On November 30, 2026 it opened on the Orange Pi RV's HDMI display and loaded YouTube.
+The page skeleton is up. Video images were still placeholders while fonts were transferring.
+The running build needs a small mmap workaround; the fix is in the Netfarer patch for the next build.
+
+<p align="center">
+  <img src="docs/beacon/screenshots/beacon-netfarer-2026-11-30.png" alt="Webscape Netfarer on an Orange Pi RV HDMI display, showing the YouTube front page skeleton" width="860">
+</p>
 
 ## Screenshots
 
