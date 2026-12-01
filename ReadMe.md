@@ -60,12 +60,12 @@ The running build needs a small mmap workaround; the fix is in the Netfarer patc
 
 ## Screenshots
 
-Beacon on an Orange Pi RV, November 26, 2026: WebPositive on Wikipedia, Terminal,
-ActivityMonitor with all four cores busy, and About Beacon, over wallpaper 6
-(AI-generated with Grok). Captured on the board itself:
+Beacon on an Orange Pi RV, November 30, 2026: WebPositive on the Haiku site,
+ActivityMonitor with all four cores, and About Beacon, over the mountain-lake
+wallpaper. Captured on the board itself:
 
 <p align="center">
-  <img src="docs/beacon/screenshots/beacon-orangepi-rv-2026-11-26.jpg" alt="Beacon on an Orange Pi RV: WebPositive showing the RISC-V article on Wikipedia, Terminal, ActivityMonitor and About Beacon over a photographic wallpaper" width="860">
+  <img src="docs/beacon/screenshots/beacon-orangepi-rv-2026-11-30.jpg" alt="Beacon on an Orange Pi RV: WebPositive showing the Haiku site, ActivityMonitor with all four cores, and About Beacon over a mountain lake" width="860">
 </p>
 
 Beacon 0.4 running WebPositive on an Orange Pi RV (8 GB), captured on the board itself:
