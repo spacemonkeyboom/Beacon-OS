@@ -1572,11 +1572,10 @@ AboutView::_CreateCreditsView()
 		fCreditsView->InsertHyperText("X512",
 			new URLAction("https://github.com/X547"));
 		fCreditsView->SetFontAndColor(be_plain_font, B_FONT_ALL, &fTextColor);
-		fCreditsView->Insert(" has done more for BeOS than anybody since "
-			"BeIA fell in 2001. We stand on his shoulders. He brought Haiku "
-			"up on RISC-V, wrote the Wayland server, and wrote Nebula, the "
-			"NVIDIA driver for Turing and newer, including hardware video "
-			"decode. That work is his. Beacon follows it.\n\n");
+		fCreditsView->Insert(" brought Haiku up on RISC-V, wrote the Wayland "
+			"server, and wrote Nebula, the NVIDIA driver for Turing and "
+			"newer, including hardware video decode. He brought NVIDIA "
+			"acceleration up on the Milk-V Titan.\n\n");
 	}
 
 	// Haiku copyright (Beacon is based on Haiku)
