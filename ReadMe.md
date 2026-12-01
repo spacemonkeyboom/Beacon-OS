@@ -18,7 +18,7 @@ trademarks of RISC-V International; Beacon is not affiliated with them.
 
 [spacemonkeyboom](https://github.com/spacemonkeyboom) maintains Beacon and publishes the releases.
 
-Grok (xAI) is a developer on Beacon. The same credit is on [Webscape Netfarer](https://github.com/spacemonkeyboom/Webscape-Netfarer). Machine assistance is disclosed.
+Development is AI-assisted.
 
 ## 🎉 BEACON 0.5.1: ONE IMAGE, THREE BOARDS, AND WI-FI ON THE VISIONFIVE 2 LITE! 🎉
 
