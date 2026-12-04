@@ -36,7 +36,18 @@ Development is AI-assisted.
 Full list, and exactly what was and was not tested on hardware:
 [RELEASE-NOTES-0.5.2.md](docs/beacon/RELEASE-NOTES-0.5.2.md).
 Webscape Netfarer is a separate download; WebPositive stays the built-in
-browser.
+browser. **Netfarer 0.2 plays YouTube on the Orange Pi RV** with this driver:
+[Webscape-Netfarer releases](https://github.com/spacemonkeyboom/Webscape-Netfarer/releases).
+
+<p align="center">
+  <img src="docs/beacon/screenshots/0.5.2/netfarer-youtube-action-retro-1.jpg" alt="Netfarer 0.2 playing Action Retro on YouTube on Beacon, Orange Pi RV, hardware H.264" width="860">
+</p>
+<p align="center">
+  <img src="docs/beacon/screenshots/0.5.2/tracker-about-cyberpunk.jpg" alt="Tracker and About Beacon on a cyberpunk wallpaper" width="420">
+  <img src="docs/beacon/screenshots/0.5.2/netfarer-promo-4.jpg" alt="The Beacon promo video playing in Netfarer" width="420">
+</p>
+
+More screenshots: [docs/beacon/screenshots/0.5.2](docs/beacon/screenshots/0.5.2/).
 
 | Board | Status |
 |---|---|
