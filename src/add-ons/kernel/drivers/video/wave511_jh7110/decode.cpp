@@ -465,6 +465,30 @@ struct dma_area {
 };
 
 
+// Every DMA area this driver holds, for the syslog (2026-12-04: a board
+// that had run many streams refused new ones with B_NO_MEMORY; these lines
+// tell a leak, where the driver still holds areas, from physical memory too
+// fragmented for one contiguous run below 4 GiB).
+static int64 sDmaBytes;
+static int32 sDmaAreas;
+
+
+static void
+dma_log_failure(const char* name, size_t size, status_t status)
+{
+	system_info info;
+	uint64 freeKiB = 0;
+	if (get_system_info(&info) == B_OK)
+		freeKiB = (uint64)(info.max_pages - info.used_pages) * B_PAGE_SIZE
+			/ 1024;
+	ERROR("dma: %s: %" B_PRIuSIZE " KiB contiguous below 4 GiB failed: %s "
+		"(driver holds %" B_PRId64 " KiB in %" B_PRId32 " areas; free "
+		"memory %" B_PRIu64 " KiB, maybe fragmented)\n", name, size / 1024,
+		strerror(status), atomic_get64(&sDmaBytes) / 1024,
+		atomic_get(&sDmaAreas), freeKiB);
+}
+
+
 static status_t
 dma_create(dma_area& a, const char* name, size_t size)
 {
@@ -474,8 +498,10 @@ dma_create(dma_area& a, const char* name, size_t size)
 	// hook does not change the page, so coherence is by Flush64 only.
 	a.id = create_area(name, &virt, B_ANY_KERNEL_ADDRESS, size,
 		B_32_BIT_CONTIGUOUS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
-	if (a.id < 0)
+	if (a.id < 0) {
+		dma_log_failure(name, size, a.id);
 		return a.id;
+	}
 
 	physical_entry entry;
 	status_t status = get_memory_map(virt, size, &entry, 1);
@@ -490,6 +516,8 @@ dma_create(dma_area& a, const char* name, size_t size)
 	a.phys = entry.address;
 	a.size = size;
 	a.used = 0;
+	atomic_add64(&sDmaBytes, (int64)size);
+	atomic_add(&sDmaAreas, 1);
 	return B_OK;
 }
 
@@ -509,9 +537,13 @@ dma_take(dma_area& a, size_t size)
 static void
 dma_delete(dma_area& a)
 {
-	if (a.id >= 0)
+	if (a.id >= 0) {
 		delete_area(a.id);
+		atomic_add64(&sDmaBytes, -(int64)a.size);
+		atomic_add(&sDmaAreas, -1);
+	}
 	a.id = -1;
+	a.size = 0;
 }
 
 
@@ -1925,8 +1957,14 @@ out:
 	req->fail_reason = s.failReason;
 
 	if (keepDma) {
+		// The VPU may still own them. Until 2026-12-04 the decoder was
+		// released anyway (sDecodeBusy cleared below), so every timed-out
+		// test leaked these areas (~25-100 MiB contiguous) and the next
+		// stream could fail with B_NO_MEMORY. Now the decoder stays busy
+		// until reboot, as a wedged stream does.
 		ERROR("keeping DMA areas %" B_PRId32 " and %" B_PRId32
-			" (VPU may still own them)\n", a.id, b.id);
+			" (VPU may still own them); decoder busy until reboot\n",
+			a.id, b.id);
 	} else {
 		dma_delete(a);
 		dma_delete(b);
@@ -1940,7 +1978,8 @@ out:
 		ERROR("decode test failed at stage %" B_PRIu32 ": %s (reason %#"
 			B_PRIx32 ")\n", req->stage, strerror(status), s.failReason);
 	}
-	atomic_set(&sDecodeBusy, 0);
+	if (!keepDma)
+		atomic_set(&sDecodeBusy, 0);
 	return status;
 }
 
@@ -1986,7 +2025,8 @@ struct stream_state {
 	session				s;
 	area_id				regsArea;
 	dma_area			a;			// ring + work buffer
-	dma_area			b;			// task buffer + frame buffers
+	dma_area			b;			// task buffer
+	dma_area			fb[kMaxFbs];	// one area per frame buffer
 	bs_ring				ring;
 	bool				instanceOpen;
 	bool				keepDma;
@@ -2045,6 +2085,22 @@ stream_init_state(stream_state& st)
 	st.s.flush.area = -1;
 	st.a.id = -1;
 	st.b.id = -1;
+	for (uint32 i = 0; i < kMaxFbs; i++)
+		st.fb[i].id = -1;
+}
+
+
+// Task buffer and frame buffers. Separate areas since 2026-12-04: one area
+// for everything needed a single physically contiguous run of task (~23
+// MiB) + all frames (~7 MiB each at 1080p), about 94 MiB at 1080p, which a
+// board with fragmented memory could not find below 4 GiB (B_NO_MEMORY at
+// "sequence"). Now the largest run is the task buffer.
+static void
+stream_free_frames(stream_state& st)
+{
+	dma_delete(st.b);
+	for (uint32 i = 0; i < kMaxFbs; i++)
+		dma_delete(st.fb[i]);
 }
 
 
@@ -2243,13 +2299,13 @@ stream_teardown(stream_state& st)
 		// The firmware may still DMA into the areas and still hold
 		// instance 0: keep both and keep the VPU marked busy until the
 		// next boot.
-		ERROR("stream: keeping DMA areas %" B_PRId32 " and %" B_PRId32
-			" and the VPU busy until reboot (instance may still run)\n",
-			st.a.id, st.b.id);
+		ERROR("stream: keeping DMA areas (%" B_PRId64 " KiB) and the VPU "
+			"busy until reboot (instance may still run)\n",
+			atomic_get64(&sDmaBytes) / 1024);
 		st.wedged = true;
 	} else {
 		dma_delete(st.a);
-		dma_delete(st.b);
+		stream_free_frames(st);
 	}
 	if (st.s.flush.area >= 0)
 		delete_area(st.s.flush.area);
@@ -2258,6 +2314,9 @@ stream_teardown(stream_state& st)
 	if (!st.wedged)
 		atomic_set(&sDecodeBusy, 0);
 	stream_init_state(st);
+	// Should read 0 KiB in 0 areas after every stream unless wedged.
+	INFO("stream: closed; driver DMA %" B_PRId64 " KiB in %" B_PRId32
+		" areas\n", atomic_get64(&sDmaBytes) / 1024, atomic_get(&sDmaAreas));
 }
 
 
@@ -2344,8 +2403,10 @@ stream_open(stream_state& st, const wave511_stream_open& req)
 	if (status != B_OK)
 		goto fail;
 	INFO("stream: instance open, ring %" B_PRIu32 " KiB, queue %" B_PRIu32
-		" frames, max %" B_PRIu32 "x%" B_PRIu32 "\n", st.ringBytes / 1024,
-		st.queueMax, st.maxW, st.maxH);
+		" frames, max %" B_PRIu32 "x%" B_PRIu32 "; driver DMA %" B_PRId64
+		" KiB in %" B_PRId32 " areas\n", st.ringBytes / 1024, st.queueMax,
+		st.maxW, st.maxH, atomic_get64(&sDmaBytes) / 1024,
+		atomic_get(&sDmaAreas));
 	return B_OK;
 
 fail:
@@ -2481,43 +2542,49 @@ stream_seq_result(stream_state& st)
 	size_t perFrame = align_up((uint32)(cLuma + cChroma), 4096)
 		+ align_up((uint32)(st.lLuma + 2 * st.lChroma), 4096)
 		+ mvSize + fbcYSize + fbcCSize + 4 * 4096;
-	status = dma_create(st.b, "wave511 stream frames",
-		align_up((uint32)taskSize, 4096) + perFrame * st.fbCount);
+	// a sequence change re-runs this: never overwrite live areas
+	stream_free_frames(st);
+	status = dma_create(st.b, "wave511 stream task", taskSize);
 	if (status != B_OK)
 		return status;
-	size_t taskOff = dma_take(st.b, taskSize);
+	memset(st.b.virt, 0, st.b.size);
+	flush_phys(s.flush, st.b.phys, st.b.size);
 	for (uint32 i = 0; i < st.fbCount; i++) {
-		size_t c = dma_take(st.b, cLuma + cChroma);
-		size_t l = dma_take(st.b, st.lLuma + 2 * st.lChroma);
-		size_t mv = dma_take(st.b, mvSize);
-		size_t fy = dma_take(st.b, fbcYSize);
-		size_t fc = dma_take(st.b, fbcCSize);
-		if (taskOff == (size_t)-1 || c == (size_t)-1 || l == (size_t)-1
-			|| mv == (size_t)-1 || fy == (size_t)-1 || fc == (size_t)-1)
+		dma_area& a = st.fb[i];
+		status = dma_create(a, "wave511 stream frame", perFrame);
+		if (status != B_OK)
+			return status;
+		size_t c = dma_take(a, cLuma + cChroma);
+		size_t l = dma_take(a, st.lLuma + 2 * st.lChroma);
+		size_t mv = dma_take(a, mvSize);
+		size_t fy = dma_take(a, fbcYSize);
+		size_t fc = dma_take(a, fbcCSize);
+		if (c == (size_t)-1 || l == (size_t)-1 || mv == (size_t)-1
+			|| fy == (size_t)-1 || fc == (size_t)-1)
 			return B_NO_MEMORY;
-		st.compressed[i].y = (uint32)(st.b.phys + c);
-		st.compressed[i].cb = (uint32)(st.b.phys + c + cLuma);
+		st.compressed[i].y = (uint32)(a.phys + c);
+		st.compressed[i].cb = (uint32)(a.phys + c + cLuma);
 		st.compressed[i].cr = 0;
-		st.compressed[i].fbcY = (uint32)(st.b.phys + fy);
-		st.compressed[i].fbcC = (uint32)(st.b.phys + fc);
-		st.compressed[i].mv = (uint32)(st.b.phys + mv);
+		st.compressed[i].fbcY = (uint32)(a.phys + fy);
+		st.compressed[i].fbcC = (uint32)(a.phys + fc);
+		st.compressed[i].mv = (uint32)(a.phys + mv);
 		// Linear display buffer: planar 4:2:0 (COMMON_PIC_INFO
 		// cbcr_interleave 0, nv21 0): Y, then Cb, then Cr, each chroma
 		// plane stride / 2 wide and linearH / 2 high.
-		st.linear[i].y = (uint32)(st.b.phys + l);
-		st.linear[i].cb = (uint32)(st.b.phys + l + st.lLuma);
-		st.linear[i].cr = (uint32)(st.b.phys + l + st.lLuma + st.lChroma);
+		st.linear[i].y = (uint32)(a.phys + l);
+		st.linear[i].cb = (uint32)(a.phys + l + st.lLuma);
+		st.linear[i].cr = (uint32)(a.phys + l + st.lLuma + st.lChroma);
 		st.linear[i].fbcY = st.linear[i].fbcC = st.linear[i].mv = 0;
 		st.linearOffset[i] = l;
+		memset(a.virt, 0, a.size);
+		flush_phys(s.flush, a.phys, a.size);
 	}
-	memset(st.b.virt, 0, st.b.size);
-	flush_phys(s.flush, st.b.phys, st.b.size);
 
 	uint32 picSize = (st.picW << 16) | st.picH;
 	status = register_frames(s, st.linear, st.fbCount, true, picSize,
 		st.stride);
 	if (status == B_OK) {
-		wr(s.regs, W5_CMD_SET_FB_ADDR_TASK_BUF, (uint32)(st.b.phys + taskOff));
+		wr(s.regs, W5_CMD_SET_FB_ADDR_TASK_BUF, (uint32)st.b.phys);
 		wr(s.regs, W5_CMD_SET_FB_TASK_BUF_SIZE, (uint32)taskSize);
 		status = register_frames(s, st.compressed, st.fbCount, false,
 			picSize, st.stride);
@@ -2527,8 +2594,11 @@ stream_seq_result(stream_state& st)
 	INFO("stream: %" B_PRIu32 "x%" B_PRIu32 " crop l%" B_PRIu32 " r%"
 		B_PRIu32 " t%" B_PRIu32 " b%" B_PRIu32 ", profile %" B_PRIu32
 		", min fb %" B_PRIu32 ", %" B_PRIu32 " buffers, task %" B_PRIuSIZE
-		" bytes\n", st.picW, st.picH, st.cropL, st.cropR, st.cropT, st.cropB,
-		st.profile, st.minFb, st.fbCount, taskSize);
+		" bytes, %" B_PRIuSIZE " KiB per frame; driver DMA %" B_PRId64
+		" KiB in %" B_PRId32 " areas\n", st.picW, st.picH, st.cropL,
+		st.cropR, st.cropT, st.cropB, st.profile, st.minFb, st.fbCount,
+		taskSize, perFrame / 1024, atomic_get64(&sDmaBytes) / 1024,
+		atomic_get(&sDmaAreas));
 	st.phase = WAVE511_PHASE_READY;
 	return B_OK;
 }
@@ -2810,7 +2880,7 @@ stream_flush(stream_state& st)
 		stream_destroy_instance(st);
 		if (st.keepDma)
 			return stream_fail(st, B_TIMED_OUT, "flush destroy");
-		dma_delete(st.b);
+		stream_free_frames(st);
 		st.fbCount = 0;
 		st.clearMask = 0;
 		st.seqChanged = false;
@@ -2872,7 +2942,7 @@ stream_copy_out(stream_state& st, uint32 index, uint32 format,
 	}
 	bigtime_t flushed = system_time();
 
-	const uint8* base = st.b.virt + st.linearOffset[index];
+	const uint8* base = st.fb[index].virt + st.linearOffset[index];
 	const uint8* y = base + yOff;
 	const uint8* cb = base + (fb.cb - fb.y) + cOff;
 	const uint8* cr = base + (fb.cr - fb.y) + cOff;

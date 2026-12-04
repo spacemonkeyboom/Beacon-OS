@@ -1,0 +1,19 @@
+SubDir HAIKU_TOP src add-ons media plugins wave511_h264 ;
+
+# Beacon: H.264 on the JH7110 Wave511 (MIT). See README.md.
+
+UsePrivateHeaders media ;
+SubDirHdrs $(HAIKU_TOP) src add-ons kernel drivers video wave511_jh7110 ;
+
+local architectureObject ;
+for architectureObject in [ MultiArchSubDirSetup ] {
+	on $(architectureObject) {
+		Addon [ MultiArchDefaultGristFiles wave511_h264 ] :
+			Wave511Plugin.cpp
+			Wave511Decoder.cpp
+			Mp4Reader.cpp
+			YuvConvert.cpp
+			: be media [ TargetLibsupc++ ]
+		;
+	}
+}

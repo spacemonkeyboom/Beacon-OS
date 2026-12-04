@@ -7,3 +7,4 @@ SubInclude HAIKU_TOP src add-ons media plugins dvd_streamer ;
 SubInclude HAIKU_TOP src add-ons media plugins http_streamer ;
 SubInclude HAIKU_TOP src add-ons media plugins raw_decoder ;
 SubInclude HAIKU_TOP src add-ons media plugins rtsp_streamer ;
+SubInclude HAIKU_TOP src add-ons media plugins wave511_h264 ;
