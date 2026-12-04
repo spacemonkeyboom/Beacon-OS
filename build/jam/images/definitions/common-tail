@@ -115,6 +115,8 @@ AddVariableToScript $(script) : installDir : $(HAIKU_INSTALL_DIR) ;
 #AddVariableToScript $(script) : isImage : 1 ;
 AddVariableToScript $(script) : imageSize : $(HAIKU_IMAGE_SIZE) ;
 AddVariableToScript $(script) : imageLabel : $(HAIKU_IMAGE_LABEL) ;
+# Beacon: room for the boot volume to grow in place (MiB), FILL-CARD.md
+AddVariableToScript $(script) : imageGrowReserve : $(HAIKU_IMAGE_GROW_RESERVE) ;
 AddVariableToScript $(script) : addBuildCompatibilityLibDir
 	: "export $(HOST_ADD_BUILD_COMPATIBILITY_LIB_DIR)" ;
 AddVariableToScript $(script) : dontClearImage : $(HAIKU_DONT_CLEAR_IMAGE) ;

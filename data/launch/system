@@ -61,6 +61,16 @@ service x-vnd.Haiku-power_daemon {
 	legacy
 }
 
+# Beacon: grow the boot partition to fill the SD card, until it does
+# (docs/beacon/FILL-CARD.md). The tool logs to
+# /boot/system/var/log/beacon_growfs.log and never blocks the boot.
+job x-vnd.Beacon-fill-card {
+	launch /system/bin/beacon_growfs --first-boot
+	if {
+		not file_exists /boot/system/settings/beacon/fill-card.done
+	}
+}
+
 job x-vnd.Haiku-cddb_lookup {
 	launch /system/bin/cddb_lookup
 	no_safemode

@@ -186,6 +186,10 @@ struct bwfm_softc {
 	uint32_t		 sc_if_events;		/* Beacon: IF events this window */
 	uint64_t		 sc_if_window;		/* Beacon: window start (us) */
 	uint32_t		 sc_failed_scans;	/* Beacon: SCAN -> INIT in a row */
+	/* Beacon: state gate, see bwfm_state_lock() in bwfm.c */
+	volatile int		 sc_state_busy;
+	int32_t			 sc_state_owner;	/* thread_id of the holder */
+	int			 sc_state_depth;
 	int			 sc_tx_timer;
 
 	int			 sc_scan_ver;
@@ -218,6 +222,10 @@ struct bwfm_softc {
 
 void bwfm_attach(struct bwfm_softc *);
 void bwfm_link_watchdog(struct bwfm_softc *);	/* Beacon */
+#ifdef __HAIKU__
+void bwfm_state_lock(struct bwfm_softc *);	/* Beacon */
+void bwfm_state_unlock(struct bwfm_softc *);	/* Beacon */
+#endif
 #ifdef __HAIKU__
 void bwfm_attachhook(struct bwfm_softc *);
 #else

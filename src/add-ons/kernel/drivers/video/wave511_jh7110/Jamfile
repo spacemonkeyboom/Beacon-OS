@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MIT
+# Copyright 2026, The Beacon Project.
+
+SubDir HAIKU_TOP src add-ons kernel drivers video wave511_jh7110 ;
+
+# StarFive JH7110 Wave511 decoder: attach, power/clocks, chagall.bin load,
+# and the H.264 decode proof ioctl. decode.cpp and the firmware.cpp init
+# registers follow Chips&Media wave5 under its BSD-3-Clause option.
+# See THIRD_PARTY.md, docs/beacon/VIDEO.md and docs/beacon/WAVE511-DECODE.md.
+
+SubDirC++Flags -fno-rtti ;
+
+UsePrivateKernelHeaders ;
+
+KernelAddon wave511_jh7110 :
+	kernel_interface.cpp
+	syscrg.cpp
+	firmware.cpp
+	decode.cpp
+;

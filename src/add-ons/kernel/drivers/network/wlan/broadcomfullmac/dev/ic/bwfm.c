@@ -872,6 +872,66 @@ bwfm_update_nodes(struct bwfm_softc *sc)
 	}
 }
 
+#ifdef __HAIKU__
+/*
+ * Beacon: state gate. Every firmware command sleeps for its reply in
+ * bwfm_proto_bcdc_txctl() with tsleep(), and on Haiku tsleep() drops Giant.
+ * OpenBSD's net80211 and bwfm assume the kernel lock is held across a whole
+ * state change, so an ioctl (net_server or wpa_supplicant: join, leave,
+ * new password = several ENETRESETs, each a bwfm_stop() + bwfm_init()) and
+ * the event task (LINK down -> rescan, scan done -> join) ran interleaved at
+ * every command: one thread freed all nodes and set INIT while the other was
+ * half-way through SCAN or AUTH and finished it afterwards on the freed
+ * state, and two control requests were outstanding at once (the BCDC
+ * protocol allows one; Linux serialises them with a mutex). A failed WPA
+ * join is the busiest case: the AP drops us, the supplicant leaves and
+ * joins again while the task rescans.
+ *
+ * The gate makes the ioctl path, the event/command task, the link watchdog
+ * and the bus driver's chip restart run one at a time. It is a sleeping
+ * flag under Giant (not a mutex held across the sleep), recursive for the
+ * owner. The SDIO bus thread never takes it: it must keep reading replies.
+ */
+void
+bwfm_state_lock(struct bwfm_softc *sc)
+{
+	int32_t self = find_thread(NULL);
+	int giant = mtx_owned(&Giant);
+
+	if (!giant)
+		mtx_lock(&Giant);
+	if (sc->sc_state_busy && sc->sc_state_owner == self) {
+		sc->sc_state_depth++;
+	} else {
+		while (sc->sc_state_busy)
+			tsleep_nsec(&sc->sc_state_busy, PWAIT, "bwfmgate",
+			    MSEC_TO_NSEC(100));
+		sc->sc_state_busy = 1;
+		sc->sc_state_owner = self;
+		sc->sc_state_depth = 1;
+	}
+	if (!giant)
+		mtx_unlock(&Giant);
+}
+
+void
+bwfm_state_unlock(struct bwfm_softc *sc)
+{
+	int giant = mtx_owned(&Giant);
+
+	if (!giant)
+		mtx_lock(&Giant);
+	if (sc->sc_state_busy && --sc->sc_state_depth <= 0) {
+		sc->sc_state_depth = 0;
+		sc->sc_state_owner = -1;
+		sc->sc_state_busy = 0;
+		wakeup(&sc->sc_state_busy);
+	}
+	if (!giant)
+		mtx_unlock(&Giant);
+}
+#endif
+
 int
 bwfm_ioctl(struct ifnet *ifp, u_long cmd, caddr_t data)
 {
@@ -880,6 +940,9 @@ bwfm_ioctl(struct ifnet *ifp, u_long cmd, caddr_t data)
 	struct ifreq *ifr;
 	int s, error = 0;
 
+#ifdef __HAIKU__
+	bwfm_state_lock(sc);
+#endif
 	s = splnet();
 	switch (cmd) {
 	case SIOCSIFADDR:
@@ -928,6 +991,9 @@ bwfm_ioctl(struct ifnet *ifp, u_long cmd, caddr_t data)
 		error = 0;
 	}
 	splx(s);
+#ifdef __HAIKU__
+	bwfm_state_unlock(sc);
+#endif
 	return error;
 }
 
@@ -2690,6 +2756,16 @@ bwfm_rx_event(struct bwfm_softc *sc, struct mbuf *m)
 	struct bwfm_event *e = mtod(m, void *);
 
 	s = splnet();
+#ifdef __HAIKU__
+	/* Beacon: this runs on the SDIO bus thread. While another thread is
+	 * in the middle of a state change (asleep in a firmware command, see
+	 * bwfm_state_lock()), don't change state under it: queue the event,
+	 * bwfm_rx_event_cb() handles AUTH/ASSOC success as well. */
+	if (sc->sc_state_busy &&
+	    (ntohl(e->msg.event_type) == BWFM_E_AUTH ||
+	    ntohl(e->msg.event_type) == BWFM_E_ASSOC))
+		goto enqueue;
+#endif
 	switch (ntohl(e->msg.event_type)) {
 	case BWFM_E_AUTH:
 		if (ntohl(e->msg.status) == BWFM_E_STATUS_SUCCESS &&
@@ -2790,6 +2866,12 @@ bwfm_rx_event_cb(struct bwfm_softc *sc, struct mbuf *m)
 			break;
 		}
 		if (ntohl(e->msg.status) == BWFM_E_STATUS_SUCCESS) {
+#ifdef __HAIKU__
+			/* Beacon: the chip finished a scan, so it is not wedged;
+			 * resets after it (a join, a new password) are not
+			 * "aborted scans" (see bwfm_newstate()). */
+			sc->sc_failed_scans = 0;
+#endif
 			ieee80211_end_scan(ifp);
 			break;
 		}
@@ -2853,11 +2935,27 @@ bwfm_rx_event_cb(struct bwfm_softc *sc, struct mbuf *m)
 		break;
 	}
 	case BWFM_E_AUTH:
+#ifdef __HAIKU__
+		/* Beacon: success queued by bwfm_rx_event() (state change was
+		 * in progress, or AUTH was not yet set when it arrived). */
+		if (ntohl(e->msg.status) == BWFM_E_STATUS_SUCCESS &&
+		    ic->ic_state == IEEE80211_S_AUTH) {
+			ieee80211_new_state(ic, IEEE80211_S_ASSOC, -1);
+			break;
+		}
+#endif
 		if (ntohl(e->msg.status) != BWFM_E_STATUS_SUCCESS &&
 		    ic->ic_state == IEEE80211_S_AUTH)
 			ieee80211_begin_scan(ifp);
 		break;
 	case BWFM_E_ASSOC:
+#ifdef __HAIKU__
+		if (ntohl(e->msg.status) == BWFM_E_STATUS_SUCCESS &&
+		    ic->ic_state == IEEE80211_S_ASSOC) {
+			ieee80211_new_state(ic, IEEE80211_S_RUN, -1);
+			break;
+		}
+#endif
 		if (ntohl(e->msg.status) != BWFM_E_STATUS_SUCCESS &&
 		    ic->ic_state == IEEE80211_S_ASSOC)
 			ieee80211_begin_scan(ifp);
@@ -2974,6 +3072,7 @@ bwfm_watchdog_task(void *arg)
 	struct ifnet *ifp = &ic->ic_if;
 	int s;
 
+	bwfm_state_lock(sc);
 	s = splnet();
 	if (ic->ic_state == IEEE80211_S_RUN) {
 		printf("%s: link watchdog: nothing received for a long time, "
@@ -2981,6 +3080,7 @@ bwfm_watchdog_task(void *arg)
 		ieee80211_begin_scan(ifp);
 	}
 	splx(s);
+	bwfm_state_unlock(sc);
 }
 
 void
@@ -2992,6 +3092,9 @@ bwfm_task(void *arg)
 	struct mbuf *m;
 	int s;
 
+#ifdef __HAIKU__
+	bwfm_state_lock(sc);
+#endif
 	s = splnet();
 	while (ring->next != ring->cur) {
 		cmd = &ring->cmd[ring->next];
@@ -3010,6 +3113,9 @@ bwfm_task(void *arg)
 		s = splnet();
 	}
 	splx(s);
+#ifdef __HAIKU__
+	bwfm_state_unlock(sc);
+#endif
 }
 
 void

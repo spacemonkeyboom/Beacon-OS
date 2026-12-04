@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT
+# Copyright 2026, The Beacon Project.
+
+SubDir HAIKU_TOP src add-ons kernel drivers graphics dc8200_overlay ;
+
+# Stage-1 test driver for the JH7110 DC8200 overlay plane 0
+# (publishes misc/dc8200_overlay). dc8200_overlay.cpp and dc8200_regs.h
+# are GPL-2.0 (VeriSilicon DRM driver facts); see THIRD_PARTY.md and
+# docs/beacon/DC8200-OVERLAY.md.
+
+SubDirC++Flags -fno-rtti ;
+
+UsePrivateKernelHeaders ;
+
+KernelAddon dc8200_overlay :
+	dc8200_overlay.cpp
+;

@@ -1,0 +1,39 @@
+<!-- SPDX-License-Identifier: MIT -->
+<!-- Copyright 2026, The Beacon Project. -->
+
+# dc8200_overlay (stage 1, test only)
+
+A small legacy driver that puts one static picture on **overlay plane 0**
+of the StarFive JH7110 DC8200 (display 0 / HDMI), so the overlay path
+can be proven before accelerant hooks exist. It publishes
+`/dev/misc/dc8200_overlay`. Use it with `dc8200_overlay_test`
+(`src/bin/dc8200_overlay_test`).
+
+* Needs the display already running (Beacon's boot loader restore +
+  `BEACON_DC_REPLAY`). It touches no clocks, timing, HDMI, or primary
+  address.
+* Refuses to load unless the boot frame buffer is the JH7110 uncached
+  DDR alias, the VOUT power domain is on, DC revision is 0x5720, and the
+  primary address matches.
+* Formats: NV12, I420, YUY2 and XRGB, with optional hardware scaling
+  (1/3x..10x) and optional keyed mode (overlay under the desktop, the
+  desktop keyed out on one colour: Haiku's overlay model).
+* The overlay is tied to the open file descriptor: closing it hides the
+  overlay and restores every register the driver changed.
+* `BENCH` measures cached writes, Flush64, and uncached-alias writes,
+  copies and reads (the cost of today's framebuffer path).
+
+Packaging: `AddDriversToPackage misc : dc8200_overlay@riscv64 ;` in
+build/jam/packages/Haiku, test app in SYSTEM_BIN (images/definitions/
+minimum). Shipped in Beacon 0.5.2 as a developer tool: it only changes
+display registers while `dc8200_overlay_test` (or another client) holds
+the device open.
+
+Design, register map, risks and test steps:
+`docs/beacon/DC8200-OVERLAY.md`. Licences: `THIRD_PARTY.md` (driver
+GPL-2.0, ioctl header MIT).
+
+Status 2026-12-04: tested on the Orange Pi RV (image test-v7-splash):
+`info` and `bench` OK; XRGB, NV12, I420, YUY2 and 2x scaled bars shown
+correctly (seen on HDMI). Keyed mode not run yet. Not run on the
+VisionFive 2 or the Lite.

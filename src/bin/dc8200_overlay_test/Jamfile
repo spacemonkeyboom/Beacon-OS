@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+# Copyright 2026, The Beacon Project.
+
+SubDir HAIKU_TOP src bin dc8200_overlay_test ;
+
+# Shares dc8200_overlay_ioctl.h (MIT) with the stage-1 driver.
+SubDirHdrs $(HAIKU_TOP) src add-ons kernel drivers graphics dc8200_overlay ;
+
+Application dc8200_overlay_test :
+	dc8200_overlay_test.cpp
+	: be [ TargetLibstdc++ ]
+;

@@ -155,6 +155,11 @@ rule DefineDefaultBuildProfiles
 				: "SSH privilege separation" ;
 			HAIKU_IMAGE_HOST_NAME ?= shredder ;
 			HAIKU_IMAGE_SIZE ?= 1400 ;	# Beacon: room for gcc + headers + WebKit
+			# Beacon: the SD image fills the card on first boot; the block
+			# bitmap reserves room to grow the volume to 256 GiB (16 MiB).
+			if $(TARGET_ARCH) = riscv64 {
+				HAIKU_IMAGE_GROW_RESERVE ?= 262144 ;
+			}
 			if $(DEBUG) != 0 {
 				HAIKU_IMAGE_SIZE ?= 850 ;
 			}

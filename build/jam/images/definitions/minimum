@@ -33,6 +33,8 @@ SYSTEM_BIN = [ FFilterByBuildFeatures
 	ftpd
 	audio_output@riscv64	# Beacon: switch audio output (JH7110 jack / HDMI)
 	hmulti_tone@riscv64	# Beacon: hmulti test tone (JH7110 audio)
+	wave511_h264_test@riscv64	# Beacon: Wave511 H.264 decode proof
+	dc8200_overlay_test@riscv64	# Beacon: DC8200 overlay-plane test
 	screenshot
 	getarch
 	groupadd
@@ -90,6 +92,7 @@ SYSTEM_BIN = [ FFilterByBuildFeatures
 	renice
 	resattr
 	resizefs
+	beacon_growfs
 	rmattr
 	rmindex
 	roster

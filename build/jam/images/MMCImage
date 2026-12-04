@@ -132,10 +132,20 @@ actions BuildEfiSDImage1
 	# Lay down partition map
 	OS_LENGTH=`expr ${MMC_SIZE} - ${BOOT_SIZE}`
 
+	# Beacon (fill the card, docs/beacon/FILL-CARD.md): the OS partition is
+	# the LAST one on the card, so that beacon_growfs can grow it to the end
+	# of the card on first boot. Physical order: EFI (entry 1), VF2 FAT
+	# (entry 3, next MiB after EFI: 33 MiB on riscv64), OS/BFS (entry 2,
+	# 65 MiB on riscv64, 1 MiB aligned). Entry numbers are unchanged; only
+	# the VF2 FAT moved in front of BFS.
+	LITE_SIZE=32768
+	LITE_START=`expr \( ${BOOT_SIZE} + 1023 \) / 1024 \* 1024`
+	OS_START=`expr ${LITE_START} + ${LITE_SIZE}`
+
 	# EFI System Partition
 	$(2[1]) $(1) 0 0xef $(SDIMAGE_BEGIN) ${EFI_SIZE}
 	# OS Partition
-	$(2[1]) $(1) 1 0xeb ${BOOT_SIZE} ${OS_LENGTH}
+	$(2[1]) $(1) 1 0xeb ${OS_START} ${OS_LENGTH}
 
 	FATFS="$(2[2]) --start-offset `expr $(SDIMAGE_BEGIN) \* 1024`"
 
@@ -163,22 +173,19 @@ actions BuildEfiSDImage1
 	$(RM) uEnv.txt
 	$(RM) boot.scr
 
-	# Add haiku partition to MMC image
-	cat $(2[3-3]) >> $(1)
-
 	# Beacon (VisionFive 2 + Lite): the StarFive SDK U-Boot (2021.10 fork)
 	# looks only at partition 3 (bootpart=3): its sdk_boot_env imports
-	# vf2_uEnv.txt from there and then runs ${boot2}. Add a small FAT
-	# partition 3 after the OS partition whose vf2_uEnv.txt starts our EFI
-	# loader from partition 1 with U-Boot's own device tree. Boards that
-	# scan partition 1 (Orange Pi RV, mainline U-Boot EFI fallback) ignore it.
+	# vf2_uEnv.txt from there and then runs ${boot2}. Partition table entry 3
+	# is a small FAT partition (physically between EFI and the OS partition,
+	# see above) whose vf2_uEnv.txt starts our EFI loader from partition 1
+	# with U-Boot's own device tree. Boards that scan partition 1 (Orange Pi
+	# RV, mainline U-Boot EFI fallback) ignore it.
 	# "pci enum" first: the VisionFive 2's VL805 USB hub chip only reports
 	# its ports correctly (no false over-current) after U-Boot has brought
 	# up PCIe once, as its own distro boot does. Harmless on the Lite.
 	echo 'boot2=echo Beacon: starting the EFI loader; pci enum; load ${bootdev} ${devnum}:1 ${kernel_addr_r} EFI/BOOT/$(EFINAME); bootefi ${kernel_addr_r} ${fdtcontroladdr}' > vf2_uEnv.txt
-	LITE_SIZE=32768
-	LITE_START=`wc -c < $(1)`
-	LITE_START=`expr ${LITE_START} / 1024`
+	# pad from the end of the EFI partition up to LITE_START, then the FAT
+	dd if=/dev/zero bs=1024 count=`expr ${LITE_START} - ${BOOT_SIZE}` >> $(1)
 	dd if=/dev/zero bs=1024 count=${LITE_SIZE} >> $(1)
 	$(2[1]) $(1) 2 0x0c ${LITE_START} ${LITE_SIZE}
 	LITEFS="$(2[2]) --start-offset `expr ${LITE_START} \* 1024`"
@@ -187,6 +194,9 @@ actions BuildEfiSDImage1
 	echo "cp :vf2_uEnv.txt myfs/" | ${LITEFS} $(1)
 	echo "ls myfs" | ${LITEFS} $(1)
 	$(RM) vf2_uEnv.txt
+
+	# Add haiku partition to MMC image (last, so it can grow to the card end)
+	cat $(2[3-3]) >> $(1)
 }
 
 for platform in [ MultiBootSubDirSetup ] {

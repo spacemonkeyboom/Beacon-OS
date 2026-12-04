@@ -16,25 +16,38 @@ trademarks of RISC-V International; Beacon is not affiliated with them.
 
 Development is AI-assisted.
 
-## 🎉 BEACON 0.5.1: ONE IMAGE, THREE BOARDS, AND WI-FI ON THE VISIONFIVE 2 LITE! 🎉
+## 🎉 BEACON 0.5.2: HARDWARE VIDEO DECODING AND THE WHOLE SD CARD 🎉
 
 # ✅ Orange Pi RV  ✅ VisionFive 2 Lite  ✅ VisionFive 2
 
-**[Beacon 0.5.1](https://github.com/spacemonkeyboom/Beacon-OS/releases/tag/v0.5.1)
-(November 26, 2026):** one SD card image boots the **Orange Pi RV**, the
-**VisionFive 2 Lite** and the **VisionFive 2**, with no changes to the boards'
-firmware. The **Lite's built-in Wi-Fi works**, with a new Beacon driver for its
-AICSemi AIC8800D80 chip, written and brought up in a single day.
+**[Beacon 0.5.2](https://github.com/spacemonkeyboom/Beacon-OS/releases/tag/v0.5.2)
+(December 4, 2026):**
+
+* **Hardware H.264 decoding** on the JH7110's Wave511 video decoder, with a
+  streaming API: up to 1080p, every frame identical to ffmpeg's output,
+  about 160-200 fps at 1080p on the Orange Pi RV. The decoder firmware is
+  included.
+* **The system now uses the whole SD card** (it stayed at 1.4 GiB before):
+  restart once after the first boot.
+* A **new boot splash**, a display **overlay test driver** for developers,
+  **wired Ethernet tested** on the Orange Pi RV, and twelve new cyberpunk
+  pixel-art wallpapers.
+
+Full list, and exactly what was and was not tested on hardware:
+[RELEASE-NOTES-0.5.2.md](docs/beacon/RELEASE-NOTES-0.5.2.md).
+Webscape Netfarer is a separate download; WebPositive stays the built-in
+browser.
 
 | Board | Status |
 |---|---|
-| Orange Pi RV (JH7110) | Desktop, USB, Wi-Fi, audio, WebPositive |
+| Orange Pi RV (JH7110) | Desktop, USB, Wi-Fi, audio, Ethernet, WebPositive, hardware H.264 decoding |
 | VisionFive 2 Lite (JH7110S) | Desktop, built-in Wi-Fi (WPA2), USB keyboard and mouse, HDMI audio, WebPositive |
 | VisionFive 2 (JH7110) | Desktop, USB keyboard and mouse, HDMI audio |
 
-What it took: a boot partition the StarFive firmware finds by itself,
-keeping the firmware's own memory out of the kernel's hands (the Lite's
-firmware does not mark it reserved), and recognising the JH7110S. Details in
+[Beacon 0.5.1](https://github.com/spacemonkeyboom/Beacon-OS/releases/tag/v0.5.1)
+(November 26, 2026) was the first single image for all three boards and
+brought the Lite's built-in Wi-Fi (a new driver for its AICSemi AIC8800D80
+chip, written and brought up in a single day). Details in
 [docs/beacon/FINDINGS.md](docs/beacon/FINDINGS.md).
 
 ## 🦀 RUST RUNS ON RISC-V BEACON
@@ -108,8 +121,9 @@ each board's own U-Boot; nothing on the board is changed.
 | USB keyboard, mouse | Works (VL805 over PCIe, hot-plug) | Works (new Cadence USB 3 driver) | Works (VL805 over PCIe) |
 | **Wi-Fi** | Works: AP6256 (BCM43456), scan, WPA/WPA2, DHCP | **Works (0.5):** built-in AIC8800D80, new `aic8800` driver; scan, WPA2, DHCP, reconnects after a power cycle | No built-in Wi-Fi |
 | **Audio** | 3.5 mm jack and HDMI, switchable while playing (`audio_output`) | **Works (0.5): HDMI** (the Lite has no headphone jack) | HDMI works; 3.5 mm jack not tested yet |
-| Wired Ethernet | In the image (please report results) | In the image, not tested yet | In the image, not tested yet |
+| Wired Ethernet | **Works:** tested with link, a fixed IP address, SSH, and file copy (DHCP not tested yet) | In the image, not tested yet | In the image, not tested yet |
 | Web browser: WebPositive (HTTPS) | Works | Works | Works |
+| **Hardware video decoding** (Wave511, H.264 to 1080p) | **Works (0.5.2)** with programs written for it (no Media Kit plug-in yet) | Not tested | Not tested |
 | Restart from the menu | Doesn't reset the board yet: power off and on | Doesn't reset the board yet: power off and on | Not tested |
 | Bluetooth | Planned | Planned | Planned |
 
@@ -118,12 +132,13 @@ On all three boards:
 | Area | Status |
 |---|---|
 | microSD card | Works (new `dw_mmc` driver, PIO) |
+| Uses the whole card (grows on first boot, restart once) | New in 0.5.2, not yet tested on a board ([FILL-CARD.md](docs/beacon/FILL-CARD.md)) |
 | Serial console (UART0, 115200 8N1) + kernel debugger | Works (Ctrl+] enters the debugger) |
 | Full desktop: 37 apps, 22 preference panels; gcc 13, make, git and the Haiku headers on the board | Works |
 | System sounds (Kenney "Interface Sounds", CC0) | Works |
 | WebPositive (HaikuWebKit 1.10.0) | Works (0.4.1); no JIT/WebGL yet. Packages for other Haiku riscv64 systems: see [Releases](https://github.com/spacemonkeyboom/Beacon-OS/releases) and [WEBKIT.md](docs/beacon/WEBKIT.md) |
 | Qt 5 (Core, Gui, Widgets, Network) | Runs on the board (test app); see [QT5.md](docs/beacon/QT5.md) |
-| Beacon's own browser, [Webscape Netfarer](https://github.com/spacemonkeyboom/Webscape-Netfarer) (Firefox-based) | Compiling for riscv64 |
+| Beacon's own browser, [Webscape Netfarer](https://github.com/spacemonkeyboom/Webscape-Netfarer) (Firefox-based) | Runs on the Orange Pi RV; separate download |
 | OpenGL (Mesa, software) and Vulkan | OpenGL built, testing; Vulkan planned |
 
 **For other projects:** [docs/beacon/FINDINGS.md](docs/beacon/FINDINGS.md)
@@ -133,6 +148,11 @@ driver folder also has a README and a THIRD_PARTY.md.
 
 Known issues:
 
+* **Orange Pi RV: a wrong Wi-Fi password crashed the kernel in 0.5.1.**
+  0.5.2 includes a fix that is not tested on a board yet; check the
+  password before joining.
+* **Hardware video can stop after hours of use** ("Out of memory"); restart
+  to recover. Fixed in the next release.
 * The first boot after flashing unpacks packages and takes a few minutes;
   `package_daemon` may show a crash dialog then (click *Terminate*).
 * **Time zone at first login:** Beacon looks up a suggested time zone once,
@@ -163,7 +183,7 @@ Known issues:
    * or [balenaEtcher](https://etcher.balena.io/): *Flash from file* → the
      `.xz` file → *Select target* → your card → *Flash!*
    * To check the download first, in PowerShell:
-     `Get-FileHash .\beacon-0.5-riscv64.mmc.image.xz` and compare it with the
+     `Get-FileHash .\beacon-0.5.2-riscv64.mmc.image.xz` and compare it with the
      `.sha256` file.
    * Windows may offer to "format" the card afterwards: click **Cancel**. Windows
      cannot read Beacon's file system; that is normal.
@@ -183,6 +203,8 @@ Known issues:
    connect HDMI, a USB keyboard and mouse, and power on. The board's own U-Boot
    (in SPI flash) starts Beacon; nothing on the board is changed. On the
    **VisionFive 2**, set both boot switches to **L** (QSPI) first.
+4. After the first boot, a notification asks you to restart once (power off
+   and on): Beacon then uses the whole card.
 
 A USB serial adapter on the debug UART (115200 baud) shows the full boot log.
 Please attach it to bug reports.
@@ -204,6 +226,22 @@ mkdir generated.riscv64 && cd generated.riscv64
 jam -q -j4 @nightly-mmc     # full image; @minimum-mmc for a small one
 ```
 
+Firmware that may be redistributed but is not free is kept out of this
+repository. The image includes it as a package when you point the build at
+the files (otherwise the package is skipped and that hardware lacks
+firmware):
+
+* `BEACON_WAVE511_FIRMWARE_DIR`: a folder with `chagall.bin` and its
+  `LICENSE.txt` from
+  [starfive-tech/soft_3rdpart](https://github.com/starfive-tech/soft_3rdpart)
+  (`wave511/firmware`), for hardware video decoding
+  ([PROVENANCE](data/beacon/wave511_firmware/PROVENANCE)).
+* `BEACON_AIC8800_FIRMWARE_DIR`: the AIC8800D80 files for the VisionFive 2
+  Lite's Wi-Fi ([PROVENANCE](data/beacon/aic8800_firmware/PROVENANCE)).
+
+On a running system you can also copy `chagall.bin` and `LICENSE.txt` to
+`/boot/system/non-packaged/data/firmware/wave511/`.
+
 ## Licences
 
 Beacon's own code is MIT. Haiku's code keeps its licences (mostly MIT; see
@@ -216,6 +254,8 @@ JH7110 display bring-up (`BEACON_DC_REPLAY` in
 `src/system/boot/platform/efi/arch/riscv64/arch_start.cpp`) replays a register
 sequence taken from the vendor U-Boot (GPL-2.0+), so the riscv64 boot loader
 binary is distributed under the GPL-2.0. Binaries built from GPL code are
-distributed together with this complete source.
+distributed together with this complete source. The image also contains two
+proprietary firmware packages, redistributed unmodified with their notices:
+`wave511_firmware` (Chips&Media) and `aic8800_firmware` (AICSemi).
 
 Haiku's original read-me is kept as [ReadMe.Haiku.md](ReadMe.Haiku.md).

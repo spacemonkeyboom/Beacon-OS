@@ -266,8 +266,14 @@ if [ $isImage ]; then
 			$createImage $imageFlags "$imagePath"
 		fi
 
+		# Beacon: imageGrowReserve (MiB) leaves room after the block bitmap
+		# so the volume can grow in place to fill an SD card (FILL-CARD.md).
+		bfsInitParams="block_size 2048"
+		if [ -n "$imageGrowReserve" ]; then
+			bfsInitParams="$bfsInitParams; grow_reserve $imageGrowReserve"
+		fi
 		$bfsShell --initialize $imageOffsetFlags "$imagePath" \
-			"$imageLabel" "block_size 2048"
+			"$imageLabel" "$bfsInitParams"
 		$makebootable $imageOffsetFlags "$imagePath"
 	fi
 
@@ -340,6 +346,25 @@ while [ $# -gt 0 ]; do
 	. $1
 	shift
 done
+
+# Beacon: files copied into the image keep the build host's mode, usually
+# 0664 (umask 002). OpenSSH's sshd runs with StrictModes and refuses an
+# authorized_keys file (or its folder) that the group can write, so a key
+# baked into an image never worked. If the user ssh folder is in the image,
+# give it 0700 and its private files 0600. Nothing happens without it.
+if [ $isImage ]; then
+	chmodCmd="$fsShellCommand chmod"
+else
+	chmodCmd=chmod
+fi
+sshUserDir="${tPrefix}home/config/settings/ssh"
+if $chmodCmd 700 "$sshUserDir" 2> /dev/null; then
+	echo "Fixing permissions of home/config/settings/ssh ..."
+	for sshFile in authorized_keys authorized_keys2 config known_hosts \
+			id_rsa id_ecdsa id_ed25519; do
+		$chmodCmd 600 "$sshUserDir/$sshFile" 2> /dev/null || true
+	done
+fi
 
 
 # resolve package dependencies

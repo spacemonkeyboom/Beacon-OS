@@ -27,6 +27,11 @@ if $(BEACON_AIC8800_FIRMWARE_DIR) && $(TARGET_ARCH) = riscv64 {
 	packages += Aic8800Firmware ;
 }
 
+# Beacon: Wave511 decoder firmware package, only when its files are supplied
+if $(BEACON_WAVE511_FIRMWARE_DIR) && $(TARGET_ARCH) = riscv64 {
+	packages += Wave511Firmware ;
+}
+
 local archDependentPackages =
 	HaikuCrossDevel
 	WebPositive

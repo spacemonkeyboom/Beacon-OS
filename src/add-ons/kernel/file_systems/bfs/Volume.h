@@ -38,7 +38,8 @@ public:
 			status_t		Mount(const char* device, uint32 flags);
 			status_t		Unmount();
 			status_t		Initialize(int fd, const char* name,
-								uint32 blockSize, uint32 flags);
+								uint32 blockSize, uint32 flags,
+								off_t growReserve = 0);
 
 			bool			IsInitializing() const { return fVolume == NULL; }
 
@@ -152,6 +153,7 @@ public:
 
 private:
 			status_t		_EraseUnusedBootBlock();
+			status_t		_GrowToDevice(off_t deviceSize);
 
 protected:
 			fs_volume*		fVolume;

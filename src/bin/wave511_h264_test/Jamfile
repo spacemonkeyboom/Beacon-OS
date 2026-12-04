@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+# Copyright 2026, The Beacon Project.
+
+SubDir HAIKU_TOP src bin wave511_h264_test ;
+
+# Shares wave511_ioctl.h with the driver.
+SubDirHdrs $(HAIKU_TOP) src add-ons kernel drivers video wave511_jh7110 ;
+
+Application wave511_h264_test :
+	wave511_h264_test.cpp
+	: [ TargetLibstdc++ ]
+;

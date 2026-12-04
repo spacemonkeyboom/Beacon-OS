@@ -15,6 +15,7 @@ parse_initialize_parameters(const char* parameterString,
 {
 	parameters.flags = 0;
 	parameters.verbose = false;
+	parameters.growReserve = 0;
 
 	void *handle = parse_driver_settings_string(parameterString);
 	if (handle == NULL)
@@ -30,6 +31,13 @@ parse_initialize_parameters(const char* parameterString,
 	uint32 blockSize = 2048;
 	if (string != NULL)
 		blockSize = strtoul(string, NULL, 0);
+
+	// Beacon: "grow_reserve <MiB>" leaves room after the block bitmap so
+	// that the volume can later grow in place up to that size (see
+	// Volume::_GrowToDevice() and docs/beacon/FILL-CARD.md).
+	string = get_driver_parameter(handle, "grow_reserve", NULL, NULL);
+	if (string != NULL)
+		parameters.growReserve = (off_t)strtoull(string, NULL, 0) << 20;
 
 	unload_driver_settings(handle);
 

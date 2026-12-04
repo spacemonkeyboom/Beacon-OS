@@ -106,6 +106,55 @@ video_blit_image(addr_t frameBuffer, const uint8 *data,
 }
 
 
+// Beacon: the splash v1 art sits on a flat desktop colour that the splash
+// header defines (data/artwork/beacon/splash_v1); a header without one keeps
+// Haiku's black screen.
+#ifdef BEACON_SPLASH_BACKGROUND_RGB
+static const uint32 kBeaconSplashBackground = BEACON_SPLASH_BACKGROUND_RGB;
+#else
+static const uint32 kBeaconSplashBackground = 0;
+#endif
+
+
+static void
+beacon_fill_splash_background(addr_t frameBuffer)
+{
+	if (kBeaconSplashBackground == 0)
+		return;
+	uint32 rowBytes = gKernelArgs.frame_buffer.bytes_per_row;
+	uint32 width = gKernelArgs.frame_buffer.width;
+	uint32 rows = gKernelArgs.frame_buffer.height;
+	uint8 r = (kBeaconSplashBackground >> 16) & 0xff;
+	uint8 g = (kBeaconSplashBackground >> 8) & 0xff;
+	uint8 b = kBeaconSplashBackground & 0xff;
+	for (uint32 y = 0; y < rows; y++) {
+		uint8* row = (uint8*)(frameBuffer + y * rowBytes);
+		switch (gKernelArgs.frame_buffer.depth) {
+			case 32:
+				for (uint32 x = 0; x < width; x++)
+					((uint32*)row)[x] = kBeaconSplashBackground;
+				break;
+			case 24:
+				for (uint32 x = 0; x < width; x++) {
+					row[x * 3] = b;
+					row[x * 3 + 1] = g;
+					row[x * 3 + 2] = r;
+				}
+				break;
+#ifdef BEACON_SPLASH_BACKGROUND_INDEX
+			case 8:
+				for (uint32 x = 0; x < width; x++)
+					row[x] = BEACON_SPLASH_BACKGROUND_INDEX;
+				break;
+#endif
+			default:
+				// 15/16 bit: stay black
+				return;
+		}
+	}
+}
+
+
 // Beacon: deferred splash (see video.h)
 static bool gBeaconSplashDeferred;
 static uint8* gBeaconDeferredLogo;
@@ -166,7 +215,7 @@ video_draw_deferred_splash(addr_t frameBuffer)
 	for (uint32 y = 0; y < rows; y++) {
 		uint32* row = (uint32*)(frameBuffer + y * rowBytes);
 		for (uint32 x = 0; x < rowBytes / 4; x++)
-			row[x] = 0;
+			row[x] = kBeaconSplashBackground;
 	}
 	int width, height, x, y;
 	compute_splash_logo_placement(gKernelArgs.frame_buffer.width,
@@ -208,6 +257,7 @@ video_display_splash(addr_t frameBuffer)
 	// Write a few bytes more
 	for (; pos < size; pos++)
 		*(char*)(frameBuffer + pos) = 0;
+	beacon_fill_splash_background(frameBuffer);
 
 	uint8* uncompressedLogo = NULL;
 	unsigned int uncompressedSize = kSplashLogoWidth * kSplashLogoHeight;

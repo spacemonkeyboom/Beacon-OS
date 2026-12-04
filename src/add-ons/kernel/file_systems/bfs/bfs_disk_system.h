@@ -12,6 +12,8 @@ struct initialize_parameters {
 	uint32	blockSize;
 	uint32	flags;
 	bool	verbose;
+	off_t	growReserve;
+		// Beacon: bytes the block bitmap reserves room for (0 = none)
 };
 
 status_t parse_initialize_parameters(const char* parameterString,

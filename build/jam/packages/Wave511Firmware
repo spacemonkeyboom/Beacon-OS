@@ -1,0 +1,25 @@
+# Beacon: wave511_firmware.hpkg, the Chips&Media Wave511 decoder firmware
+# (chagall.bin) for the JH7110 hardware H.264/H.265 decoder, in its own
+# package, unmodified, with its licence beside it. Its licence allows
+# redistribution in binary form with the copyright notice and licence text
+# (data/beacon/wave511_firmware/PROVENANCE).
+#
+# The firmware is NOT in the repository. Point the environment variable
+# BEACON_WAVE511_FIRMWARE_DIR at a folder holding chagall.bin and its
+# LICENSE.txt (from starfive-tech/soft_3rdpart, wave511/firmware); without
+# it the package is not built and the image has no Wave511 firmware.
+
+local package = wave511_firmware.hpkg ;
+HaikuPackage $(package) ;
+
+local files = <wave511-firmware>chagall.bin <wave511-firmware>LICENSE.txt ;
+SEARCH on $(files) = $(BEACON_WAVE511_FIRMWARE_DIR) ;
+AddFilesToPackage data firmware wave511 : $(files) ;
+
+local notes = <wave511-firmware>PROVENANCE ;
+SEARCH on $(notes) = [ FDirName $(HAIKU_TOP) data beacon wave511_firmware ] ;
+AddFilesToPackage data firmware wave511 : $(notes) ;
+AddFilesToPackage data licenses : <wave511-firmware>LICENSE.txt
+	: "Chips&Media Wave511 Firmware" ;
+
+BuildHaikuPackage $(package) : wave511_firmware ;

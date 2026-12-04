@@ -1,0 +1,112 @@
+<!-- SPDX-License-Identifier: MIT -->
+# Fill the card: the boot volume grows to the whole SD card
+
+Status: **pending** (host-tested on the laptop; in Beacon 0.5.2; not yet run on a board).
+
+Like Raspberry Pi OS, a Beacon SD image now uses the whole card. Step 1
+happens on the first boot. Step 2 happens on the restart after that.
+
+## Card layout (MBR)
+
+| Table entry | What | Where | Size |
+|---|---|---|---|
+| 1 | EFI FAT (loader, uEnv.txt) | 2 KiB | 32 MiB |
+| 3 | VF2 FAT (`vf2_uEnv.txt`, VisionFive 2 / Lite U-Boot reads partition 3) | 33 MiB | 32 MiB |
+| 2 | BFS "System Disk" | 65 MiB | 1400 MiB in the image, **then grows to the card end** |
+
+Only the VF2 FAT has moved: it used to sit after BFS. The entry numbers are
+the same as before, so U-Boot (`bootpart=3`) and the loader see no change.
+There is no GPT, so there is no backup header at the end of the image that
+would have to move.
+
+## How it works
+
+1. **The image builder** formats BFS with `grow_reserve 262144`
+   (`HAIKU_IMAGE_GROW_RESERVE` in `build/jam/DefaultBuildProfiles`, in MiB). The
+   log is placed after enough room for the block bitmap of a 256 GiB volume.
+   This costs 16 MiB. The room is marked as used, so the format is plain BFS.
+2. **First boot:** the launch_daemon job `x-vnd.Beacon-fill-card` runs
+   `beacon_growfs --first-boot`. It finds the BFS partition behind `/boot`. If
+   it is the last partition of an MBR disk and the volume has room to grow,
+   the tool changes only MBR entry 2 so that it ends at the end of the card
+   (rounded down to 1 MiB, at most 256 GiB of BFS, below the 2 TiB MBR limit).
+   The mounted volume is not touched. A notification asks the user to restart
+   once.
+3. **Next restart:** when BFS mounts and finds its partition bigger than the
+   volume and a reserved gap in front of the log, it grows itself before
+   anything else uses the volume (`Volume::_GrowToDevice()`). It writes zeroed
+   bitmap blocks into the gap, flushes, and then writes the new size into the
+   super block. No file data or metadata moves.
+4. On that boot, `beacon_growfs` sees that the volume fills the card. It
+   writes `/boot/system/settings/beacon/fill-card.done` and never runs again.
+
+The tool does nothing (it logs why and marks itself done) when:
+
+* the boot device is an image file;
+* the disk is read-only;
+* the disk does not use an MBR;
+* the boot volume is not BFS on a primary partition;
+* another partition follows the boot partition (images built before this
+  change);
+* the volume has no reserved room (images built before this change);
+* the card is less than 32 MiB bigger than the image.
+
+On an error it writes the error to the log and the boot carries on. The next
+boot tries again.
+
+## Checking on the board
+
+After the first boot:
+
+```
+cat /boot/system/var/log/beacon_growfs.log
+cat /boot/system/settings/beacon/fill-card.state     # restart-pending
+df /boot                                             # still ~1.4 GiB
+```
+
+Restart once, then:
+
+```
+df /boot                                             # ~card size
+grep "growing volume\|volume grown" /var/log/syslog
+cat /boot/system/settings/beacon/fill-card.done
+```
+
+The log should show `decision: resize` on the first boot and
+`decision: none` / `done: the boot volume fills the card` after the restart.
+You can run `beacon_growfs --dry-run` at any time to see what it would do;
+it changes nothing.
+
+## Host tests (laptop)
+
+```
+T=src/tests/add-ons/kernel/file_systems/bfs/beacon_grow
+B=generated.riscv64/objects/linux/x86_64/release/tools/bfs_shell/bfs_shell
+$T/run_host_test.sh  $B <work dir>                  # BFS grow, checkfs, 2 GB past old end
+$T/run_math_test.sh  $B <work dir> [old .mmc.image] # partition decision math
+$T/run_chain_test.sh $B <new-layout .mmc image> <work dir>   # whole card, end to end
+```
+
+## If something goes wrong
+
+* **Power lost during step 2 (partition entry):** the MBR is one 512-byte
+  sector, written in one go. Either the old entry or the new one is on the
+  card. Both describe a valid partition that holds the unchanged volume.
+* **Power lost during step 3 (BFS grow):** until the super block is written,
+  only blocks inside the reserved gap change, and the old volume never reads
+  them. The super block is one 512-byte sector, written after a cache flush.
+  After a power loss the volume is either the old size (it grows on the next
+  boot) or the new size, complete.
+* **The volume does not grow after a restart:** look in the syslog for
+  `bfs: grow`. The grow is skipped while the BFS log still holds
+  transactions (after a power cut). It happens on the next clean boot.
+* **Undo or stop it:** create `/boot/system/settings/beacon/fill-card.done`
+  before the first boot (on the laptop with `bfs_shell`), or delete the job
+  from `/boot/system/data/launch/system`. A partition that was already grown
+  can stay that way: a BFS volume smaller than its partition is valid.
+* **Recovery on the laptop:** `sfdisk -d` on the card shows the table. BFS
+  can be checked with
+  `bfs_shell --start-offset <p2 start bytes> --end-offset <p2 end bytes> /dev/sdX`
+  and then `checkfs`.
+* If all else fails, flash the image again. The card is never changed outside
+  partition 2 and the table entry for partition 2.

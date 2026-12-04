@@ -1,0 +1,18 @@
+name			wave511_firmware
+version			1.0-1
+architecture	any
+summary			"Firmware for the Chips&Media Wave511 video decoder (JH7110)"
+description		"chagall.bin, the Chips&Media Wave511 H.264/H.265 decoder firmware used by the wave511_jh7110 driver on StarFive JH7110 boards (Orange Pi RV, VisionFive 2, VisionFive 2 Lite). Proprietary binary, redistributed unmodified with its licence; see data/firmware/wave511/LICENSE.txt and PROVENANCE."
+
+packager		"The Beacon build system"
+vendor			"Beacon"
+
+copyrights		"2022 Chips&Media, Inc."
+licenses		"Chips&Media Wave511 Firmware"
+
+provides {
+	wave511_firmware=1.0
+}
+
+requires {
+}

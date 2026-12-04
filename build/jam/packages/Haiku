@@ -145,6 +145,13 @@ AddNewDriversToPackage disk virtual :
 AddNewDriversToPackage graphics :
 	virtio_gpu
 	;
+# Beacon: JH7110 Wave511 hardware H.264 decoder (driver version 7). Attach
+# powers VDEC, clocks and resets and reads the product code; firmware load
+# and decoding run only when an application asks (WAVE511_LOAD_FIRMWARE,
+# streaming ioctls). The firmware is the separate wave511_firmware package.
+AddNewDriversToPackage video :
+	wave511_jh7110@riscv64
+	;
 AddNewDriversToPackage power
 	: $(SYSTEM_ADD_ONS_DRIVERS_POWER) ;
 AddNewDriversToPackage sensor
@@ -207,6 +214,7 @@ AddDriversToPackage misc :
 	<driver>poke
 	<driver>mem
 	nvmm@x86_64
+	dc8200_overlay@riscv64	# Beacon: JH7110 DC8200 overlay-plane test driver
 	;
 AddDriversToPackage net
 	: $(SYSTEM_ADD_ONS_DRIVERS_NET) ;
@@ -298,7 +306,7 @@ SEARCH on beacon-wallpaper-4.bmp = [ FDirName $(HAIKU_TOP) data artwork beacon ]
 SEARCH on beacon-wallpaper-5.bmp = [ FDirName $(HAIKU_TOP) data artwork beacon ] ;
 SEARCH on beacon-wallpaper-6.bmp = [ FDirName $(HAIKU_TOP) data artwork beacon ] ;
 SEARCH on beacon-wallpaper-7.bmp beacon-wallpaper-8.bmp beacon-wallpaper-9.bmp
-	beacon-wallpaper-10.bmp beacon-wallpaper-11.bmp beacon-wallpaper-12.bmp beacon-wallpaper-13.bmp = [ FDirName $(HAIKU_TOP) data artwork beacon ] ;
+	beacon-wallpaper-10.bmp beacon-wallpaper-11.bmp beacon-wallpaper-12.bmp beacon-wallpaper-13.bmp beacon-wallpaper-14.bmp = [ FDirName $(HAIKU_TOP) data artwork beacon ] ;
 SEARCH on beacon-wallpaper-christmas.bmp = [ FDirName $(HAIKU_TOP) data artwork beacon ] ;
 SEARCH on beacon-wallpaper-christmas-2.bmp = [ FDirName $(HAIKU_TOP) data artwork beacon ] ;
 AddFilesToPackage data artwork : beacon-wallpaper.bmp beacon-wallpaper-2.bmp
@@ -306,8 +314,19 @@ AddFilesToPackage data artwork : beacon-wallpaper.bmp beacon-wallpaper-2.bmp
 	beacon-wallpaper-5.bmp beacon-wallpaper-6.bmp beacon-wallpaper-7.bmp
 	beacon-wallpaper-8.bmp beacon-wallpaper-9.bmp beacon-wallpaper-10.bmp
 	beacon-wallpaper-11.bmp beacon-wallpaper-12.bmp beacon-wallpaper-13.bmp
+	beacon-wallpaper-14.bmp
 	beacon-wallpaper-christmas.bmp
 	beacon-wallpaper-christmas-2.bmp ;
+# Beacon: twelve cyberpunk pixel-art wallpapers (CREDITS.md), 0.5.2
+local beaconCyberWallpapers = beacon-wallpaper-cyber-01.bmp
+	beacon-wallpaper-cyber-02.bmp beacon-wallpaper-cyber-03.bmp
+	beacon-wallpaper-cyber-04.bmp beacon-wallpaper-cyber-05.bmp
+	beacon-wallpaper-cyber-06.bmp beacon-wallpaper-cyber-07.bmp
+	beacon-wallpaper-cyber-08.bmp beacon-wallpaper-cyber-09.bmp
+	beacon-wallpaper-cyber-10.bmp beacon-wallpaper-cyber-11.bmp
+	beacon-wallpaper-cyber-12.bmp ;
+SEARCH on $(beaconCyberWallpapers) = [ FDirName $(HAIKU_TOP) data artwork beacon ] ;
+AddFilesToPackage data artwork : $(beaconCyberWallpapers) ;
 # Beacon: test tone for the media kit (3 s, 440 Hz, 16-bit stereo .au)
 SEARCH on beacon-test-tone.au = [ FDirName $(HAIKU_TOP) data sounds beacon ] ;
 AddFilesToPackage data sounds : beacon-test-tone.au ;

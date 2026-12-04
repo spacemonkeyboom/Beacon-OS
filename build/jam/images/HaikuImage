@@ -45,5 +45,11 @@ if $(BEACON_AIC8800_FIRMWARE_DIR) && $(TARGET_ARCH) = riscv64 {
 		: nameFromMetaInfo ;
 }
 
+# Beacon: the Wave511 firmware package (see build/jam/packages/Wave511Firmware)
+if $(BEACON_WAVE511_FIRMWARE_DIR) && $(TARGET_ARCH) = riscv64 {
+	AddPackageFilesToHaikuImage system packages : wave511_firmware.hpkg
+		: nameFromMetaInfo ;
+}
+
 # import what is shared by all images
 include [ FDirName $(HAIKU_BUILD_RULES_DIR) images definitions common-tail ] ;

@@ -138,6 +138,11 @@ StdBinCommands
 	resizefs.cpp
 	: shared be [ TargetLibsupc++ ] : $(haiku-utils_rsrc) ;
 
+# Beacon: grows the boot partition to fill the SD card (FILL-CARD.md)
+StdBinCommands
+	beacon_growfs.cpp
+	: be [ TargetLibsupc++ ] : $(haiku-utils_rsrc) ;
+
 # standard commands that need libbe.so, libbnetapi.so, libsupc++.so
 StdBinCommands
 	open.cpp
@@ -261,6 +266,8 @@ SubInclude HAIKU_TOP src bin listdev ;
 SubInclude HAIKU_TOP src bin listusb ;
 SubInclude HAIKU_TOP src bin audio_output ;
 SubInclude HAIKU_TOP src bin hmulti_tone ;
+SubInclude HAIKU_TOP src bin wave511_h264_test ;
+SubInclude HAIKU_TOP src bin dc8200_overlay_test ;
 SubInclude HAIKU_TOP src bin locale ;
 SubInclude HAIKU_TOP src bin makebootable ;
 SubInclude HAIKU_TOP src bin mail_utils ;

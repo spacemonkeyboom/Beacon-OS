@@ -48,6 +48,16 @@ target desktop {
 		on network_available
 	}
 
+	job beacon-fill-card-notice {
+		# Beacon: tells the user to restart once so the whole SD card
+		# becomes usable (FILL-CARD.md)
+		launch /system/bin/beacon_growfs --notify
+		if {
+			not file_exists /boot/system/settings/beacon/fill-card.done
+		}
+		requires x-vnd.Be-TSKB
+	}
+
 	job first-login {
 		launch /bin/sh /system/boot/PostInstallScript "first login" ~/config/settings/first_login /boot/system/boot/first-login
 		if file_exists ~/config/settings/first_login

@@ -221,6 +221,11 @@ Volume::Mount(const char* deviceName, uint32 flags)
 	fLogStart = fSuperBlock.LogStart();
 	fLogEnd = fSuperBlock.LogEnd();
 
+	// Beacon: grow a volume that was made with room to grow (see
+	// Initialize()) to its now larger partition, before anything uses it.
+	if (!IsReadOnly() && (flags & B_MOUNT_READ_ONLY) == 0)
+		_GrowToDevice(diskSize);
+
 	if ((fBlockCache = opener.InitCache(NumBlocks(), fBlockSize)) == NULL)
 		return B_ERROR;
 
@@ -267,7 +272,7 @@ Volume::Mount(const char* deviceName, uint32 flags)
 			if (fIndicesNode == NULL
 				|| fIndicesNode->InitCheck() < B_OK
 				|| !fIndicesNode->IsContainer()) {
-				INFORM(("bfs: volume doesn't have indices!\n"));
+				INFORM(("volume doesn't have indices!\n"));
 
 				if (fIndicesNode) {
 					// if this is the case, the index root node is gone bad,
@@ -597,9 +602,143 @@ Volume::CalculateLogSize(off_t numBlocks, off_t deviceSize)
 }
 
 
+/*!	Beacon: grows the file system in place to fill \a deviceSize, if (and
+	only if) the volume was initialized with room to grow (a gap between the
+	block bitmap and the log, see Initialize()). Called from Mount() before
+	the block cache, the journal and the block allocator exist, so nothing
+	else can be using the volume, and no file system data has to move: only
+	new (zeroed) bitmap blocks are written into the reserved gap, and then
+	the super block gets the new size.
+
+	Crash safety: until the super block is written, the old file system is
+	untouched (the gap is reserved and unused). The super block write is a
+	single 512 byte sector and is the commit point; it is preceded by a
+	drive cache flush.
+
+	Any failure leaves the volume as it was and the mount goes on.
+*/
+status_t
+Volume::_GrowToDevice(off_t deviceSize)
+{
+	// only with a clean log: replaying it needs the old layout
+	if (fSuperBlock.LogStart() != fSuperBlock.LogEnd())
+		return B_OK;
+
+	const uint32 blockSize = fBlockSize;
+	const uint32 bitsPerBlock = blockSize * 8;
+	const off_t groupBlocks = 1LL << fAllocationGroupShift;
+	const int32 bitmapBlocksPerGroup = fSuperBlock.BlocksPerAllocationGroup();
+	if (bitmapBlocksPerGroup < 1
+		|| groupBlocks != (off_t)bitmapBlocksPerGroup * bitsPerBlock)
+		return B_OK;
+
+	const off_t oldBlocks = NumBlocks();
+	const int32 oldGroups = AllocationGroups();
+	const off_t oldBitmapEnd = 1 + (off_t)oldGroups * bitmapBlocksPerGroup;
+	const off_t logStart = ToBlock(Log());
+
+	// no room reserved: a normal BFS volume, never touched
+	if (Log().AllocationGroup() != 0 || logStart <= oldBitmapEnd)
+		return B_OK;
+
+	off_t newBlocks = deviceSize / blockSize;
+	// grow at least by one allocation group, or it is not worth it
+	if (newBlocks < oldBlocks + groupBlocks)
+		return B_OK;
+
+	// the bitmap must fit into the reserved space (whole groups)
+	off_t maxGroups = (logStart - 1) / bitmapBlocksPerGroup;
+	if (maxGroups > 65535)
+		maxGroups = 65535;
+	if (newBlocks > maxGroups * groupBlocks)
+		newBlocks = maxGroups * groupBlocks;
+	if (newBlocks < oldBlocks + groupBlocks)
+		return B_OK;
+
+	const int32 newGroups = (newBlocks + groupBlocks - 1) / groupBlocks;
+	const off_t newBitmapEnd = 1 + (off_t)newGroups * bitmapBlocksPerGroup;
+
+	INFORM(("growing volume \"%s\" from %" B_PRIdOFF " to %" B_PRIdOFF
+		" blocks (%" B_PRId32 " to %" B_PRId32 " allocation groups)\n",
+		fSuperBlock.name, oldBlocks, newBlocks, oldGroups, newGroups));
+
+	const size_t chunkBlocks = 32;
+	uint8* buffer = (uint8*)malloc(chunkBlocks * blockSize);
+	if (buffer == NULL)
+		return B_NO_MEMORY;
+	MemoryDeleter bufferDeleter(buffer);
+
+	// 1. the old last group may end inside its bitmap: blocks past the old
+	// end must be free. They always are (nothing allocates there); only
+	// write if they are not, so that live bitmap blocks are not rewritten.
+	{
+		const off_t firstBit = oldBlocks - (off_t)(oldGroups - 1) * groupBlocks;
+		const off_t groupBitmap = 1 + (off_t)(oldGroups - 1)
+			* bitmapBlocksPerGroup;
+		for (off_t block = firstBit / bitsPerBlock;
+				block < bitmapBlocksPerGroup; block++) {
+			off_t offset = (groupBitmap + block) << fBlockShift;
+			if (read_pos(fDevice, offset, buffer, blockSize) != blockSize)
+				return B_IO_ERROR;
+
+			uint32 startBit = 0;
+			if (block == firstBit / bitsPerBlock)
+				startBit = firstBit % bitsPerBlock;
+			bool changed = false;
+			for (uint32 bit = startBit; bit < bitsPerBlock; bit++) {
+				if ((buffer[bit >> 3] & (1 << (bit & 7))) != 0) {
+					buffer[bit >> 3] &= ~(1 << (bit & 7));
+					changed = true;
+				}
+			}
+			if (changed) {
+				INFORM(("grow: cleared stray bits in bitmap block %"
+					B_PRIdOFF "\n", groupBitmap + block));
+				if (write_pos(fDevice, offset, buffer, blockSize)
+						!= blockSize) {
+					return B_IO_ERROR;
+				}
+			}
+		}
+	}
+
+	// 2. zero the bitmap blocks of the new groups (inside the reserved gap)
+	memset(buffer, 0, chunkBlocks * blockSize);
+	for (off_t block = oldBitmapEnd; block < newBitmapEnd;) {
+		off_t count = min_c((off_t)chunkBlocks, newBitmapEnd - block);
+		ssize_t bytes = count * blockSize;
+		if (write_pos(fDevice, block << fBlockShift, buffer, bytes) != bytes) {
+			FATAL(("grow: writing the new bitmap failed, volume "
+				"unchanged\n"));
+			return B_IO_ERROR;
+		}
+		block += count;
+	}
+
+	// 3. make sure the bitmap is on the medium before the super block
+	ioctl(fDevice, B_FLUSH_DRIVE_CACHE);
+
+	// 4. commit: the super block gets the new size
+	disk_super_block oldSuperBlock = fSuperBlock;
+	fSuperBlock.num_blocks = HOST_ENDIAN_TO_BFS_INT64(newBlocks);
+	fSuperBlock.num_ags = HOST_ENDIAN_TO_BFS_INT32(newGroups);
+	if (!fSuperBlock.IsValid() || WriteSuperBlock() != B_OK) {
+		FATAL(("grow: could not write the super block, volume "
+			"unchanged\n"));
+		fSuperBlock = oldSuperBlock;
+		return B_ERROR;
+	}
+	ioctl(fDevice, B_FLUSH_DRIVE_CACHE);
+
+	INFORM(("volume grown to %" B_PRIdOFF " MiB\n",
+		(newBlocks * blockSize) >> 20));
+	return B_OK;
+}
+
+
 status_t
 Volume::Initialize(int fd, const char* name, uint32 blockSize,
-	uint32 flags)
+	uint32 flags, off_t growReserve)
 {
 	// although there is no really good reason for it, we won't
 	// accept '/' in disk names (mkbfs does this, too - and since
@@ -642,7 +781,34 @@ Volume::Initialize(int fd, const char* name, uint32 blockSize,
 	// cannot use BlockAllocator::BitmapSize() here
 	off_t bitmapBlocks = (numBlocks + blockSize * 8 - 1) / (blockSize * 8);
 
-	fSuperBlock.log_blocks = ToBlockRun(bitmapBlocks + 1);
+	// Beacon: optionally leave room between the block bitmap and the log, so
+	// that the bitmap can later grow in place when the partition is enlarged
+	// (an SD card image that fills the card on first boot). Everything up to
+	// the end of the log is reserved in the bitmap, so the gap is never used
+	// for data; the only change to the on-disk format is that the log does
+	// not start right after the bitmap, which BFS has always allowed.
+	// The bitmap plus the log must stay inside allocation group 0.
+	off_t logStart = bitmapBlocks + 1;
+	if (growReserve > deviceSize) {
+		off_t groupBlocks = 1LL << fAllocationGroupShift;
+		int32 bitmapBlocksPerGroup = fSuperBlock.BlocksPerAllocationGroup();
+		off_t reserveBlocks = growReserve / blockSize;
+		off_t reserveGroups = (reserveBlocks + groupBlocks - 1) / groupBlocks;
+		off_t reserveBitmap = reserveGroups * bitmapBlocksPerGroup;
+		off_t maxBitmap = groupBlocks - 1 - logSize;
+		maxBitmap -= maxBitmap % bitmapBlocksPerGroup;
+		if (reserveBitmap > maxBitmap)
+			reserveBitmap = maxBitmap;
+		if (reserveBitmap > bitmapBlocks) {
+			logStart = reserveBitmap + 1;
+			INFORM(("reserving %" B_PRIdOFF " bitmap blocks (room to grow "
+				"to %" B_PRIdOFF " MiB)\n", reserveBitmap,
+				(reserveBitmap / bitmapBlocksPerGroup * groupBlocks
+					* blockSize) >> 20));
+		}
+	}
+
+	fSuperBlock.log_blocks = ToBlockRun(logStart);
 	fSuperBlock.log_blocks.length = HOST_ENDIAN_TO_BFS_INT16(logSize);
 	fSuperBlock.log_start = fSuperBlock.log_end = HOST_ENDIAN_TO_BFS_INT64(
 		ToBlock(Log()));

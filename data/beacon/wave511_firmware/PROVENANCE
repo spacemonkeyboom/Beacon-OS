@@ -1,0 +1,21 @@
+wave511_firmware: provenance
+
+File: chagall.bin, 949120 bytes,
+  sha256 aad0383bc9ea7694b7038e903710fe5ba8571a74769c909fecc99623b2ec252e
+Licence: LICENSE.txt, 1175 bytes, Copyright (C) 2022 Chips&Media, Inc.,
+  sha256 8c15e1830a2e7638ca982f22db27c226df3f4b05771f8b28369549e0298cea2c
+
+Source: https://github.com/starfive-tech/soft_3rdpart, branch
+JH7110_VisionFive2_devel (the only branch), wave511/firmware/chagall.bin
+and wave511/firmware/LICENSE.txt. Copied 2026-11-30, unmodified.
+
+The licence permits redistribution in binary form when the copyright
+notice, the conditions and the disclaimer travel with it (conditions 1 and
+2), and forbids reverse engineering, decompilation and disassembly
+(condition 3). Beacon ships the file unmodified in this separate package,
+with LICENSE.txt beside it in /boot/system/data/firmware/wave511/ and in
+/boot/system/data/licenses/. It is proprietary, not free software, and is
+not committed to the Beacon repository.
+
+The wave511_jh7110 driver is MIT and works without this package: it
+attaches, and WAVE511_LOAD_FIRMWARE then fails with "entry not found".

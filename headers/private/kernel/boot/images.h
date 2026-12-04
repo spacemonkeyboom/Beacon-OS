@@ -15,8 +15,10 @@
 #		include <boot/images-tm-development.h>
 #	endif
 #else
-	// Beacon: our own splash logo (data/artwork/beacon, tools/gen_boot_splash.py)
-#	include <boot/images-beacon.h>
+	// Beacon: boot splash v1, startup panel + puzzle-piece stage icons
+	// (data/artwork/beacon/splash_v1, src/make_splash.py). The previous
+	// Beacon splash is images-beacon.h: include that instead to go back.
+#	include <boot/images-beacon-splash.h>
 #endif
 
 #endif	/* KERNEL_BOOT_ARCH_H */

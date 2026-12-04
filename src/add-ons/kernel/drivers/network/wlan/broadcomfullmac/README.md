@@ -42,6 +42,15 @@ The OpenBSD attach runs with the card lock held, then (instead of
 upload, F2 enable, interrupt install, and the firmware queries (MAC, bands).
 If that fails it is retried when the interface is brought up (`bwfm_init`).
 
+Locking (Beacon): Giant protects net80211 and bwfm, but every firmware
+command sleeps for its reply and `tsleep()` drops Giant. The ioctl path,
+the event/command task, the link watchdog and the chip-restart thread
+therefore also take a recursive state gate (`bwfm_state_lock()` in
+`dev/ic/bwfm.c`), so only one of them can be in the middle of a state change
+at a time. The SDIO bus thread never takes it; while the gate is held it
+queues AUTH/ASSOC events for the task instead of changing state itself.
+See docs/beacon/FINDINGS.md, "wrong Wi-Fi password -> kernel panic".
+
 Card interrupt: the handler runs in the SDIO bus manager's "sdio irq" thread
 with the card interrupt masked; the shim takes Giant and calls OpenBSD's
 `bwfm_sdio_intr()`, which runs the whole service routine (`bwfm_sdio_task`)

@@ -139,6 +139,7 @@ struct bwfm_sdio_softc {
 	int			  sc_attach_done;	/* attach reached bwfm_attach() */
 	/* Beacon: chip recovery (power cycle + firmware reload) */
 	volatile int		  sc_restarting;
+	volatile int		  sc_restart_pending;	/* thread spawned */
 	bigtime_t		  sc_last_restart;
 	int			  sc_restart_failures;
 #endif
@@ -861,7 +862,8 @@ bwfm_sdio_check_dead(struct bwfm_sdio_softc *sc)
 	const char *why = NULL;
 	bigtime_t now;
 
-	if (sc->sc_restarting || sc->sc_restart_failures >= 5)
+	if (sc->sc_restarting || sc->sc_restart_pending
+	    || sc->sc_restart_failures >= 5)
 		return;
 	if (sc->sc_sdmmc.sc_io_timeouts >= 30)
 		why = "the chip stopped answering on SDIO";
@@ -875,11 +877,14 @@ bwfm_sdio_check_dead(struct bwfm_sdio_softc *sc)
 	sc->sc_last_restart = now;
 	sc->sc_sc.sc_restart_wanted = 0;
 	printf("%s: restarting the Wi-Fi chip: %s\n", DEVNAME(sc), why);
-	sc->sc_restarting = 1;
+	/* Beacon: the restart thread sets sc_restarting itself once it holds
+	 * the state gate; until then this thread keeps serving the card, so a
+	 * state change in progress gets its firmware replies and finishes. */
+	sc->sc_restart_pending = 1;
 	thread_id t = spawn_kernel_thread(bwfm_sdio_restart_thread,
 	    "bwfm chip restart", B_NORMAL_PRIORITY, sc);
 	if (t < 0) {
-		sc->sc_restarting = 0;
+		sc->sc_restart_pending = 0;
 		return;
 	}
 	resume_thread(t);
@@ -893,19 +898,26 @@ bwfm_sdio_restart_thread(void *arg)
 	struct ifnet *ifp = &ic->ic_if;
 	int error;
 
+	/* Beacon: no ioctl, event task or watchdog may run in bwfm while the
+	 * chip is reset (they used to: chip_detach and the tx queue purge ran
+	 * under their feet). Wait for the one in progress to finish. */
+	bwfm_state_lock(&sc->sc_sc);
+	sc->sc_restarting = 1;	/* the poller leaves the card alone now */
+
 	/* Take the interface down in net80211 (no firmware commands: the
-	 * chip may not answer). */
+	 * chip may not answer). The tx queue is filled under Giant
+	 * (bwfm_sdio_txdata/txctl), so purge it under Giant too. */
 	mtx_lock(&Giant);
 	ifp->if_flags &= ~IFF_RUNNING;
 	ifq_clr_oactive(&ifp->if_snd);
 	ieee80211_new_state(ic, IEEE80211_S_INIT, -1);
-	mtx_unlock(&Giant);
-
-	rw_enter_write(sc->sc_lock);
 	ml_purge(&sc->sc_tx_queue);
 	sc->sc_tx_count = 0;
 	sc->sc_tx_seq = 0xff;
 	sc->sc_tx_max_seq = 0;
+	mtx_unlock(&Giant);
+
+	rw_enter_write(sc->sc_lock);
 	bwfm_chip_detach(&sc->sc_sc);
 	error = sdmmc_io_reset_card(&sc->sc_sdmmc);
 	/* Beacon: the power cycle wiped the chip. Forget everything cached
@@ -932,6 +944,8 @@ bwfm_sdio_restart_thread(void *arg)
 		sc->sc_restart_failures++;
 		printf("%s: chip restart failed (%d), attempt %d of 5\n",
 		    DEVNAME(sc), error, sc->sc_restart_failures);
+		sc->sc_restart_pending = 0;
+		bwfm_state_unlock(&sc->sc_sc);
 		return B_OK;
 	}
 
@@ -952,6 +966,8 @@ bwfm_sdio_restart_thread(void *arg)
 		printf("%s: chip restart: firmware did not come up, attempt %d "
 		    "of 5\n", DEVNAME(sc), sc->sc_restart_failures);
 	}
+	sc->sc_restart_pending = 0;
+	bwfm_state_unlock(&sc->sc_sc);
 	return B_OK;
 }
 
