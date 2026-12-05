@@ -12,6 +12,8 @@
 #include "InterfaceView.h"
 
 #include <set>
+#include <stdio.h>
+#include <string.h>
 
 #include <net/if_media.h>
 
@@ -32,6 +34,7 @@
 static const uint32 kMsgInterfaceToggle = 'onof';
 static const uint32 kMsgInterfaceRenegotiate = 'redo';
 static const uint32 kMsgJoinNetwork = 'join';
+static const uint32 kMsgLeaveNetwork = 'leav';
 
 
 #undef B_TRANSLATION_CONTEXT
@@ -85,6 +88,12 @@ InterfaceView::InterfaceView()
 		new BMessage(kMsgInterfaceRenegotiate));
 	fRenegotiateButton->SetEnabled(false);
 
+	// Beacon: leave the current Wi-Fi network (upstream Haiku only has
+	// "ifconfig <device> leave"). Shown for wireless devices only.
+	fLeaveButton = new BButton("leave", B_TRANSLATE("Disconnect"),
+		new BMessage(kMsgLeaveNetwork));
+	fLeaveButton->SetEnabled(false);
+
 	BLayoutBuilder::Group<>(this)
 		.AddGrid()
 			.Add(statusLabel, 0, 0)
@@ -102,6 +111,7 @@ InterfaceView::InterfaceView()
 		.AddGlue()
 		.AddGroup(B_HORIZONTAL)
 			.AddGlue()
+			.Add(fLeaveButton)
 			.Add(fToggleButton)
 			.Add(fRenegotiateButton)
 		.End();
@@ -128,6 +138,7 @@ InterfaceView::AttachedToWindow()
 
 	fToggleButton->SetTarget(this);
 	fRenegotiateButton->SetTarget(this);
+	fLeaveButton->SetTarget(this);
 }
 
 
@@ -149,6 +160,21 @@ InterfaceView::MessageReceived(BMessage* message)
 				}
 				// TODO: store value
 			}
+			break;
+		}
+		case kMsgLeaveNetwork:
+		{
+			BNetworkDevice device(fInterface.Name());
+			BNetworkAddress address;
+			uint32 cookie = 0;
+			if (device.GetNextAssociatedNetwork(cookie, address) == B_OK) {
+				status_t status = device.LeaveNetwork(address);
+				if (status != B_OK) {
+					fprintf(stderr, "Network: leave %s failed: %s\n",
+						fInterface.Name(), strerror(status));
+				}
+			}
+			_Update();
 			break;
 		}
 		case kMsgInterfaceToggle:
@@ -282,6 +308,12 @@ InterfaceView::_Update(bool updateWirelessNetworks)
 		uint32 networksCount = 0;
 		device.GetNetworks(networks, networksCount);
 
+		// Beacon: also rescan every 30 s while networks are listed, so
+		// that, while associated, the list keeps the other networks
+		// (the driver scans without leaving the current one).
+		if ((fPulseCount % 30) == 0 && networksCount != 0)
+			device.Scan(false, false);
+
 		if ((fPulseCount % 15) == 0 && networksCount == 0) {
 			// We don't seem to know of any networks, and it's been long
 			// enough since the last scan, so trigger one to try and
@@ -389,6 +421,18 @@ InterfaceView::_Update(bool updateWirelessNetworks)
 
 		menu->SetTargetForItems(this);
 	}
+
+	// Beacon: Disconnect is for an associated wireless device
+	if (isWireless) {
+		BNetworkAddress associatedAddress;
+		uint32 associatedCookie = 0;
+		fLeaveButton->SetEnabled(!disabled
+			&& device.GetNextAssociatedNetwork(associatedCookie,
+				associatedAddress) == B_OK);
+		if (fLeaveButton->IsHidden(fLeaveButton))
+			fLeaveButton->Show();
+	} else if (!fLeaveButton->IsHidden(fLeaveButton))
+		fLeaveButton->Hide();
 
 	//fRenegotiateButton->SetEnabled(!disabled);
 	fToggleButton->SetLabel(disabled

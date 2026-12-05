@@ -158,6 +158,11 @@ static status_t	 bwfm_sdio_poller(void *);
 static int	 bwfm_sdio_chip_setup(struct bwfm_sdio_softc *);
 static status_t	 bwfm_sdio_restart_thread(void *);
 static void	 bwfm_sdio_check_dead(struct bwfm_sdio_softc *);
+
+/* Beacon: consecutive SDIO timeouts after which the chip counts as not
+ * answering (one service pass on a dead chip is ~12 failing commands) */
+#define BWFM_SDIO_DEAD_TIMEOUTS	8
+extern bool gKernelShutdown;
 static int	 bwfm_sdio_debug_restart(int, char **);
 static struct bwfm_sdio_softc *sBwfmSdioDebug;	/* Beacon: KDL command */
 void		 bwfm_init(struct ifnet *);
@@ -793,16 +798,52 @@ bwfm_sdio_poller(void *arg)
 	struct bwfm_sdio_softc *sc = arg;
 	bigtime_t next_stats = system_time() + 60000000;
 	bigtime_t last_watchdog = 0;
+	bigtime_t wait = 10000;
+	int quiet_shown = 0;
 
 	while (sc->sc_poll_on) {
-		acquire_sem_etc(sc->sc_poll_sem, 1, B_RELATIVE_TIMEOUT, 10000);
+		acquire_sem_etc(sc->sc_poll_sem, 1, B_RELATIVE_TIMEOUT, wait);
 		if (!sc->sc_poll_on)
 			break;
+		/* Beacon: detach or system shutdown: leave the card alone. The
+		 * kernel only syncs and resets the board after this; SDIO traffic
+		 * to a card that may be losing power, error lines printed with
+		 * interrupts off and a chip restart are all things the shutdown
+		 * must not wait for. Firmware commands fail at once meanwhile
+		 * (bwfm_bus_unusable()). */
+		if (sc->sc_sc.sc_dying || gKernelShutdown) {
+			if (!quiet_shown) {
+				quiet_shown = 1;
+				printf("%s: %s: Wi-Fi chip left alone\n", DEVNAME(sc),
+				    gKernelShutdown ? "system shutting down"
+				    : "detaching");
+			}
+			wait = 100000;
+			continue;
+		}
 		if (sc->sc_restarting)
 			continue;	/* Beacon: the restart thread owns the card */
 		mtx_lock(&Giant);
 		bwfm_sdio_task(sc);
 		mtx_unlock(&Giant);
+		/* Beacon: a chip that answers nothing (every CMD52/CMD53 times out)
+		 * makes firmware commands fail at once instead of each waiting 1 s,
+		 * and is served every 250 ms instead of every 10 ms (each pass is
+		 * ~12 failing commands). The restart logic below still runs. */
+		{
+			int dead = sc->sc_sdmmc.sc_io_timeouts >= BWFM_SDIO_DEAD_TIMEOUTS;
+			if (dead != sc->sc_sc.sc_bus_dead) {
+				sc->sc_sc.sc_bus_dead = dead;
+				if (dead)
+					printf("%s: chip not answering on SDIO; firmware "
+					    "commands fail at once until it recovers\n",
+					    DEVNAME(sc));
+				else
+					printf("%s: chip answers on SDIO again\n",
+					    DEVNAME(sc));
+			}
+			wait = dead ? 250000 : 10000;
+		}
 		bwfm_sdio_check_dead(sc);
 		/* Beacon: associated but nothing received for 3 minutes (with
 		 * power saving off, an AP's broadcasts arrive far more often):
@@ -816,6 +857,8 @@ bwfm_sdio_poller(void *arg)
 				last_watchdog = now;
 				bwfm_link_watchdog(&sc->sc_sc);
 			}
+			/* Beacon: restart a scan that never finished */
+			bwfm_scan_watchdog(&sc->sc_sc);
 		}
 		/* Beacon: a silent stall (link up, nothing moving) must show up */
 		if (system_time() >= next_stats) {
@@ -864,6 +907,9 @@ bwfm_sdio_check_dead(struct bwfm_sdio_softc *sc)
 
 	if (sc->sc_restarting || sc->sc_restart_pending
 	    || sc->sc_restart_failures >= 5)
+		return;
+	/* Beacon: never power-cycle the chip while the system goes down */
+	if (sc->sc_sc.sc_dying || gKernelShutdown)
 		return;
 	if (sc->sc_sdmmc.sc_io_timeouts >= 30)
 		why = "the chip stopped answering on SDIO";
@@ -932,6 +978,10 @@ bwfm_sdio_restart_thread(void *arg)
 	sc->sc_alp_only = 0;
 	sc->sc_console_addr = 0;
 	sc->sc_clkstate = CLK_NONE;
+	/* Beacon: the card was power-cycled; let firmware commands through
+	 * again (the poller is not running to clear this, see above) */
+	if (error == 0)
+		sc->sc_sc.sc_bus_dead = 0;
 	if (error == 0)
 		error = bwfm_sdio_chip_setup(sc);
 	rw_exit(sc->sc_lock);
@@ -1063,6 +1113,10 @@ bwfm_sdio_detach(struct device *self, int flags)
 {
 	struct bwfm_sdio_softc *sc = (struct bwfm_sdio_softc *)self;
 
+	/* Beacon: from here on no firmware command waits for a reply and the
+	 * poller leaves the card alone (Linux brcmf_sdio_remove() sets the bus
+	 * state DOWN first for the same reason) */
+	sc->sc_sc.sc_dying = 1;
 	if (sBwfmSdioDebug == sc) {
 		remove_debugger_command("bwfm_restart", bwfm_sdio_debug_restart);
 		sBwfmSdioDebug = NULL;

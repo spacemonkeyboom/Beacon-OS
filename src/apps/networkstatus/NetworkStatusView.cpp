@@ -70,6 +70,7 @@ extern "C" _EXPORT BView *instantiate_deskbar_item(float maxWidth, float maxHeig
 const uint32 kMsgShowConfiguration = 'shcf';
 const uint32 kMsgOpenNetworkPreferences = 'onwp';
 const uint32 kMsgJoinNetwork = 'join';
+const uint32 kMsgLeaveNetwork = 'leav';
 
 const uint32 kMinIconWidth = 16;
 const uint32 kMinIconHeight = 16;
@@ -277,6 +278,30 @@ NetworkStatusView::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case kMsgLeaveNetwork:
+		{
+			// Beacon: leave (disconnect from) the current Wi-Fi network.
+			// Upstream Haiku only offers this as "ifconfig <device> leave".
+			const char* deviceName;
+			BNetworkAddress address;
+			if (message->FindString("device", &deviceName) == B_OK
+				&& message->FindFlat("address", &address) == B_OK) {
+				BNetworkDevice device(deviceName);
+				status_t status = device.LeaveNetwork(address);
+				if (status != B_OK) {
+					BString text = B_TRANSLATE(
+						"Could not leave the wireless network:\n");
+					text << strerror(status);
+					BAlert* alert = new BAlert("leave", text.String(),
+						B_TRANSLATE("OK"), NULL, NULL, B_WIDTH_AS_USUAL,
+						B_STOP_ALERT);
+					alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
+					alert->Go(NULL);
+				}
+			}
+			break;
+		}
+
 		case B_ABOUT_REQUESTED:
 			_AboutRequested();
 			break;
@@ -407,6 +432,12 @@ NetworkStatusView::MouseDown(BPoint point)
 		while (device.GetNextAssociatedNetwork(cookie, address) == B_OK)
 			associated.insert(address);
 
+		// Beacon: ask for a fresh scan each time the menu opens, so the
+		// list does not shrink to the current network while associated
+		// (the driver scans without leaving it). The new results show
+		// the next time the menu is opened.
+		device.Scan(false, false);
+
 		uint32 networksCount = 0;
 		wireless_network* networks = NULL;
 		device.GetNetworks(networks, networksCount);
@@ -431,6 +462,16 @@ NetworkStatusView::MouseDown(BPoint point)
 			menu->AddItem(item);
 		} else
 			menu->SortItems(WirelessNetworkMenuItem::CompareSignalStrength);
+
+		// Beacon: a way to leave the current network
+		if (!associated.empty()) {
+			menu->AddSeparatorItem();
+			BMessage* leave = new BMessage(kMsgLeaveNetwork);
+			leave->AddString("device", wifiInterface);
+			leave->AddFlat("address", &*associated.begin());
+			menu->AddItem(new BMenuItem(
+				B_TRANSLATE("Disconnect from wireless network"), leave));
+		}
 
 		menu->AddSeparatorItem();
 	}

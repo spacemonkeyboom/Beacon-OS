@@ -107,7 +107,8 @@ SdioCard::SdioCard(MMCBus* bus)
 	fQuit(false),
 	fIrqTrace(kIrqTraceBudget),
 	fPollNoticeShown(false),
-	fSpurious(0)
+	fSpurious(0),
+	fErrorStreak(0)
 {
 	memset(&fInfo, 0, sizeof(fInfo));
 	memset(fCccr, 0, sizeof(fCccr));
@@ -140,6 +141,35 @@ SdioCard::_ValidFunction(uint8 function) const
 }
 
 
+// Beacon: a card that stopped answering (powered off, wedged) fails every
+// command, and its driver and the interrupt loop keep trying. Each error line
+// goes to the serial console synchronously (interrupts off), so an endless
+// stream of them slows the whole system down, also at shutdown. Report the
+// first errors of a run of failures, then stay quiet until a command works.
+static const int32 kMaxErrorStreakReports = 16;
+
+
+bool
+SdioCard::_ErrorReportAllowed()
+{
+	int32 streak = atomic_add(&fErrorStreak, 1) + 1;
+	if (streak == kMaxErrorStreakReports + 1) {
+		SDIO_ERROR("%" B_PRId32 " failures in a row; further errors are not "
+			"shown until a command works again\n", streak);
+	}
+	return streak <= kMaxErrorStreakReports;
+}
+
+
+void
+SdioCard::_CommandWorked()
+{
+	int32 streak = atomic_get_and_set(&fErrorStreak, 0);
+	if (streak > kMaxErrorStreakReports)
+		SDIO_TRACE("card answers again after %" B_PRId32 " failures\n", streak);
+}
+
+
 // #pragma mark - CMD52 / CMD53 (bus lock held)
 
 
@@ -158,6 +188,7 @@ SdioCard::_Direct(bool write, uint8 function, uint32 address, uint8 in,
 		&response);
 	if (status != B_OK)
 		return status;
+	_CommandWorked();
 
 	if ((response & (kR5Error | kR5FunctionNumber | kR5OutOfRange)) != 0) {
 		SDIO_ERROR("CMD52 %s fn%u %#" B_PRIx32 ": R5 flags %#" B_PRIx32 "%s%s"
@@ -239,11 +270,18 @@ SdioCard::_Extended(uint8 function, uint32 address, bool write, void* buffer,
 		status = B_IO_ERROR;
 	}
 	if (status != B_OK) {
-		SDIO_ERROR("CMD53 %s fn%u addr %#" B_PRIx32 " %s %" B_PRIu32
-			" failed: %s; aborting\n", write ? "write" : "read", function,
-			address, blockMode ? "blocks" : "bytes", count, strerror(status));
+		if (_ErrorReportAllowed()) {
+			SDIO_ERROR("CMD53 %s fn%u addr %#" B_PRIx32 " %s %" B_PRIu32
+				" failed: %s; aborting\n", write ? "write" : "read",
+				function, address, blockMode ? "blocks" : "bytes", count,
+				strerror(status));
+		}
+		// a working abort does not mean the transfers work again
+		int32 streak = atomic_get(&fErrorStreak);
 		_Direct(true, 0, SDIO_CCCR_ABORT, function, false, NULL);
-	}
+		atomic_set(&fErrorStreak, streak);
+	} else
+		_CommandWorked();
 	return status;
 }
 
@@ -1048,7 +1086,8 @@ SdioCard::_DispatchInterrupts(bool fromHost)
 	status_t status = _ReadByteLocked(0, SDIO_CCCR_INT_PENDING, &pending);
 	fBus->ReleaseBus();
 	if (status != B_OK) {
-		SDIO_ERROR("cannot read CCCR INT_PENDING: %s\n", strerror(status));
+		if (_ErrorReportAllowed())
+			SDIO_ERROR("cannot read CCCR INT_PENDING: %s\n", strerror(status));
 		pending = 0;
 	}
 

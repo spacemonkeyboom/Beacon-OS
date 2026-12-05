@@ -93,6 +93,8 @@ private:
 			void				_SetupBus();
 			status_t			_SetClock(uint32 kilohertz);
 			bool				_ValidFunction(uint8 function) const;
+			bool				_ErrorReportAllowed();
+			void				_CommandWorked();
 
 	static	status_t			_IrqThread(void* data);
 			void				_IrqLoop();
@@ -118,6 +120,7 @@ private:
 			int32				fIrqTrace;
 			bool				fPollNoticeShown;
 			int32				fSpurious;
+			int32				fErrorStreak;
 };
 
 

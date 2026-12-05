@@ -51,11 +51,37 @@ at a time. The SDIO bus thread never takes it; while the gate is held it
 queues AUTH/ASSOC events for the task instead of changing state itself.
 See docs/beacon/FINDINGS.md, "wrong Wi-Fi password -> kernel panic".
 
+Scanning (Beacon): net80211 scans in SCAN as OpenBSD does (each escan
+end -> `ieee80211_end_scan()`). A scan request while associated (Haiku's
+`IEEE80211_IOC_SCAN_REQ`, which the wlan glue passes on as `SIOCS80211SCAN`)
+starts a list scan, `bwfm_list_scan()`: a wildcard escan with
+`IEEE80211_F_BGSCAN` set, so the network menus keep showing other networks;
+it never roams. Escans for a wanted SSID also carry the wildcard SSID. The
+poll thread calls `bwfm_scan_watchdog()`, which restarts a scan that has not
+finished after 20 s (a firmware ABORT for the current scan used to leave
+net80211 in SCAN for good). "unexpected scan result (4)" after a join is
+normally a stale abort from the previous stop/init. See
+docs/beacon/FINDINGS.md, "no way to leave a Wi-Fi network".
+
 Card interrupt: the handler runs in the SDIO bus manager's "sdio irq" thread
 with the card interrupt masked; the shim takes Giant and calls OpenBSD's
 `bwfm_sdio_intr()`, which runs the whole service routine (`bwfm_sdio_task`)
 there. TX and control frames go through the same task on the compat fast
 taskqueue.
+
+Teardown and shutdown (Beacon): Haiku has no driver uninit at shutdown;
+`system_shutdown()` sets `gKernelShutdown`, kills the teams, syncs and
+resets the board. `bwfm_bus_unusable()` (`dev/ic/bwfm.c`) is true once
+detach started (`sc_dying`), while the chip answers nothing on SDIO
+(`sc_bus_dead`, set by the poll thread after 8 timeouts in a row) or once
+`gKernelShutdown` is set. Then firmware commands fail at once instead of
+waiting 1 s each, `bwfm_stop()` only takes net80211 to INIT, watchdogs and
+the chip restart don't run, and the poll thread stops touching the card
+(serial: `bwfm: system shutting down: Wi-Fi chip left alone`). A dead chip
+is served every 250 ms instead of every 10 ms. See docs/beacon/FINDINGS.md,
+"Restart with Wi-Fi joined left the boot volume dirty". On the Orange Pi RV
+WL_REG_ON (GPIO62) follows the SDIO0 controller's RST_N output, so a reset
+of mmc0 cuts the chip's power.
 
 ## The sdmmc shim (dev/sdmmc/sdmmcvar.h, sdmmc_io_haiku.c)
 
@@ -143,7 +169,8 @@ separate output directory and checks that all imports are kernel exports.
 
 - Never run; the SDIO bus side is in progress (beacon-sdio).
 - No OOB (GPIO21) host-wake interrupt; in-band only.
-- No power management or suspend; detach is minimal (as in iwx on Haiku).
+- No power management or suspend; detach is minimal (as in iwx on Haiku),
+  but it sets `sc_dying` first so nothing waits on the chip.
 - Multicast filtering is replaced by all-multicast.
 - Board-specific firmware names (`brcmfmac43456-sdio.<board>.txt`) are not
   used because Haiku has no FDT root `compatible` here.

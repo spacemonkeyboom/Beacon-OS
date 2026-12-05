@@ -181,11 +181,22 @@ wlan_control(void* cookie, uint32 op, void* arg, size_t length)
 			if (op != SIOCS80211)
 				return B_BAD_VALUE;
 
-			// SIOCS80211SCAN is a no-op, scans cannot actually be initiated.
-			// But we can at least check if one is already in progress.
+			// SIOCS80211SCAN is a no-op in OpenBSD's net80211, so scans
+			// cannot be initiated by it. But we can at least check if one
+			// is already in progress.
 			status_t status = EBUSY;
 
 			IFF_LOCKGIANT(ifp);
+			// Beacon: pass the request to the driver while associated.
+			// A driver that can scan without leaving the network
+			// (broadcomfullmac: bwfm_list_scan()) starts one and sets
+			// IEEE80211_F_BGSCAN; for all others net80211 ignores it.
+			if (ic->ic_state == IEEE80211_S_RUN
+				&& (ic->ic_flags & IEEE80211_F_BGSCAN) == 0) {
+				struct ifreq ifr;
+				memset(&ifr, 0, sizeof(ifr));
+				ifp->if_ioctl(ifp, SIOCS80211SCAN, (caddr_t)&ifr);
+			}
 			if (ic->ic_state == IEEE80211_S_SCAN || (ic->ic_flags & IEEE80211_F_BGSCAN) != 0)
 				status = EINPROGRESS;
 			IFF_UNLOCKGIANT(ifp);

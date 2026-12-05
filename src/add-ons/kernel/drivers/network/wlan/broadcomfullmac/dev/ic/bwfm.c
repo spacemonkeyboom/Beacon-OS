@@ -142,6 +142,10 @@ void	 bwfm_scan_abort(struct bwfm_softc *);
 void	 bwfm_task(void *);
 void	 bwfm_watchdog_task(void *);
 void	 bwfm_link_watchdog(struct bwfm_softc *);
+#ifdef __HAIKU__
+void	 bwfm_scan_wd_task(void *);
+void	 bwfm_list_scan(struct bwfm_softc *);
+#endif
 void	 bwfm_do_async(struct bwfm_softc *,
 	     void (*)(struct bwfm_softc *, void *), void *, int);
 
@@ -207,6 +211,9 @@ bwfm_attach(struct bwfm_softc *sc)
 	sc->sc_taskq = taskq_create(DEVNAME(sc), 1, IPL_SOFTNET, 0);
 	task_set(&sc->sc_task, bwfm_task, sc);
 	task_set(&sc->sc_watchdog_task, bwfm_watchdog_task, sc);
+#ifdef __HAIKU__
+	task_set(&sc->sc_scan_wd_task, bwfm_scan_wd_task, sc);
+#endif
 	ml_init(&sc->sc_evml);
 
 	ic->ic_phytype = IEEE80211_T_OFDM;	/* not only, but not used */
@@ -637,6 +644,17 @@ bwfm_stop(struct ifnet *ifp)
 
 	ieee80211_new_state(ic, IEEE80211_S_INIT, -1);
 
+#ifdef __HAIKU__
+	/* Beacon: going down at shutdown or on a dead chip: net80211 is in
+	 * INIT now; telling the firmware is pointless and each command would
+	 * only fail (see bwfm_bus_unusable()). */
+	if (bwfm_bus_unusable(sc)) {
+		printf("%s: stop: chip %s, firmware not told\n", DEVNAME(sc),
+		    sc->sc_bus_dead ? "not answering" : "going away");
+		return;
+	}
+#endif
+
 	memset(&join, 0, sizeof(join));
 	bwfm_fwvar_cmd_set_data(sc, BWFM_C_SET_SSID, &join, sizeof(join));
 	bwfm_fwvar_cmd_set_int(sc, BWFM_C_DOWN, 1);
@@ -874,6 +892,29 @@ bwfm_update_nodes(struct bwfm_softc *sc)
 
 #ifdef __HAIKU__
 /*
+ * Beacon: may firmware commands still be sent? Not once detach started
+ * (sc_dying), not while the bus driver sees the chip not answering at all
+ * (sc_bus_dead, set and cleared by the SDIO poll thread), and not once the
+ * kernel is shutting down (gKernelShutdown, set by system_shutdown() before
+ * it kills the teams, syncs and resets the board).
+ *
+ * Why: every command waits up to a second for its reply, and a join or a
+ * leave is a bwfm_stop() + bwfm_init() of ~30 commands. On a chip that has
+ * stopped answering that was ~30 s per state change, with the state gate
+ * held, while net_server or wpa_supplicant (whose deinit marks the
+ * interface down at shutdown) sat in the ioctl. Linux brcmfmac does the
+ * same: brcmf_sdio_bus_txctl() returns -EIO at once when the bus state is
+ * not DATA.
+ */
+extern bool gKernelShutdown;
+
+int
+bwfm_bus_unusable(struct bwfm_softc *sc)
+{
+	return sc->sc_dying || sc->sc_bus_dead || gKernelShutdown;
+}
+
+/*
  * Beacon: state gate. Every firmware command sleeps for its reply in
  * bwfm_proto_bcdc_txctl() with tsleep(), and on Haiku tsleep() drops Giant.
  * OpenBSD's net80211 and bwfm assume the kernel lock is held across a whole
@@ -903,9 +944,16 @@ bwfm_state_lock(struct bwfm_softc *sc)
 	if (sc->sc_state_busy && sc->sc_state_owner == self) {
 		sc->sc_state_depth++;
 	} else {
+		/* Each waiter sleeps on its own channel (a local variable), never on
+		 * a shared one: Haiku's msleep() publishes one ConditionVariable per
+		 * sleeper keyed on the channel, and a second sleeper on the same
+		 * channel trips the "already published" assert in
+		 * ConditionVariable::Publish() -> kernel panic (0.5.2, normal join:
+		 * the ioctl path and the event task both waited here). The holder
+		 * does not wake anyone; waiters re-check every 10 ms. */
+		int wchan;
 		while (sc->sc_state_busy)
-			tsleep_nsec(&sc->sc_state_busy, PWAIT, "bwfmgate",
-			    MSEC_TO_NSEC(100));
+			tsleep_nsec(&wchan, PWAIT, "bwfmgate", MSEC_TO_NSEC(10));
 		sc->sc_state_busy = 1;
 		sc->sc_state_owner = self;
 		sc->sc_state_depth = 1;
@@ -925,7 +973,7 @@ bwfm_state_unlock(struct bwfm_softc *sc)
 		sc->sc_state_depth = 0;
 		sc->sc_state_owner = -1;
 		sc->sc_state_busy = 0;
-		wakeup(&sc->sc_state_busy);
+		/* no wakeup(): waiters poll on their own channels, see above */
 	}
 	if (!giant)
 		mtx_unlock(&Giant);
@@ -973,6 +1021,16 @@ bwfm_ioctl(struct ifnet *ifp, u_long cmd, caddr_t data)
 		}
 #endif
 		break;
+#ifdef __HAIKU__
+	case SIOCS80211SCAN:
+		/* Beacon: the Haiku wlan glue sends this for a scan request
+		 * (Network preferences, the Deskbar menu, wpa_supplicant). In
+		 * SCAN the firmware is already scanning; in RUN start a list
+		 * scan, see bwfm_list_scan(). */
+		bwfm_list_scan(sc);
+		error = 0;
+		break;
+#endif
 	case SIOCGIFMEDIA:
 	case SIOCG80211NODE:
 	case SIOCG80211ALLNODES:
@@ -1830,6 +1888,17 @@ bwfm_proto_bcdc_txctl(struct bwfm_softc *sc, int reqid, char *buf, size_t *len)
 {
 	struct bwfm_proto_bcdc_ctl *ctl, *tmp;
 	int timeout = 0;
+#ifdef __HAIKU__
+	struct bwfm_proto_bcdc_ctl *req;
+	int waited;
+
+	/* Beacon: no command can be answered (detach, shutdown, chip not
+	 * answering): fail at once. txctl owns buf on failure. */
+	if (bwfm_bus_unusable(sc)) {
+		free(buf, M_TEMP, *len);
+		return 1;
+	}
+#endif
 
 	ctl = malloc(sizeof(*ctl), M_TEMP, M_WAITOK|M_ZERO);
 	ctl->reqid = reqid;
@@ -1841,8 +1910,24 @@ bwfm_proto_bcdc_txctl(struct bwfm_softc *sc, int reqid, char *buf, size_t *len)
 		return 1;
 	}
 
+#ifdef __HAIKU__
+	/* Beacon: wait up to 1 s as OpenBSD does, but in 50 ms steps, and stop
+	 * waiting as soon as the chip is known dead or the system is going
+	 * down. Giant is held between the steps (tsleep drops it only while
+	 * sleeping) and the reply is stored under Giant, so checking
+	 * req->done here cannot miss it. */
+	req = ctl;
+	for (waited = 0; !req->done; waited += 50) {
+		if (waited >= 1000 || bwfm_bus_unusable(sc)) {
+			timeout = 1;
+			break;
+		}
+		tsleep_nsec(req, PWAIT, "bwfm", MSEC_TO_NSEC(50));
+	}
+#else
 	if (tsleep_nsec(ctl, PWAIT, "bwfm", SEC_TO_NSEC(1)))
 		timeout = 1;
+#endif
 
 	TAILQ_FOREACH_SAFE(ctl, &sc->sc_bcdc_rxctlq, next, tmp) {
 		if (ctl->reqid != reqid)
@@ -2317,7 +2402,16 @@ bwfm_scan_v0(struct bwfm_softc *sc)
 
 	if (ic->ic_flags & IEEE80211_F_ASCAN &&
 	    ic->ic_des_esslen && ic->ic_des_esslen <= BWFM_MAX_SSID_LEN)
+#ifdef __HAIKU__
+		/* Beacon: the wanted SSID plus the wildcard (zero-length, left
+		 * zeroed by M_ZERO) SSID, as Linux brcmfmac gets from cfg80211.
+		 * With only the wanted SSID the firmware reports only that
+		 * network, so while joining (or failing to join) one network
+		 * every other network vanished from the network menus. */
+		nssid = 2;
+#else
 		nssid = 1;
+#endif
 
 	chan_size = roundup(nchan * sizeof(uint16_t), sizeof(uint32_t));
 	ssid_size = sizeof(struct bwfm_ssid) * nssid;
@@ -2375,7 +2469,16 @@ bwfm_scan_v2(struct bwfm_softc *sc)
 
 	if (ic->ic_flags & IEEE80211_F_ASCAN &&
 	    ic->ic_des_esslen && ic->ic_des_esslen <= BWFM_MAX_SSID_LEN)
+#ifdef __HAIKU__
+		/* Beacon: the wanted SSID plus the wildcard (zero-length, left
+		 * zeroed by M_ZERO) SSID, as Linux brcmfmac gets from cfg80211.
+		 * With only the wanted SSID the firmware reports only that
+		 * network, so while joining (or failing to join) one network
+		 * every other network vanished from the network menus. */
+		nssid = 2;
+#else
 		nssid = 1;
+#endif
 
 	chan_size = roundup(nchan * sizeof(uint16_t), sizeof(uint32_t));
 	ssid_size = sizeof(struct bwfm_ssid) * nssid;
@@ -2427,6 +2530,9 @@ bwfm_scan_v2(struct bwfm_softc *sc)
 void
 bwfm_scan(struct bwfm_softc *sc)
 {
+#ifdef __HAIKU__
+	sc->sc_scan_started = system_time();
+#endif
 	if (sc->sc_scan_ver == 0)
 		bwfm_scan_v0(sc);
 	else
@@ -2854,6 +2960,20 @@ bwfm_rx_event_cb(struct bwfm_softc *sc, struct mbuf *m)
 		if (ic->ic_state == IEEE80211_S_INIT &&
 		    ntohl(e->msg.status) == BWFM_E_STATUS_ABORT)
 			break;
+#ifdef __HAIKU__
+		/* Beacon: list scan while associated (bwfm_list_scan()).
+		 * Partial results add nodes; the end only clears the flag.
+		 * ieee80211_end_scan() is not called: its background-scan
+		 * path would roam, and the firmware owns the association
+		 * here (roam_off, see bwfm_init()). */
+		if (ic->ic_state == IEEE80211_S_RUN &&
+		    (ic->ic_flags & IEEE80211_F_BGSCAN)) {
+			if (ntohl(e->msg.status) != BWFM_E_STATUS_PARTIAL) {
+				ic->ic_flags &= ~IEEE80211_F_BGSCAN;
+				break;
+			}
+		} else
+#endif
 		if (ic->ic_state != IEEE80211_S_SCAN) {
 			DPRINTF(("%s: scan result (%u) while not in SCAN\n",
 			    DEVNAME(sc), ntohl(e->msg.status)));
@@ -2861,6 +2981,13 @@ bwfm_rx_event_cb(struct bwfm_softc *sc, struct mbuf *m)
 		}
 		if (ntohl(e->msg.status) != BWFM_E_STATUS_SUCCESS &&
 		    ntohl(e->msg.status) != BWFM_E_STATUS_PARTIAL) {
+			/* Beacon: status 4 (ABORT) here is normally stale: a
+			 * join is several ENETRESETs (stop + init each), every
+			 * stop aborts the scan the previous init started, and
+			 * the event task (blocked on the state gate meanwhile)
+			 * sees those aborts only after the last init's scan
+			 * is running. If it was the current scan, the scan
+			 * watchdog (bwfm_scan_watchdog()) starts a new one. */
 			DPRINTF(("%s: unexpected scan result (%u)\n",
 			    DEVNAME(sc), ntohl(e->msg.status)));
 			break;
@@ -3061,6 +3188,8 @@ bwfm_scan_node(struct bwfm_softc *sc, struct bwfm_bss_info *bss, size_t len)
 void
 bwfm_link_watchdog(struct bwfm_softc *sc)
 {
+	if (bwfm_bus_unusable(sc))
+		return;
 	task_add(sc->sc_taskq, &sc->sc_watchdog_task);
 }
 
@@ -3082,6 +3211,104 @@ bwfm_watchdog_task(void *arg)
 	splx(s);
 	bwfm_state_unlock(sc);
 }
+
+#ifdef __HAIKU__
+/*
+ * Beacon: list scan while associated. OpenBSD's bwfm has no background
+ * scan, and Haiku's wlan glue made a scan request a no-op, so once
+ * associated the node table was never refreshed: the glue ages nodes out
+ * when results are read (ieee80211_clean_inactive_nodes()), and after
+ * about a minute the network menus showed only the current network (or
+ * nothing) - "I cannot scan for other networks". Here a scan request in
+ * RUN starts a firmware escan (wildcard, all channels; the firmware
+ * returns to the home channel between channels) with IEEE80211_F_BGSCAN
+ * set, so net80211 accepts the results (RSN IEs are parsed only in SCAN
+ * or with F_BGSCAN). Nodes are not freed first, unlike
+ * ieee80211_begin_bgscan(): the glue reads results one node per ioctl,
+ * so freeing them on a request would hide them from that very read.
+ * At most one list scan per 5 s. Called with the state gate held.
+ */
+void
+bwfm_list_scan(struct bwfm_softc *sc)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ifnet *ifp = &ic->ic_if;
+	uint64_t now = system_time();
+	int ascan;
+
+	if (ic->ic_opmode != IEEE80211_M_STA ||
+	    ic->ic_state != IEEE80211_S_RUN ||
+	    (ifp->if_flags & IFF_RUNNING) == 0 ||
+	    (ic->ic_flags & IEEE80211_F_BGSCAN) ||
+	    now - sc->sc_bgscan_last < 5000000)
+		return;
+	/* not in the middle of a WPA handshake */
+	if ((ic->ic_flags & IEEE80211_F_RSNON) && !ic->ic_bss->ni_port_valid)
+		return;
+
+	sc->sc_bgscan_last = now;
+	ic->ic_flags |= IEEE80211_F_BGSCAN;
+	ascan = ic->ic_flags & IEEE80211_F_ASCAN;
+	ic->ic_flags &= ~IEEE80211_F_ASCAN;	/* wildcard, not our SSID */
+	bwfm_scan(sc);
+	ic->ic_flags |= ascan;
+}
+
+/*
+ * Beacon: scan watchdog, called by the bus driver's poll thread. A scan
+ * that the firmware aborted (status 4) or that never reported its end
+ * left net80211 in SCAN for good: nothing was joined and no new results
+ * came. Restart a scan that has run for 20 s (a full escan of both bands
+ * takes a few seconds), and drop a list-scan flag older than 20 s.
+ */
+void
+bwfm_scan_watchdog(struct bwfm_softc *sc)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	uint64_t now = system_time();
+
+	if (bwfm_bus_unusable(sc))
+		return;
+	if (now - sc->sc_scan_wd_last < 5000000)
+		return;
+	if ((ic->ic_state == IEEE80211_S_SCAN ||
+	    (ic->ic_state == IEEE80211_S_RUN &&
+	    (ic->ic_flags & IEEE80211_F_BGSCAN))) &&
+	    sc->sc_scan_started != 0 && now - sc->sc_scan_started > 20000000) {
+		sc->sc_scan_wd_last = now;
+		task_add(sc->sc_taskq, &sc->sc_scan_wd_task);
+	}
+}
+
+void
+bwfm_scan_wd_task(void *arg)
+{
+	struct bwfm_softc *sc = arg;
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ifnet *ifp = &ic->ic_if;
+	uint64_t now;
+	int s;
+
+	bwfm_state_lock(sc);
+	s = splnet();
+	now = system_time();
+	if (sc->sc_scan_started != 0 && now - sc->sc_scan_started > 20000000) {
+		if (ic->ic_state == IEEE80211_S_SCAN &&
+		    (ifp->if_flags & IFF_RUNNING)) {
+			printf("%s: scan did not finish in 20 s, restarting it\n",
+			    DEVNAME(sc));
+			bwfm_scan(sc);
+		} else if (ic->ic_state == IEEE80211_S_RUN &&
+		    (ic->ic_flags & IEEE80211_F_BGSCAN)) {
+			printf("%s: list scan did not finish in 20 s\n",
+			    DEVNAME(sc));
+			ic->ic_flags &= ~IEEE80211_F_BGSCAN;
+		}
+	}
+	splx(s);
+	bwfm_state_unlock(sc);
+}
+#endif
 
 void
 bwfm_task(void *arg)
@@ -3273,6 +3500,8 @@ bwfm_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
 	/* Beacon: a wedged chip aborts every scan (SCAN -> INIT, a trickle of
 	 * IF events, never a join). 8 in a row with the interface up asks the
 	 * bus driver to restart the chip. A join resets the count. */
+	if (nstate != IEEE80211_S_RUN)
+		ic->ic_flags &= ~IEEE80211_F_BGSCAN;	/* list scan ends */
 	if (nstate == IEEE80211_S_RUN)
 		sc->sc_failed_scans = 0;
 	else if (nstate == IEEE80211_S_INIT && ic->ic_state == IEEE80211_S_SCAN

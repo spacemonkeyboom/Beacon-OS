@@ -183,9 +183,18 @@ struct bwfm_softc {
 	int			 sc_node;
 	int			 sc_initialized;
 	volatile int		 sc_restart_wanted;	/* Beacon: bus restarts chip */
+	/* Beacon: teardown. sc_dying: detach (or system shutdown) started;
+	 * sc_bus_dead: the bus driver sees the chip not answering. Either one
+	 * makes firmware commands fail at once instead of waiting for a reply
+	 * that cannot come, see bwfm_bus_unusable(). */
+	volatile int		 sc_dying;
+	volatile int		 sc_bus_dead;
 	uint32_t		 sc_if_events;		/* Beacon: IF events this window */
 	uint64_t		 sc_if_window;		/* Beacon: window start (us) */
 	uint32_t		 sc_failed_scans;	/* Beacon: SCAN -> INIT in a row */
+	uint64_t		 sc_scan_started;	/* Beacon: last escan start (us) */
+	uint64_t		 sc_bgscan_last;	/* Beacon: last list scan in RUN */
+	uint64_t		 sc_scan_wd_last;	/* Beacon: last scan watchdog */
 	/* Beacon: state gate, see bwfm_state_lock() in bwfm.c */
 	volatile int		 sc_state_busy;
 	int32_t			 sc_state_owner;	/* thread_id of the holder */
@@ -200,6 +209,7 @@ struct bwfm_softc {
 	struct taskq		*sc_taskq;
 	struct task		 sc_task;
 	struct task		 sc_watchdog_task;	/* Beacon */
+	struct task		 sc_scan_wd_task;	/* Beacon */
 	struct mbuf_list	 sc_evml;
 
 	int			 sc_bcdc_reqid;
@@ -222,9 +232,11 @@ struct bwfm_softc {
 
 void bwfm_attach(struct bwfm_softc *);
 void bwfm_link_watchdog(struct bwfm_softc *);	/* Beacon */
+void bwfm_scan_watchdog(struct bwfm_softc *);	/* Beacon */
 #ifdef __HAIKU__
 void bwfm_state_lock(struct bwfm_softc *);	/* Beacon */
 void bwfm_state_unlock(struct bwfm_softc *);	/* Beacon */
+int bwfm_bus_unusable(struct bwfm_softc *);	/* Beacon */
 #endif
 #ifdef __HAIKU__
 void bwfm_attachhook(struct bwfm_softc *);
