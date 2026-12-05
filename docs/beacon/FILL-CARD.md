@@ -34,7 +34,8 @@ would have to move.
    once.
 3. **Next restart:** when BFS mounts and finds its partition bigger than the
    volume and a reserved gap in front of the log, it grows itself before
-   anything else uses the volume (`Volume::_GrowToDevice()`). It writes zeroed
+   anything else uses the volume (`Volume::_GrowToDevice()`). If the volume
+   was not unmounted cleanly, BFS first replays its log and then grows. It writes zeroed
    bitmap blocks into the gap, flushes, and then writes the new size into the
    super block. No file data or metadata moves.
 4. On that boot, `beacon_growfs` sees that the volume fills the card. It
@@ -98,8 +99,13 @@ $T/run_chain_test.sh $B <new-layout .mmc image> <work dir>   # whole card, end t
   After a power loss the volume is either the old size (it grows on the next
   boot) or the new size, complete.
 * **The volume does not grow after a restart:** look in the syslog for
-  `bfs: grow`. The grow is skipped while the BFS log still holds
-  transactions (after a power cut). It happens on the next clean boot.
+  `bfs: grow` and `Replay log`. If the last shutdown was not clean (power
+  cut, hang at shutdown), the BFS log holds transactions: BFS replays it
+  first (`bfs: grow: log not clean, growing after the replay`) and then
+  grows (`bfs: grow: done after replaying the log`). Images built before
+  2026-12-04 evening skipped the grow on such a boot, so a board that never
+  shut down cleanly stayed at 1.4 GiB with the state `restart-pending`; a
+  newer image fixes such a card on its next boot (see FINDINGS.md).
 * **Undo or stop it:** create `/boot/system/settings/beacon/fill-card.done`
   before the first boot (on the laptop with `bfs_shell`), or delete the job
   from `/boot/system/data/launch/system`. A partition that was already grown

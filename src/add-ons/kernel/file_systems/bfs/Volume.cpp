@@ -223,6 +223,7 @@ Volume::Mount(const char* deviceName, uint32 flags)
 
 	// Beacon: grow a volume that was made with room to grow (see
 	// Initialize()) to its now larger partition, before anything uses it.
+	const bool logWasDirty = fLogStart != fLogEnd;
 	if (!IsReadOnly() && (flags & B_MOUNT_READ_ONLY) == 0)
 		_GrowToDevice(diskSize);
 
@@ -249,6 +250,41 @@ Volume::Mount(const char* deviceName, uint32 flags)
 			// is a CD...
 			// TODO: it would be nice to have a user visible alert instead
 			// of letting him just find this in the syslog.
+	}
+
+	// Beacon: the grow above is skipped while the log holds transactions
+	// (the volume was not unmounted cleanly, e.g. power cut or a hang at
+	// shutdown). The log is clean now, so try again. Before 2026-12-04 the
+	// grow was simply skipped, and a board that never shut down cleanly
+	// never grew (fill-card step 2). The block cache and the journal are
+	// rebuilt around the grow, so that the cache covers the new size and
+	// holds no block from before it. Nothing else uses the volume yet.
+	if (status == B_OK && logWasDirty && !IsReadOnly()
+		&& (flags & B_MOUNT_READ_ONLY) == 0
+		&& diskSize >= ((NumBlocks() + (1LL << fAllocationGroupShift))
+			<< BlockShift())) {
+		const off_t blocksBefore = NumBlocks();
+		delete fJournal;
+		fJournal = NULL;
+		opener.RemoveCache(true);
+		fBlockCache = NULL;
+
+		_GrowToDevice(diskSize);
+		if (NumBlocks() != blocksBefore)
+			INFORM(("grow: done after replaying the log\n"));
+
+		if ((fBlockCache = opener.InitCache(NumBlocks(), fBlockSize)) == NULL)
+			return B_ERROR;
+
+		fJournal = new(std::nothrow) Journal(this);
+		if (fJournal == NULL)
+			return B_NO_MEMORY;
+
+		status = fJournal->InitCheck();
+		if (status < B_OK) {
+			FATAL(("could not initialize journal: %s!\n", strerror(status)));
+			return status;
+		}
 	}
 
 	status = fBlockAllocator.Initialize();
@@ -620,9 +656,14 @@ Volume::CalculateLogSize(off_t numBlocks, off_t deviceSize)
 status_t
 Volume::_GrowToDevice(off_t deviceSize)
 {
-	// only with a clean log: replaying it needs the old layout
-	if (fSuperBlock.LogStart() != fSuperBlock.LogEnd())
+	// only with a clean log: replaying it needs the old layout. Mount()
+	// calls us again once the log has been replayed.
+	if (fSuperBlock.LogStart() != fSuperBlock.LogEnd()) {
+		if (deviceSize / fBlockSize > NumBlocks()) {
+			INFORM(("grow: log not clean, growing after the replay\n"));
+		}
 		return B_OK;
+	}
 
 	const uint32 blockSize = fBlockSize;
 	const uint32 bitsPerBlock = blockSize * 8;

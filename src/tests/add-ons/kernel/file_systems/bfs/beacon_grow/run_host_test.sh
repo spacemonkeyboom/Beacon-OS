@@ -113,6 +113,39 @@ shell small.img info > /dev/null
 [ "$(field small.img size_mib)" -eq 1400 ] && ok "tiny growth ignored" \
 	|| bad "tiny growth applied"
 
+# --- 9. not unmounted cleanly (log holds transactions): grows after the
+#        replay (bug seen 2026-12-04 on the Orange Pi RV: the grow was skipped
+#        on every boot after a power cut / hang at shutdown). A dirty log is
+#        caught by copying the image while bfs_shell is writing.
+rm -f dirty.img dirty_snap.img
+truncate -s 1400M dirty.img
+"$BFS_SHELL" --initialize dirty.img "Dirty" "block_size 2048; grow_reserve 262144" \
+	> /dev/null 2>&1
+printf 'cp -r :/usr/include /myfs/inc\nexit\n' | "$BFS_SHELL" dirty.img \
+	> /dev/null 2>&1 &
+writer=$!
+caught=no
+for i in $(seq 1 100); do
+	sleep 0.2
+	cp --sparse=always dirty.img dirty_snap.img 2>/dev/null || continue
+	lp=$(field dirty_snap.img log_ptr)
+	if [ -n "$lp" ] && [ "${lp%/*}" != "${lp#*/}" ]; then caught=yes; break; fi
+	kill -0 $writer 2>/dev/null || break
+done
+wait $writer
+if [ $caught = yes ]; then
+	truncate -s 8000M dirty_snap.img
+	shell dirty_snap.img info > dirty.log
+	grep -q "Replay log" dirty.log && [ "$(field dirty_snap.img size_mib)" -ge 7900 ] \
+		&& ok "dirty log: replayed, then grown ($(field dirty_snap.img log_ptr))" \
+		|| { bad "dirty log: not grown: $($SUPER dirty_snap.img)"; grep -v "replay block" dirty.log | tail; }
+	checkfs dirty_snap.img && ok "checkfs after dirty-log grow" \
+		|| bad "checkfs after dirty-log grow"
+else
+	echo "SKIP: could not catch a dirty log (writer too fast)"
+fi
+rm -f dirty_snap.img
+
 rm -f big.bin
 echo "host test done: $fails failure(s)"
 exit $fails
