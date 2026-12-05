@@ -75,14 +75,26 @@ BackgroundImage::GetBackgroundImage(const BNode* node, bool isDesktop)
 	attr_info info;
 	if (node->GetAttrInfo(kBackgroundImageInfo, &info) != B_OK) {
 		// Beacon: on first run the Desktop has no background yet; give it the
-		// Beacon wallpaper (6, chosen by the maintainer 2026-11-25),
-		// written as a normal setting so the Backgrounds
+		// Beacon wallpaper (0.6: Christmas canal with arched bridge xmas-01, chosen
+		// 2026-12-04; falls back to wallpaper 6, the 0.5 default, if the
+		// file is missing), written as a normal setting so the Backgrounds
 		// preferences show it and can change it.
+		static const char* const kDefaultWallpapers[] = {
+			"artwork/beacon-wallpaper-xmas-01.bmp",
+			"artwork/beacon-wallpaper-6.bmp",
+		};
+		if (!isDesktop)
+			return NULL;
 		BPath wallpaper;
-		if (!isDesktop
-			|| find_directory(B_SYSTEM_DATA_DIRECTORY, &wallpaper) != B_OK
-			|| wallpaper.Append("artwork/beacon-wallpaper-6.bmp") != B_OK
-			|| access(wallpaper.Path(), R_OK) != 0)
+		bool found = false;
+		for (size_t i = 0; !found
+				&& i < sizeof(kDefaultWallpapers) / sizeof(kDefaultWallpapers[0]);
+				i++) {
+			found = find_directory(B_SYSTEM_DATA_DIRECTORY, &wallpaper) == B_OK
+				&& wallpaper.Append(kDefaultWallpapers[i]) == B_OK
+				&& access(wallpaper.Path(), R_OK) == 0;
+		}
+		if (!found)
 			return NULL;
 
 		BMessage defaults;

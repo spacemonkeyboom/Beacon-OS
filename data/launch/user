@@ -52,10 +52,21 @@ target desktop {
 		# Beacon: tells the user to restart once so the whole SD card
 		# becomes usable (FILL-CARD.md)
 		launch /system/bin/beacon_growfs --notify
+		# No "requires x-vnd.Be-TSKB": beacon_growfs --notify waits for
+		# Deskbar itself. Skipped jobs that require Deskbar used to stop
+		# first-login from launching (FINDINGS.md, launch_daemon pending).
 		if {
 			not file_exists /boot/system/settings/beacon/fill-card.done
 		}
-		requires x-vnd.Be-TSKB
+	}
+
+	job beacon-splash-render {
+		# Beacon: keeps the boot splash window (decorator, tab colour,
+		# title font) in step with Appearance; cheap when nothing
+		# changed (docs/beacon/SPLASH.md)
+		# waits for Deskbar itself (no "requires", see fill-card-notice)
+		launch /system/bin/beacon_splash_render --watch
+		no_safemode
 	}
 
 	job first-login {

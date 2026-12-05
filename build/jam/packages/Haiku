@@ -286,7 +286,7 @@ SEARCH on $(userLaunchScripts) = [ FDirName $(HAIKU_TOP) data launch ] ;
 AddFilesToPackage data user_launch : $(userLaunchScripts) ;
 
 # first login scripts
-local firstLoginFiles = default_deskbar_items.sh ;
+local firstLoginFiles = default_deskbar_items.sh default_browser.sh ;
 firstLoginFiles = $(firstLoginFiles:G=first-login) ;
 SEARCH on $(firstLoginFiles)
 	= [ FDirName $(HAIKU_TOP) data system boot first_login ] ;
@@ -309,6 +309,11 @@ SEARCH on beacon-wallpaper-7.bmp beacon-wallpaper-8.bmp beacon-wallpaper-9.bmp
 	beacon-wallpaper-10.bmp beacon-wallpaper-11.bmp beacon-wallpaper-12.bmp beacon-wallpaper-13.bmp beacon-wallpaper-14.bmp = [ FDirName $(HAIKU_TOP) data artwork beacon ] ;
 SEARCH on beacon-wallpaper-christmas.bmp = [ FDirName $(HAIKU_TOP) data artwork beacon ] ;
 SEARCH on beacon-wallpaper-christmas-2.bmp = [ FDirName $(HAIKU_TOP) data artwork beacon ] ;
+# Beacon 0.6: five snowy Christmas street scenes (christmas_v1/, CREDITS.md);
+# beacon-wallpaper-xmas-01.bmp is the first-run default (BackgroundImage.cpp)
+SEARCH on beacon-wallpaper-xmas-01.bmp beacon-wallpaper-xmas-02.bmp
+	beacon-wallpaper-xmas-03.bmp beacon-wallpaper-xmas-04.bmp
+	beacon-wallpaper-xmas-05.bmp = [ FDirName $(HAIKU_TOP) data artwork beacon ] ;
 AddFilesToPackage data artwork : beacon-wallpaper.bmp beacon-wallpaper-2.bmp
 	beacon-wallpaper-3.bmp beacon-wallpaper-4.bmp
 	beacon-wallpaper-5.bmp beacon-wallpaper-6.bmp beacon-wallpaper-7.bmp
@@ -316,7 +321,10 @@ AddFilesToPackage data artwork : beacon-wallpaper.bmp beacon-wallpaper-2.bmp
 	beacon-wallpaper-11.bmp beacon-wallpaper-12.bmp beacon-wallpaper-13.bmp
 	beacon-wallpaper-14.bmp
 	beacon-wallpaper-christmas.bmp
-	beacon-wallpaper-christmas-2.bmp ;
+	beacon-wallpaper-christmas-2.bmp
+	beacon-wallpaper-xmas-01.bmp beacon-wallpaper-xmas-02.bmp
+	beacon-wallpaper-xmas-03.bmp beacon-wallpaper-xmas-04.bmp
+	beacon-wallpaper-xmas-05.bmp ;
 # Beacon: twelve cyberpunk pixel-art wallpapers (CREDITS.md), 0.5.2
 local beaconCyberWallpapers = beacon-wallpaper-cyber-01.bmp
 	beacon-wallpaper-cyber-02.bmp beacon-wallpaper-cyber-03.bmp
@@ -333,6 +341,15 @@ AddFilesToPackage data sounds : beacon-test-tone.au ;
 # Beacon: sshd starter used by data/settings/network/services
 SEARCH on beacon-sshd = [ FDirName $(HAIKU_TOP) data beacon ] ;
 AddFilesToPackage bin : beacon-sshd ;
+# Beacon: artwork for beacon_splash_render, the boot splash window
+# (Grok, data/artwork/beacon/CREDITS.md; docs/beacon/SPLASH.md)
+local beaconSplashArt = <beacon-splash>emblem_lighthouse.png
+	<beacon-splash>beacon_wordmark_transparent.png ;
+SEARCH on <beacon-splash>emblem_lighthouse.png
+	= [ FDirName $(HAIKU_TOP) data artwork beacon splash_v1 final ] ;
+SEARCH on <beacon-splash>beacon_wordmark_transparent.png
+	= [ FDirName $(HAIKU_TOP) data artwork beacon ] ;
+AddFilesToPackage data beacon splash : $(beaconSplashArt) ;
 # Beacon: Kenney "Interface Sounds" (CC0), default system sounds (see MediaFilesManager)
 local kenneySounds = [ Glob $(HAIKU_TOP)/data/sounds/kenney-interface : *.au License.txt ] ;
 AddFilesToPackage data sounds kenney-interface : $(kenneySounds) ;

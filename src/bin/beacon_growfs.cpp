@@ -331,6 +331,10 @@ notify_user()
 			fclose(file);
 		}
 		if (strncmp(state, "restart-pending", 15) == 0) {
+			// The launch job no longer "requires" Deskbar (a skipped job
+			// that required it kept first-login from launching); wait for
+			// Deskbar here so the notification has somewhere to show.
+			system("/boot/system/bin/waitfor -m application/x-vnd.Be-TSKB");
 			system("/bin/notify --type important --group 'SD card' "
 				"--title 'Using the whole SD card' "
 				"'Restart once to make the full card available.' &");

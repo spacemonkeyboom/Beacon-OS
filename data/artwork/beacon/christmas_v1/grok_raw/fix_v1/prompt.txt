@@ -1,0 +1,11 @@
+Use your image EDITING tool (do not write code to draw or retouch anything). Do not run other commands, do not touch, modify, rename or delete any existing file in this folder, and do not create any files other than the two PNGs named below.
+
+These are two Christmas desktop wallpapers that must contain NO PEOPLE AT ALL. Each still has small human figures hidden in the lit windows. Fix only that, and keep everything else exactly as it is (same composition, buildings, lights, snow, water, boats, tree, colours, blue-hour light, same 16:9 framing).
+
+1) Edit input_xmas1.png -> save as xmas1_fix.png.
+In the lit ground-floor windows of the canal houses on the LEFT side (behind the lit railing, left of the bridge) there are two dark head-and-shoulders silhouettes of people standing inside the windows. Remove them: those windows show only warm lamplight, curtains, a small Christmas tree or shelves. Check every other window on both sides too: no human figures, faces or silhouettes anywhere, and nobody on the quays, the bridge or the boats.
+
+2) Edit input_xmas3.png -> save as xmas3_fix.png.
+In the lit shop windows of the small-town square, especially the middle window of the left corner shop next to its red door, there are dark shapes that look like people inside the shops. Remove every person, face or silhouette from ALL shop windows and doors: the shop interiors show only shelves, gift boxes, toys, lamps and decorations. Keep the two blank hanging sign boards blank (no text). No people anywhere in the square or in the gazebo.
+
+Both: no text, letters, logos or watermarks. Save as PNG (convert if JPEG): xmas1_fix.png and xmas3_fix.png in this folder. Reply with one line.

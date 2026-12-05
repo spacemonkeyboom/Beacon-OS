@@ -51,5 +51,16 @@ if $(BEACON_WAVE511_FIRMWARE_DIR) && $(TARGET_ARCH) = riscv64 {
 		: nameFromMetaInfo ;
 }
 
+# Beacon: Webscape Netfarer (Firefox-based browser) as a prebuilt package from
+# github.com/spacemonkeyboom/Webscape-Netfarer releases. Set
+# BEACON_NETFARER_HPKG_DIR to the folder holding netfarer-<ver>-riscv64.hpkg and
+# BEACON_NETFARER_HPKG to its file name.
+if $(BEACON_NETFARER_HPKG_DIR) && $(BEACON_NETFARER_HPKG)
+		&& $(TARGET_ARCH) = riscv64 {
+	local netfarerPackage = <beacon-netfarer>$(BEACON_NETFARER_HPKG) ;
+	SEARCH on $(netfarerPackage) = $(BEACON_NETFARER_HPKG_DIR) ;
+	AddFilesToHaikuImage system packages : $(netfarerPackage) ;
+}
+
 # import what is shared by all images
 include [ FDirName $(HAIKU_BUILD_RULES_DIR) images definitions common-tail ] ;

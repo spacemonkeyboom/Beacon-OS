@@ -1,0 +1,17 @@
+Use your image generation tool (do not write code to draw anything). Do not run other commands, do not touch, modify, rename or delete any existing file in this folder, and do not create any files other than the five PNGs named below.
+
+Make exactly FIVE separate images, each aspect ratio 16:9, the smallest size you can produce. They are a matching SET of Christmas desktop wallpapers for a hobby computer operating system.
+
+THE MOST IMPORTANT RULE: NO PEOPLE AT ALL. No humans, no human figures, no silhouettes, no distant pedestrians, no shadows of people, no faces or figures in windows, no statues of people, no Santa, no snowmen with faces. Completely empty, quiet streets.
+
+Other rules for every image: NO text, letters, numbers or readable signs anywhere (shop signs are blank or plain shapes only), no logos, no brand names, no watermarks, no signatures. No cars parked or driving. Clean, believable architecture with straight, correctly drawn buildings, windows, railings and bridges; nothing doubled or duplicated.
+
+Shared look for the whole set: aesthetic, professional, photographic realism (like a high-end travel photograph), evening blue hour: deep blue twilight sky, warm golden Christmas lights, glowing shop windows, gentle snow falling and fresh clean snow on roofs, ledges and the ground. Calm, cosy, festive. Wide composition with a fairly calm area near the top so desktop icons stay readable.
+
+1) xmas1.png: a pretty European canal (Amsterdam-like but no real landmark): narrow tall gabled canal houses on both sides, strings of warm white lights along a small arched stone bridge and along the canal edge, dark still water reflecting the lights, fresh snow on the bridge and moored small boats, a decorated Christmas tree on the bridge.
+2) xmas2.png: a different European canal town (Bruges-like but no real landmark): old brick stepped-gable houses rising straight from the water, a curved canal, garlands with lights on the house fronts, a wide view along the water with soft reflections, snow falling.
+3) xmas3.png: a small-town American downtown square: a big lit Christmas tree in the middle of a snowy square, old two-storey brick shopfronts with glowing windows and wreaths, a small white gazebo strung with lights, old-fashioned street lamps with red bows.
+4) xmas4.png: a country village square in the European Alps: painted wooden chalets and an old stone fountain covered in snow in the middle, a tall decorated tree, warm lanterns and light garlands strung across the square, snowy mountains faintly visible in the twilight behind.
+5) xmas5.png: a decorated residential street: a gently curving snowy street of old Victorian houses with porches, each house trimmed with warm Christmas lights, wreaths on the doors, lit trees in the front windows, snow-covered front gardens and fences, old street lamps, untouched snow on the road.
+
+Save each as PNG (convert if JPEG): xmas1.png, xmas2.png, xmas3.png, xmas4.png, xmas5.png in this folder. Reply with one line.

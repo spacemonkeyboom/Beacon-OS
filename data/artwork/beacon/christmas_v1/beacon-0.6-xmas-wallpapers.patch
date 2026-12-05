@@ -1,0 +1,91 @@
+--- a/build/jam/packages/Haiku
++++ b/build/jam/packages/Haiku
+@@ -309,6 +309,11 @@
+ 	beacon-wallpaper-10.bmp beacon-wallpaper-11.bmp beacon-wallpaper-12.bmp beacon-wallpaper-13.bmp beacon-wallpaper-14.bmp = [ FDirName $(HAIKU_TOP) data artwork beacon ] ;
+ SEARCH on beacon-wallpaper-christmas.bmp = [ FDirName $(HAIKU_TOP) data artwork beacon ] ;
+ SEARCH on beacon-wallpaper-christmas-2.bmp = [ FDirName $(HAIKU_TOP) data artwork beacon ] ;
++# Beacon 0.6: five snowy Christmas street scenes (christmas_v1/, CREDITS.md);
++# beacon-wallpaper-xmas-03.bmp is the first-run default (BackgroundImage.cpp)
++SEARCH on beacon-wallpaper-xmas-01.bmp beacon-wallpaper-xmas-02.bmp
++	beacon-wallpaper-xmas-03.bmp beacon-wallpaper-xmas-04.bmp
++	beacon-wallpaper-xmas-05.bmp = [ FDirName $(HAIKU_TOP) data artwork beacon ] ;
+ AddFilesToPackage data artwork : beacon-wallpaper.bmp beacon-wallpaper-2.bmp
+ 	beacon-wallpaper-3.bmp beacon-wallpaper-4.bmp
+ 	beacon-wallpaper-5.bmp beacon-wallpaper-6.bmp beacon-wallpaper-7.bmp
+@@ -316,7 +321,10 @@
+ 	beacon-wallpaper-11.bmp beacon-wallpaper-12.bmp beacon-wallpaper-13.bmp
+ 	beacon-wallpaper-14.bmp
+ 	beacon-wallpaper-christmas.bmp
+-	beacon-wallpaper-christmas-2.bmp ;
++	beacon-wallpaper-christmas-2.bmp
++	beacon-wallpaper-xmas-01.bmp beacon-wallpaper-xmas-02.bmp
++	beacon-wallpaper-xmas-03.bmp beacon-wallpaper-xmas-04.bmp
++	beacon-wallpaper-xmas-05.bmp ;
+ # Beacon: twelve cyberpunk pixel-art wallpapers (CREDITS.md), 0.5.2
+ local beaconCyberWallpapers = beacon-wallpaper-cyber-01.bmp
+ 	beacon-wallpaper-cyber-02.bmp beacon-wallpaper-cyber-03.bmp
+--- a/src/kits/tracker/BackgroundImage.cpp
++++ b/src/kits/tracker/BackgroundImage.cpp
+@@ -75,14 +75,26 @@
+ 	attr_info info;
+ 	if (node->GetAttrInfo(kBackgroundImageInfo, &info) != B_OK) {
+ 		// Beacon: on first run the Desktop has no background yet; give it the
+-		// Beacon wallpaper (6, chosen by the maintainer 2026-11-25),
+-		// written as a normal setting so the Backgrounds
++		// Beacon wallpaper (0.6: Christmas town square xmas-03, chosen
++		// 2026-12-04; falls back to wallpaper 6, the 0.5 default, if the
++		// file is missing), written as a normal setting so the Backgrounds
+ 		// preferences show it and can change it.
++		static const char* const kDefaultWallpapers[] = {
++			"artwork/beacon-wallpaper-xmas-03.bmp",
++			"artwork/beacon-wallpaper-6.bmp",
++		};
++		if (!isDesktop)
++			return NULL;
+ 		BPath wallpaper;
+-		if (!isDesktop
+-			|| find_directory(B_SYSTEM_DATA_DIRECTORY, &wallpaper) != B_OK
+-			|| wallpaper.Append("artwork/beacon-wallpaper-6.bmp") != B_OK
+-			|| access(wallpaper.Path(), R_OK) != 0)
++		bool found = false;
++		for (size_t i = 0; !found
++				&& i < sizeof(kDefaultWallpapers) / sizeof(kDefaultWallpapers[0]);
++				i++) {
++			found = find_directory(B_SYSTEM_DATA_DIRECTORY, &wallpaper) == B_OK
++				&& wallpaper.Append(kDefaultWallpapers[i]) == B_OK
++				&& access(wallpaper.Path(), R_OK) == 0;
++		}
++		if (!found)
+ 			return NULL;
+ 
+ 		BMessage defaults;
+--- a/data/artwork/beacon/CREDITS.md
++++ b/data/artwork/beacon/CREDITS.md
+@@ -32,6 +32,11 @@
+ | beacon-wallpaper-14.bmp | AI-generated with Grok (xAI), supplied by the Beacon maintainer; no real person depicted | 2026-11-25 | 1792x1008; the original wallpaper 6 (rv70 default), restored at the maintainer's request 2026-12-03; converted to BMP (JPEG metadata dropped) |
+ | beacon-wallpaper-christmas.bmp | supplied by the Beacon maintainer | 2026-11-25 | holiday wallpaper; converted to BMP (JPEG metadata dropped) |
+ | beacon-wallpaper-christmas-2.bmp | Falkenpost, CC0 1.0, https://commons.wikimedia.org/wiki/File:California_Desert.jpg | 2026-11-30 | 1792x1008 sand dunes. Replaces the earlier holiday picture. |
++| beacon-wallpaper-xmas-01.bmp | AI-generated with Grok (xAI), supplied by the Beacon maintainer; no real person depicted | 2026-12-04 | 1792x1008, snowy European canal at blue hour, lit arched bridge with a Christmas tree, gabled canal houses, moored boats; no people (two window silhouettes removed by Grok edits); Grok PNG scaled 1.4x, converted to BMP (metadata dropped); raw + prompts in christmas_v1/grok_raw |
++| beacon-wallpaper-xmas-02.bmp | AI-generated with Grok (xAI), supplied by the Beacon maintainer; no real person depicted | 2026-12-04 | 1792x1008, snowy curved canal with stepped-gable brick houses strung with Christmas lights, reflections on the water; no people; Grok PNG scaled 1.4x, converted to BMP (metadata dropped); raw + prompts in christmas_v1/grok_raw |
++| beacon-wallpaper-xmas-03.bmp | AI-generated with Grok (xAI), supplied by the Beacon maintainer; no real person depicted | 2026-12-04 | 1792x1008, small-town square in the snow: lit Christmas tree, gazebo, brick shopfronts with wreaths and red-bow street lamps; blank sign boards; no people (figures in the shop windows and a Santa-like shape in the door glass removed by Grok edits). 0.6 default desktop; Grok PNG scaled 1.4x, converted to BMP (metadata dropped); raw + prompts in christmas_v1/grok_raw |
++| beacon-wallpaper-xmas-04.bmp | AI-generated with Grok (xAI), supplied by the Beacon maintainer; no real person depicted | 2026-12-04 | 1792x1008, Alpine village square in the snow: painted chalets, stone fountain, lit tree and light garlands, mountains at dusk; no people; Grok PNG scaled 1.4x, converted to BMP (metadata dropped); raw + prompts in christmas_v1/grok_raw |
++| beacon-wallpaper-xmas-05.bmp | AI-generated with Grok (xAI), supplied by the Beacon maintainer; no real person depicted | 2026-12-04 | 1792x1008, decorated residential street: Victorian porches trimmed with Christmas lights, wreaths, picket fences, fresh snow; no people; Grok PNG scaled 1.4x, converted to BMP (metadata dropped); raw + prompts in christmas_v1/grok_raw |
+ 
+ Colours: blue #0144B5 ("Be"), red #E7111B ("acon"), after the classic BeOS blue/red.
+ The lettering is original artwork, not the BeOS logo.
+@@ -40,6 +45,15 @@
+ `data/artwork/riscv/README.md`). RISC-V and the RISC-V logo are registered
+ trademarks of RISC-V International; Beacon is not affiliated with them.
+ 
++## Christmas wallpapers v1 (christmas_v1/, 2026-12-04)
++
++| File | Made by | Date | Notes |
++|---|---|---|---|
++| christmas_v1/grok_raw/set_v1/xmas1..5.png | Grok image generation (xAI) via grok-bridge, prompt alongside | 2026-12-04 | 1280x720, five snowy blue-hour Christmas street scenes. Original art, no references supplied. xmas1 and xmas3 rejected for figures in windows (kept for the record). |
++| christmas_v1/grok_raw/fix_v1/xmas1_fix.png, xmas3_fix.png | Grok image editing (xAI) via grok-bridge, prompt alongside | 2026-12-04 | edit retake: xmas3 shop windows cleaned; xmas1 still had two window silhouettes. |
++| christmas_v1/grok_raw/fix2_v1/crop_*_fix.png | Grok image editing (xAI) via grok-bridge, prompt alongside | 2026-12-04 | close-up crop edits removing the last figures; pasted back by christmas_v1/src/make_wallpapers.py with a feathered blend. |
++| christmas_v1/final/*.bmp, previews/* | scaled, composited and converted by Claude (src/make_wallpapers.py) | 2026-12-04 | Beacon's own processing, MIT. |
++
+ ## Boot splash v1 (splash_v1/, 2026-12-04)
+ 
+ | File | Made by | Date | Notes |

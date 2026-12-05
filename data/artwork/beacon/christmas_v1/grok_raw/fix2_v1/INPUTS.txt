@@ -1,0 +1,1 @@
+inputs made by Claude: crop_canal.png = ../fix_v1/xmas1_fix.png box (140,330,360,454) x5 Lanczos; crop_door.png = ../fix_v1/xmas3_fix.png box (160,440,300,519) x8 Lanczos. SHA-256 unchanged after the call.

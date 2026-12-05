@@ -1,0 +1,11 @@
+Use your image EDITING tool (do not write code to draw or retouch anything). Do not run other commands, do not touch, modify, rename or delete any existing file in this folder, and do not create any files other than the two PNGs named below.
+
+Both input images are enlarged close-up crops from Christmas wallpapers that must contain NO PEOPLE and NO human-like figures at all. Edit each one to remove the figures, keep the SAME size (pixel dimensions), the SAME framing and perspective, and keep every other detail exactly as it is (window frames, bricks, railing, Christmas lights, snow, colours, warm lamplight).
+
+1) crop_canal.png -> save as crop_canal_fix.png.
+There are two dark human silhouettes: one person standing INSIDE the tall lit window in the middle of the image (head and shoulders against the warm light, just left of centre), and one dark person-shaped figure standing in front of the window to its left, behind the glowing string-light railing. Remove both completely. Where they were, show only the empty warm lit window (glass panes, window bars, soft curtains or a lamp) and the plain wall and railing.
+
+2) crop_door.png -> save as crop_door_fix.png.
+This is a red shop door with two glass panes. In the left glass pane there is a small red-and-white shape that could look like a Santa figure. Replace it with plain shelves of small wrapped gift boxes, like the right pane. No figures, dolls, Santa or faces.
+
+No text, letters, logos or watermarks. Save as PNG (convert if JPEG): crop_canal_fix.png and crop_door_fix.png in this folder. Reply with one line.

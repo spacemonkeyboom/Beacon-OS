@@ -1,0 +1,1 @@
+inputs: ../set_v1/xmas1.png, ../set_v1/xmas3.png (copied in as input_xmas1.png / input_xmas3.png; SHA-256 unchanged after the call)

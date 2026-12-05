@@ -1843,6 +1843,12 @@ LaunchDaemon::_LaunchJob(Job* job, uint32 options)
 		if (pending != NULL && _LaunchJob(pending, 0)) {
 			// Remove the job from the pending list once its in the launch
 			// queue, so that is not being launched again next time.
+			// Beacon: the entry was never actually removed, so with two or
+			// more pending jobs the loop handled the first one again and
+			// again and never reached the others (a skipped
+			// beacon-fill-card-notice kept first-login, which also
+			// requires Deskbar, from ever launching: no tray icons).
+			job->Pending().Remove(index);
 			index--;
 			count--;
 		}
