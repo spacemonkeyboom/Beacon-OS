@@ -1,0 +1,11 @@
+Use your image_gen tool (do not write code to draw). Make exactly ONE image, aspect ratio 16:9, the smallest size you can produce. Do not run other commands or touch other files.
+
+It is original artwork for the boot screen of a hobby operating system called Beacon. Style: polished late-1990s desktop software look (crisp 1997-1999 workstation user interface), clean sharp edges, light from the top-left, subtle bevels, calm and professional. NO logos or brand marks anywhere. The only text allowed is the single word written in the tab described below.
+
+The image is split into two halves side by side.
+
+LEFT HALF: background one flat solid slate blue #3D5A80 (no gradient, no texture). In its centre, a startup window panel, wider than tall (about 3:2), seen straight on (flat, not in perspective): a light neutral grey (#D9D9D9) rectangular panel with a crisp 2-pixel bevel (white top and left edges, mid-grey bottom and right edges) and a thin dark grey outer border. Sitting on top of the panel at its upper-left corner, attached to it, is a short rounded-top title TAB in warm golden yellow (#FFCC00 with a slightly darker yellow bottom edge and a light top highlight), about one third of the panel width, containing the word "Beacon" in small clean black sans-serif letters, spelled exactly B-e-a-c-o-n. The inside of the panel is EMPTY plain light grey (leave it blank for a logo that will be added later), with only a very faint engraved horizontal line near the bottom. A soft dark drop shadow falls below and to the right of the panel onto the blue background.
+
+RIGHT HALF: background one flat solid slate blue #3D5A80. In the centre, one large emblem icon: a white and red striped lighthouse on a small grey rock, isometric 3D rendering, with a warm golden-yellow lamp glowing at the top and a few short soft rays of yellow light, crisp late-1990s icon style, no outline thicker than one pixel, with plenty of blue margin around it.
+
+Save as PNG to panel.png in this folder (convert if JPEG). Write only that file. Reply one line.

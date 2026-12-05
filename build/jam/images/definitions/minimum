@@ -93,6 +93,7 @@ SYSTEM_BIN = [ FFilterByBuildFeatures
 	resattr
 	resizefs
 	beacon_growfs
+	beacon_splash_render	# Beacon: boot splash window (SPLASH.md)
 	rmattr
 	rmindex
 	roster

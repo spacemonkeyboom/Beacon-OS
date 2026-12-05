@@ -145,10 +145,14 @@ main(stage2_args *args)
 #endif
 
 			// set up kernel args version info
+			// Beacon: only send the fields that are used, so a new loader
+			// still boots older kernels (kernel_args.h)
 			gKernelArgs.kernel_args_size = sizeof(kernel_args);
 			gKernelArgs.version = CURRENT_KERNEL_ARGS_VERSION;
-			if (gKernelArgs.ucode_data == NULL)
-				gKernelArgs.kernel_args_size = kernel_args_size_v1;
+			if (gKernelArgs.boot_splash_panel == NULL) {
+				gKernelArgs.kernel_args_size = gKernelArgs.ucode_data == NULL
+					? kernel_args_size_v1 : kernel_args_size_v1_ucode;
+			}
 
 			// clone the boot_volume KMessage into kernel accessible memory
 			// note, that we need to 8-byte align the buffer and thus allocate

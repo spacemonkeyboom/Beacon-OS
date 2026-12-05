@@ -101,6 +101,11 @@ _start(kernel_args *bootKernelArgs, int currentCPU)
 		&& bootKernelArgs->kernel_args_size == kernel_args_size_v1) {
 		sKernelArgs.ucode_data = NULL;
 		sKernelArgs.ucode_data_size = 0;
+		sKernelArgs.boot_splash_panel = NULL;
+	} else if (bootKernelArgs->version == CURRENT_KERNEL_ARGS_VERSION
+		&& bootKernelArgs->kernel_args_size == kernel_args_size_v1_ucode) {
+		// Beacon: a loader that drew no cached splash panel
+		sKernelArgs.boot_splash_panel = NULL;
 	} else if (bootKernelArgs->kernel_args_size != sizeof(kernel_args)
 		|| bootKernelArgs->version != CURRENT_KERNEL_ARGS_VERSION) {
 		// This is something we cannot handle right now - release kernels
@@ -297,7 +302,7 @@ main2(void* /*unused*/)
 	start_system_profiler(SYSTEM_PROFILE_SIZE, SYSTEM_PROFILE_STACK_DEPTH,
 		SYSTEM_PROFILE_INTERVAL);
 #endif
-	boot_splash_init(sKernelArgs.boot_splash);
+	boot_splash_init(sKernelArgs.boot_splash, sKernelArgs.boot_splash_panel);
 
 	commpage_init_post_cpus();
 #ifdef _COMPAT_MODE

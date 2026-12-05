@@ -113,11 +113,39 @@ typedef struct kernel_args {
 	FixedWidthPointer<void> ucode_data;
 	uint32	ucode_data_size;
 
+	// Beacon: where the boot loader drew the cached splash panel and the
+	// stage icons (NULL: built-in placement). See boot_splash_panel_info.
+	FixedWidthPointer<struct boot_splash_panel_info> boot_splash_panel;
+
 } _PACKED kernel_args;
 
 
+// Beacon: geometry of the cached boot splash panel (docs/beacon/SPLASH.md),
+// allocated with kernel_args_malloc(). Screen coordinates.
+#define BOOT_SPLASH_PANEL_INFO_VERSION	1
+
+typedef struct boot_splash_panel_info {
+	uint32	version;
+	int32	panel_left;
+	int32	panel_top;
+	uint32	panel_width;
+	uint32	panel_height;
+	int32	icons_left;
+	int32	icons_top;
+	uint32	icon_spacing;	// 0: built-in columns side by side
+} _PACKED boot_splash_panel_info;
+
+
+// Sizes the loader may pass, oldest first. A loader only sends the bigger
+// sizes when it fills the fields they add, so older kernels keep booting
+// with a new loader whenever those features are not used.
 const size_t kernel_args_size_v1 = sizeof(kernel_args)
-	- sizeof(FixedWidthPointer<void>) - sizeof(uint32);
+	- sizeof(FixedWidthPointer<void>) - sizeof(uint32)
+	- sizeof(FixedWidthPointer<void>);
+	// without ucode_data, ucode_data_size, boot_splash_panel
+const size_t kernel_args_size_v1_ucode = sizeof(kernel_args)
+	- sizeof(FixedWidthPointer<void>);
+	// without boot_splash_panel (Haiku's full v1 layout)
 
 
 #endif	/* KERNEL_BOOT_KERNEL_ARGS_H */

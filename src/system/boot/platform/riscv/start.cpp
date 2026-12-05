@@ -115,6 +115,7 @@ convert_kernel_args()
 	fix_address(gKernelArgs.edid_info);
 	fix_address(gKernelArgs.debug_output);
 	fix_address(gKernelArgs.boot_splash);
+	fix_address(gKernelArgs.boot_splash_panel);
 	#if defined(__x86_64__) || defined(__x86__)
 	fix_address(gKernelArgs.ucode_data);
 	fix_address(gKernelArgs.arch_args.apic);

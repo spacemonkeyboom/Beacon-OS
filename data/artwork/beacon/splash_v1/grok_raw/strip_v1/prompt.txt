@@ -1,0 +1,18 @@
+Use your image_gen tool (do not write code to draw). Make exactly ONE image, aspect ratio 16:9, the smallest size you can produce. Do not run other commands or touch other files.
+
+It is original artwork for the boot screen of a hobby operating system called Beacon: a horizontal strip of SEVEN icons that light up one by one while the computer starts. Style: polished late-1990s desktop icon art (crisp 1997-1999 workstation software look), isometric 3D rendering with light from the top-left, clean sharp edges, subtle shading, smooth gradients, no outlines thicker than one pixel. Professional and calm. NO text, NO letters, NO numbers, NO logos or brand marks anywhere.
+
+Background of the whole image: one flat solid slate blue #3D5A80 (no gradient, no texture, no vignette), filling the image edge to edge.
+
+In the middle of the image, one single straight horizontal row of seven JIGSAW PUZZLE PIECES joined edge to edge into one strip, all the same size and height, filling about 90 percent of the image width, the strip centred vertically. Each piece is a thick square tile of light warm grey bevelled plastic (#D8D8D8 face, lighter top and left bevel, darker bottom and right bevel), with a thin warm golden-yellow (#F2C200) stripe along its top edge. The pieces interlock: every piece has ONE round puzzle knob in the middle of its RIGHT side that fits into a matching round socket cut into the middle of the LEFT side of the next piece. The first piece has a straight left side, the last piece has a straight right side, and all tops and bottoms are straight. A thin dark seam line separates neighbouring pieces. A soft short dark drop shadow falls below and to the right of the strip onto the blue background.
+
+On the face of each piece, centred, one small colourful isometric emblem (each emblem fits inside the square part of its piece, not on the knob), in this order from left to right:
+1. a small green plug-in circuit module (a little card with gold edge contacts)
+2. an open blue file folder with papers
+3. a green circuit board with a few black chips
+4. a hard disk drive: a flat silver metal box seen from above at an angle, with a small blue label area (blank)
+5. a square processor chip with gold pins around its edges
+6. a memory module: a long green stick with black chips in a row
+7. a white and red striped lighthouse with a warm yellow lamp glowing at its top and short rays of light
+
+Save as PNG to strip.png in this folder (convert if JPEG). Write only that file. Reply one line.

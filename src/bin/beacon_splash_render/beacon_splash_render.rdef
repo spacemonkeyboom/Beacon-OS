@@ -1,0 +1,8 @@
+/*
+ * Beacon: beacon_splash_render runs as a background watcher (launch job
+ * "--watch"), so it must not show up in Deskbar's application list. MIT.
+ */
+
+resource app_signature "application/x-vnd.Beacon-splash-render";
+
+resource app_flags B_EXCLUSIVE_LAUNCH | B_BACKGROUND_APP;

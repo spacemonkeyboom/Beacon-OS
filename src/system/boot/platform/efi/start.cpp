@@ -96,6 +96,7 @@ convert_kernel_args()
 	fix_address(gKernelArgs.edid_info);
 	fix_address(gKernelArgs.debug_output);
 	fix_address(gKernelArgs.boot_splash);
+	fix_address(gKernelArgs.boot_splash_panel);
 
 	arch_convert_kernel_args();
 

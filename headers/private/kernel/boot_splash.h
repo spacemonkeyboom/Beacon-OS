@@ -28,7 +28,10 @@ enum {
 extern "C" {
 #endif
 
-void boot_splash_init(uint8 * boot_splash);
+struct boot_splash_panel_info;
+
+void boot_splash_init(uint8 * boot_splash,
+	const struct boot_splash_panel_info* panel);
 void boot_splash_uninit(void);
 void boot_splash_set_stage(int stage);
 

@@ -1,0 +1,75 @@
+SubDir HAIKU_TOP src bin beacon_splash_render ;
+
+# Beacon: renders the boot splash window ("System Starting") with app_server's
+# own decorator and drawing code, offscreen, and writes the boot loader's panel
+# cache. See README.md. MIT.
+
+# shim/ must come first: its Desktop.h and SATDecorator.h replace the
+# app_server headers of the same names (see the comments in them).
+UseHeaders [ FDirName $(SUBDIR) shim ] ;
+
+local appServerDir = [ FDirName $(HAIKU_TOP) src servers app ] ;
+UseHeaders $(appServerDir) ;
+UseHeaders [ FDirName $(appServerDir) decorator ] ;
+UseHeaders [ FDirName $(appServerDir) drawing ] ;
+UseHeaders [ FDirName $(appServerDir) drawing Painter ] ;
+UseHeaders [ FDirName $(appServerDir) drawing Painter drawing_modes ] ;
+UseHeaders [ FDirName $(appServerDir) font ] ;
+UseHeaders [ FDirName $(HAIKU_TOP) src add-ons decorators FlatDecorator ] ;
+UseHeaders [ FDirName $(HAIKU_TOP) src add-ons decorators BeDecorator ] ;
+UsePrivateHeaders app graphics interface shared storage support ;
+UseLibraryHeaders agg ;
+UseBuildFeatureHeaders freetype ;
+
+local decoratorSources = Decorator.cpp TabDecorator.cpp DefaultDecorator.cpp ;
+local addOnSources = FlatDecorator.cpp BeDecorator.cpp ;
+local appServerSources = Angle.cpp DrawState.cpp IntPoint.cpp IntRect.cpp
+	MultiLocker.cpp RGBColor.cpp ServerBitmap.cpp ServerCursor.cpp
+	ServerFont.cpp SystemPalette.cpp ;
+local drawingSources = drawing_support.cpp ;
+	# also in libasdrawing.a, but libpainter.a (linked after it) needs it
+local fontSources = AppFontManager.cpp FontCache.cpp FontCacheEntry.cpp
+	FontEngine.cpp FontFamily.cpp FontManager.cpp FontStyle.cpp
+	GlobalFontManager.cpp ;
+
+Includes [ FGristFiles DecoratorRender.cpp AppServerStubs.cpp
+		$(decoratorSources) $(addOnSources) $(appServerSources) $(fontSources) ]
+	: [ BuildFeatureAttribute freetype : headers ] ;
+
+# background app: not listed in Deskbar (see the rdef)
+AddResources beacon_splash_render : beacon_splash_render.rdef ;
+
+Application beacon_splash_render :
+	beacon_splash_render.cpp
+	DecoratorRender.cpp
+	AppServerStubs.cpp
+
+	$(decoratorSources)
+	$(addOnSources)
+	$(appServerSources)
+	$(fontSources)
+	$(drawingSources)
+	:
+	libasdrawing.a libpainter.a libagg.a
+	[ BuildFeatureAttribute freetype : library ]
+	be translation shared [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;
+
+# after Application: the Object rule resets SEARCH on its sources
+SEARCH on [ FGristFiles $(decoratorSources) ]
+	= [ FDirName $(appServerDir) decorator ] ;
+SEARCH on [ FGristFiles FlatDecorator.cpp ]
+	= [ FDirName $(HAIKU_TOP) src add-ons decorators FlatDecorator ] ;
+SEARCH on [ FGristFiles BeDecorator.cpp ]
+	= [ FDirName $(HAIKU_TOP) src add-ons decorators BeDecorator ] ;
+SEARCH on [ FGristFiles $(appServerSources) ] = $(appServerDir) ;
+SEARCH on [ FGristFiles $(fontSources) ] = [ FDirName $(appServerDir) font ] ;
+SEARCH on [ FGristFiles $(drawingSources) ]
+	= [ FDirName $(appServerDir) drawing ] ;
+
+# both add-ons export the same entry point; linked together they need
+# distinct names (this tool creates the add-on objects directly)
+ObjectDefines FlatDecorator.cpp
+	: instantiate_decor_addon=beacon_splash_instantiate_flat ;
+ObjectDefines BeDecorator.cpp
+	: instantiate_decor_addon=beacon_splash_instantiate_be ;

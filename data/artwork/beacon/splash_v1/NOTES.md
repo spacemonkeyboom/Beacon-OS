@@ -88,3 +88,16 @@ no Apple/Be icons. Prompts asked for no logos or brand marks.
 Beacon's own work, MIT. Artwork generated with Grok (xAI) image generation
 from the prompts stored next to each sheet, then processed by Claude; logged in
 `../CREDITS.md` and `~/beacon/netfarer/art/credit_log.txt`.
+
+## Window tab and the user panel cache (2026-12-04, Beacon 0.6)
+
+* The Grok "Beacon" tab is gone. `src/make_splash.py` (`replace_tab()`)
+  clears it, rebuilds the panel's top-left bevel from the plain border, and
+  draws a real Beacon window tab with `src/flat_tab.py`: FlatDecorator
+  layout and colours, default tab colour 160,192,255, title "System
+  Starting" in Noto Sans Bold 12 (the noto package in
+  `generated.*/download`, or `$BEACON_SPLASH_FONT`). `BEACON_SPLASH_TAB_FONT_SIZE`
+  changes the size (default 12, as app_server).
+* At boot, a user's own panel (their decorator, tab colour and font) from
+  `/boot/system/settings/beacon/splash/panel.bsp` replaces this panel; this
+  one is the fallback. Design, file format and tests: `docs/beacon/SPLASH.md`.

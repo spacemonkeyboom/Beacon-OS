@@ -228,15 +228,25 @@ beacon_draw_riscv_screen(void)
 			: ((uint32)rgb[2] << 16 | (uint32)rgb[1] << 8 | rgb[0]);
 	};
 
+	uint32 left = (width - kRiscvLogoWidth) / 2;
+	uint32 top = (height - kRiscvLogoHeight) / 2;
+
+	// Fill around the logo rectangle only: the runs below cover every pixel
+	// of it. Painting it with the background first blanked the logo for a
+	// moment whenever the screen was drawn again (a tear in the centre).
 	uint32 background = pack(kRiscvLogoBackground);
 	for (uint32 y = 0; y < height; y++) {
 		uint32* row = frameBuffer + y * stride;
-		for (uint32 x = 0; x < width; x++)
+		bool logoRow = y >= top && y < top + kRiscvLogoHeight;
+		for (uint32 x = 0; x < width; x++) {
+			if (logoRow && x == left) {
+				x += kRiscvLogoWidth - 1;
+				continue;
+			}
 			row[x] = background;
+		}
 	}
 
-	uint32 left = (width - kRiscvLogoWidth) / 2;
-	uint32 top = (height - kRiscvLogoHeight) / 2;
 	uint32 x = 0, y = 0;
 	for (size_t i = 0; i + 1 < sizeof(kRiscvLogoRuns); i += 2) {
 		uint32 color = pack(&kRiscvLogoPalette[kRiscvLogoRuns[i + 1] * 3]);
@@ -360,7 +370,21 @@ platform_switch_to_logo(void)
 	if (!sModeChosen)
 		get_mode_from_settings();
 
+#ifdef __riscv
+	// Beacon: U-Boot's GOP SetMode() always clears the screen to black
+	// through the cached port (gop_set_mode -> gop_blt_video_fill), even
+	// when the mode does not change; U-Boot only has mode 0. That black
+	// went over the RISC-V screen until it was drawn again, after the
+	// splash images were decompressed: with splash v1 (865 KB of pixels,
+	// was 181 KB) the gap became long enough to see as a tear. Only set
+	// the mode when it really changes.
+	bool modeChanged = sGraphicsOutput->Mode == NULL
+		|| sGraphicsOutput->Mode->Mode != (uint32_t)sGraphicsMode;
+	if (modeChanged)
+		sGraphicsOutput->SetMode(sGraphicsOutput, sGraphicsMode);
+#else
 	sGraphicsOutput->SetMode(sGraphicsOutput, sGraphicsMode);
+#endif
 	gKernelArgs.frame_buffer.physical_buffer.start =
 		sGraphicsOutput->Mode->FrameBufferBase + gFrameBufferAliasOffset;
 	gKernelArgs.frame_buffer.physical_buffer.size =
@@ -383,9 +407,12 @@ platform_switch_to_logo(void)
 	// arch_start turns it back on, which blanked the splash for seconds and
 	// showed it twice. Keep the RISC-V screen up while the loader works and
 	// draw the splash once, after the display is back (arch_start.cpp).
+	// If the mode did change, the RISC-V screen is drawn again at once,
+	// before the slow part (decompressing the splash images).
+	if (modeChanged)
+		beacon_draw_riscv_screen();
 	video_set_splash_deferred(true);
 	video_display_splash(gKernelArgs.frame_buffer.physical_buffer.start);
-	beacon_draw_riscv_screen();
 #else
 	video_display_splash(gKernelArgs.frame_buffer.physical_buffer.start);
 #endif
