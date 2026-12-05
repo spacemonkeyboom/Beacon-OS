@@ -547,6 +547,90 @@ dma_delete(dma_area& a)
 }
 
 
+// Stream DMA kept between streams (2026-12-04). Seen on the Orange Pi RV:
+// Netfarer played 720p in hardware, was killed with kill -9, and every
+// later stream failed with B_NO_MEMORY until a power cycle. The killed
+// stream WAS torn down (its areas were gone from `listarea 1`, the next
+// STREAM_OPEN and CREATE_INSTANCE worked), but the next INIT_SEQ needed a
+// fresh physically contiguous run below 4 GiB (vm_page_allocate_page_run
+// failed for 14450 pages = 56 MiB even after stealing cached pages):
+// while the browser ran, the kernel grew wired slab areas and the
+// browser's own pages landed inside the run the first stream had used.
+// So areas a stream frees are parked here and handed to the next stream:
+// once one stream got its memory, the following ones reuse the same pages.
+// Only called with sStreamLock held. Freed in wave511_stream_shutdown().
+static const uint32 kDmaCacheSlots = 2 + 16;	// ring+work, task, frames
+static const size_t kDmaCacheMaxBytes = 160 * 1024 * 1024;
+static dma_area sDmaCache[kDmaCacheSlots];		// size 0 = empty slot
+static size_t sDmaCacheBytes;
+
+
+static void
+dma_cache_flush(void)
+{
+	for (uint32 i = 0; i < kDmaCacheSlots; i++) {
+		if (sDmaCache[i].size != 0)
+			dma_delete(sDmaCache[i]);
+		sDmaCache[i].size = 0;
+	}
+	sDmaCacheBytes = 0;
+}
+
+
+// A cached area of at least `size` (the smallest that fits), else a new
+// one. If a new one cannot be had, the parked areas (too small) are freed
+// so their pages can join a longer run, and it is tried once more.
+static status_t
+dma_get(dma_area& a, const char* name, size_t size)
+{
+	size = (size + B_PAGE_SIZE - 1) & ~(size_t)(B_PAGE_SIZE - 1);
+	int32 best = -1;
+	for (uint32 i = 0; i < kDmaCacheSlots; i++) {
+		if (sDmaCache[i].size >= size && (best < 0
+				|| sDmaCache[i].size < sDmaCache[best].size))
+			best = (int32)i;
+	}
+	if (best >= 0) {
+		a = sDmaCache[best];
+		a.used = 0;
+		sDmaCacheBytes -= a.size;
+		sDmaCache[best].id = -1;
+		sDmaCache[best].size = 0;
+		return B_OK;
+	}
+	status_t status = dma_create(a, name, size);
+	if (status != B_OK && sDmaCacheBytes != 0) {
+		INFO("dma: freeing %" B_PRIuSIZE " KiB of parked stream areas and "
+			"retrying %s\n", sDmaCacheBytes / 1024, name);
+		dma_cache_flush();
+		status = dma_create(a, name, size);
+	}
+	return status;
+}
+
+
+// Parks an area the VPU no longer uses (never call it for areas a wedged
+// instance may still own), or frees it when the cache is full.
+static void
+dma_put(dma_area& a)
+{
+	if (a.id < 0)
+		return;
+	if (sDmaCacheBytes + a.size <= kDmaCacheMaxBytes) {
+		for (uint32 i = 0; i < kDmaCacheSlots; i++) {
+			if (sDmaCache[i].size == 0) {
+				sDmaCache[i] = a;
+				sDmaCacheBytes += a.size;
+				a.id = -1;
+				a.size = 0;
+				return;
+			}
+		}
+	}
+	dma_delete(a);
+}
+
+
 // #pragma mark - commands
 
 
@@ -2094,13 +2178,14 @@ stream_init_state(stream_state& st)
 // for everything needed a single physically contiguous run of task (~23
 // MiB) + all frames (~7 MiB each at 1080p), about 94 MiB at 1080p, which a
 // board with fragmented memory could not find below 4 GiB (B_NO_MEMORY at
-// "sequence"). Now the largest run is the task buffer.
+// "sequence"). Now the largest run is the task buffer. Areas go back to
+// the stream DMA cache (dma_put), not to the system.
 static void
 stream_free_frames(stream_state& st)
 {
-	dma_delete(st.b);
+	dma_put(st.b);
 	for (uint32 i = 0; i < kMaxFbs; i++)
-		dma_delete(st.fb[i]);
+		dma_put(st.fb[i]);
 }
 
 
@@ -2304,7 +2389,8 @@ stream_teardown(stream_state& st)
 			atomic_get64(&sDmaBytes) / 1024);
 		st.wedged = true;
 	} else {
-		dma_delete(st.a);
+		// The instance is destroyed: the VPU no longer touches them.
+		dma_put(st.a);
 		stream_free_frames(st);
 	}
 	if (st.s.flush.area >= 0)
@@ -2314,9 +2400,11 @@ stream_teardown(stream_state& st)
 	if (!st.wedged)
 		atomic_set(&sDecodeBusy, 0);
 	stream_init_state(st);
-	// Should read 0 KiB in 0 areas after every stream unless wedged.
+	// Unless wedged, everything held is parked for the next stream.
 	INFO("stream: closed; driver DMA %" B_PRId64 " KiB in %" B_PRId32
-		" areas\n", atomic_get64(&sDmaBytes) / 1024, atomic_get(&sDmaAreas));
+		" areas, %" B_PRIuSIZE " KiB of it parked for the next stream\n",
+		atomic_get64(&sDmaBytes) / 1024, atomic_get(&sDmaAreas),
+		sDmaCacheBytes / 1024);
 }
 
 
@@ -2393,7 +2481,8 @@ stream_open(stream_state& st, const wave511_stream_open& req)
 		goto fail;
 	st.fwVersion = rd(s.regs, W5_RET_FW_VERSION);
 
-	status = dma_create(st.a, "wave511 stream ring+work",
+	// may be a parked area from an earlier stream, possibly larger
+	status = dma_get(st.a, "wave511 stream ring+work",
 		st.ringBytes + WAVE521DEC_WORKBUF_SIZE + B_PAGE_SIZE);
 	if (status != B_OK)
 		goto fail;
@@ -2404,9 +2493,10 @@ stream_open(stream_state& st, const wave511_stream_open& req)
 		goto fail;
 	INFO("stream: instance open, ring %" B_PRIu32 " KiB, queue %" B_PRIu32
 		" frames, max %" B_PRIu32 "x%" B_PRIu32 "; driver DMA %" B_PRId64
-		" KiB in %" B_PRId32 " areas\n", st.ringBytes / 1024, st.queueMax,
-		st.maxW, st.maxH, atomic_get64(&sDmaBytes) / 1024,
-		atomic_get(&sDmaAreas));
+		" KiB in %" B_PRId32 " areas, %" B_PRIuSIZE " KiB parked\n",
+		st.ringBytes / 1024, st.queueMax, st.maxW, st.maxH,
+		atomic_get64(&sDmaBytes) / 1024, atomic_get(&sDmaAreas),
+		sDmaCacheBytes / 1024);
 	return B_OK;
 
 fail:
@@ -2544,14 +2634,15 @@ stream_seq_result(stream_state& st)
 		+ mvSize + fbcYSize + fbcCSize + 4 * 4096;
 	// a sequence change re-runs this: never overwrite live areas
 	stream_free_frames(st);
-	status = dma_create(st.b, "wave511 stream task", taskSize);
+	// largest run first; parked areas from an earlier stream are reused
+	status = dma_get(st.b, "wave511 stream task", taskSize);
 	if (status != B_OK)
 		return status;
 	memset(st.b.virt, 0, st.b.size);
 	flush_phys(s.flush, st.b.phys, st.b.size);
 	for (uint32 i = 0; i < st.fbCount; i++) {
 		dma_area& a = st.fb[i];
-		status = dma_create(a, "wave511 stream frame", perFrame);
+		status = dma_get(a, "wave511 stream frame", perFrame);
 		if (status != B_OK)
 			return status;
 		size_t c = dma_take(a, cLuma + cChroma);
@@ -2595,10 +2686,11 @@ stream_seq_result(stream_state& st)
 		B_PRIu32 " t%" B_PRIu32 " b%" B_PRIu32 ", profile %" B_PRIu32
 		", min fb %" B_PRIu32 ", %" B_PRIu32 " buffers, task %" B_PRIuSIZE
 		" bytes, %" B_PRIuSIZE " KiB per frame; driver DMA %" B_PRId64
-		" KiB in %" B_PRId32 " areas\n", st.picW, st.picH, st.cropL,
-		st.cropR, st.cropT, st.cropB, st.profile, st.minFb, st.fbCount,
-		taskSize, perFrame / 1024, atomic_get64(&sDmaBytes) / 1024,
-		atomic_get(&sDmaAreas));
+		" KiB in %" B_PRId32 " areas, %" B_PRIuSIZE " KiB parked\n",
+		st.picW, st.picH, st.cropL, st.cropR, st.cropT, st.cropB,
+		st.profile, st.minFb, st.fbCount, taskSize, perFrame / 1024,
+		atomic_get64(&sDmaBytes) / 1024, atomic_get(&sDmaAreas),
+		sDmaCacheBytes / 1024);
 	st.phase = WAVE511_PHASE_READY;
 	return B_OK;
 }
@@ -3162,6 +3254,17 @@ wave511_stream_release(void)
 	sStream.rowBuf = NULL;
 	mutex_unlock(&sStreamLock);
 	atomic_set(&sStreamClaimed, 0);
+}
+
+
+void
+wave511_stream_shutdown(void)
+{
+	// Driver unload: no descriptor is open any more. Areas a wedged
+	// stream kept are not in the cache and stay.
+	mutex_lock(&sStreamLock);
+	dma_cache_flush();
+	mutex_unlock(&sStreamLock);
 }
 
 

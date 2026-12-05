@@ -43,6 +43,20 @@ builds the Annex-B stream, calls the ioctl, compares the checksum with the
 software reference, and writes a PGM. `--stream` exercises the streaming
 API and checks Y and chroma against an ffmpeg raw yuv420p file.
 
+DMA memory: every buffer is a `B_32_BIT_CONTIGUOUS` kernel area (the
+VPU takes 32-bit addresses). The task buffer (~23 MiB at any picture size)
+and each frame buffer are separate areas. When a stream closes (also when
+its client was killed: the `free` hook tears it down after the dead team's
+descriptor goes), its areas are parked, after `DESTROY_INSTANCE`, and the
+next stream reuses them (`dma_get()`/`dma_put()` in `decode.cpp`, up to
+160 MiB). Without that, a stream after a long browser session could not
+get a new contiguous run below 4 GiB and failed with B_NO_MEMORY until
+reboot (2026-12-04). Parked areas are freed at driver unload; areas a
+timed-out instance may still own are kept and the decoder stays busy
+until reboot. The syslog prints the driver's DMA total and the parked
+part at open, sequence and close, and the free memory on a failed
+allocation.
+
 No interrupt handler is installed (PLIC 13 stays masked); completion is
 polled. GPIO is never touched. The display alias `0x400000000` is never
 added to a DMA address. `B_UNCACHED_MEMORY` is not relied on.

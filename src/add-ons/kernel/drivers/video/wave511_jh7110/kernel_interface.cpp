@@ -510,6 +510,7 @@ static void
 wave511_uninit_driver(void* cookie)
 {
 	wave511_driver* driver = (wave511_driver*)cookie;
+	wave511_stream_shutdown();
 	if (driver->regsArea >= 0)
 		delete_area(driver->regsArea);
 	driver->regs = NULL;

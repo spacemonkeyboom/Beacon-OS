@@ -26,6 +26,9 @@ status_t wave511_run_decode_test(wave511_decode_test* request);
 // bounded; keeps the DMA areas if the VPU may still own them).
 status_t wave511_stream_claim(void);
 void wave511_stream_release(void);
+// Driver unload: frees the DMA areas parked between streams (a closed
+// stream's areas are kept for the next one; see dma_get() in decode.cpp).
+void wave511_stream_shutdown(void);
 // `buffer` is the caller's (user) ioctl buffer.
 status_t wave511_stream_control(uint32 op, void* buffer, size_t length);
 
