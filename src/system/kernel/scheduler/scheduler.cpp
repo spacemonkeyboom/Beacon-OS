@@ -291,7 +291,14 @@ static inline void
 switch_thread(Thread* fromThread, Thread* toThread)
 {
 	// notify the user debugger code
-	if ((fromThread->flags & THREAD_FLAGS_DEBUGGER_INSTALLED) != 0)
+	// Beacon: also when a profiling timer is still installed. The debugger
+	// can be uninstalled (THREAD_FLAGS_DEBUGGER_INSTALLED cleared by another
+	// CPU) while this thread runs with its per-CPU profiling timer armed;
+	// skipping the hook would leave that timer queued on this CPU to fire on
+	// an unrelated thread. installed_timer is only set by this thread on its
+	// own CPU, so the unlocked read is safe here.
+	if ((fromThread->flags & THREAD_FLAGS_DEBUGGER_INSTALLED) != 0
+		|| fromThread->debug_info.profile.installed_timer != NULL)
 		user_debug_thread_unscheduled(fromThread);
 
 	// stop CPU time based user timers

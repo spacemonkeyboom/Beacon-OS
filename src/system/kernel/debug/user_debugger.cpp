@@ -62,7 +62,7 @@ static timer sProfilingTimers[SMP_MAX_CPUS];
 
 
 static void schedule_profiling_timer(Thread* thread, bigtime_t interval);
-static int32 profiling_event(timer* unused);
+static int32 profiling_event(timer* timer);
 static void profiling_flush(void*);
 
 static status_t ensure_debugger_installed();
@@ -1497,12 +1497,26 @@ profiling_flush(void*)
 	Called with interrupts disabled.
 */
 static int32
-profiling_event(timer* /*unused*/)
+profiling_event(timer* timer)
 {
 	Thread* thread = thread_get_current_thread();
 	thread_debug_info& debugInfo = thread->debug_info;
 
 	SpinLocker threadDebugInfoLocker(debugInfo.lock);
+
+	// Beacon: the timer that fired must be the one the current thread owns.
+	// A per-CPU profiling timer can be left queued after its thread stopped
+	// owning it (debugger uninstalled while the thread ran, so the scheduler
+	// skipped user_debug_thread_unscheduled(); or B_DEBUG_MESSAGE_START_PROFILER
+	// cleared installed_timer while an old timer was still pending). It then
+	// fires on whatever thread runs on this CPU, whose installed_timer is
+	// NULL: "page fault with interrupts disabled", store at NULL + 0x20
+	// (timer::hook). Just mark the stale timer unscheduled and ignore it.
+	if (debugInfo.profile.installed_timer != timer) {
+		timer->hook = NULL;
+		return B_HANDLED_INTERRUPT;
+	}
+
 	debugInfo.profile.installed_timer->hook = NULL;
 	debugInfo.profile.installed_timer = NULL;
 
@@ -2433,7 +2447,12 @@ debug_nub_thread(void *)
 							threadDebugInfo.profile.profile_kernel = profileKernel;
 							threadDebugInfo.profile.flush_needed = false;
 							threadDebugInfo.profile.interval_left = interval;
-							threadDebugInfo.profile.installed_timer = NULL;
+							// Beacon: don't reset installed_timer here: a timer
+							// left from an earlier profiling run may still be
+							// queued on the thread's CPU, and orphaning it makes
+							// profiling_event() find a NULL installed_timer. It
+							// is normally NULL already; if not, the pending
+							// timer simply samples into the new buffer.
 							threadDebugInfo.profile.image_event = imageEvent;
 							threadDebugInfo.profile.last_image_event
 								= imageEvent;
