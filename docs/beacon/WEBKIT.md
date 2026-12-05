@@ -64,4 +64,7 @@ Haiku's riscv64 build-packages snapshot:
   because upstream has no index for a changed list. haikuwebkit is kept out
   of that index, since its vendor is not "Haiku Project".
 * `build/jam/DefaultBuildProfiles` enables WebPositive for riscv64 and adds
-  haikuwebkit as a package file.
+  haikuwebkit as a package file. Leave that enable in place. Beacon always
+  ships WebPositive. Once Netfarer is integrated, Netfarer is the default
+  browser and WebPositive stays installed. Integration waits on a watchable
+  Wave511 decode (`VIDEO.md`). Do not remove WebPositive to make room for it.

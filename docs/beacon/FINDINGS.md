@@ -25,6 +25,13 @@ confirmed.
   `src/system/kernel/arch/riscv64/arch_int.cpp`, `beacon_spurious_page_fault()`.
   It logs the first 8 cases; we see a few per boot.
 
+### Profiling panic: a leftover per-CPU profiling timer fires on another thread (2026-12-04) — pending (kernel built, not yet on a board)
+* **Seen (Orange Pi RV, profiling Netfarer with `profile`):** `PANIC: page fault with interrupts disabled` in `profiling_event(timer*)+0x1e`, storePageFault, tval `0x20`, from `timer_interrupt` while thread "Worker Launcher" was in `thread_exit()` → `delete_sem_internal()` (`serial-logs/profiler-panic-2026-12-04_v1/panic-excerpt.log`). `0x20` is `offsetof(struct timer, hook)`: the first thing `profiling_event()` does after taking the lock is `debugInfo.profile.installed_timer->hook = NULL`, and the current thread's `installed_timer` was NULL. It had already run `clear_thread_debug_info()` in `thread_exit()`, so this timer was not its own. Not the U74 stale-TLB fault above (the address is NULL+0x20).
+* **Why:** `user_debugger.cpp` keeps one profiling timer per CPU and assumes that the thread on that CPU owns it. The scheduler cancels the timer in `user_debug_thread_unscheduled()`, but only if `THREAD_FLAGS_DEBUGGER_INSTALLED` is set (`scheduler.cpp` `switch_thread()`). When the debugger detaches (`nub_thread_cleanup()` → `update_threads_debugger_installed_flag()`, e.g. `profile` quitting), another CPU clears that flag on every thread. Profiled threads that are running keep their timers armed. At the next context switch the hook is skipped, so the timer stays in that CPU's queue and later fires on whatever thread runs there. A second route: `B_DEBUG_MESSAGE_START_PROFILER` set `installed_timer = NULL` while a timer from an earlier run (`STOP_PROFILER` does not cancel it) could still be queued. Upstream Haiku has the same code (latest upstream change to the file, 2026-12-03, is unrelated).
+* **Fix:** (1) `profiling_event()` now gets its `timer*` and ignores a timer that is not the current thread's `installed_timer`: it marks it unscheduled (`hook = NULL`) and returns. (2) `switch_thread()` also calls `user_debug_thread_unscheduled()` when `fromThread->debug_info.profile.installed_timer != NULL`, so a running thread's timer is always cancelled on its own CPU, even after the debugger is gone (`thread_resumes()` still re-arms only with a debugger). (3) START_PROFILER no longer overwrites `installed_timer`.
+* **Files:** `src/system/kernel/debug/user_debugger.cpp` (`profiling_event()`, START_PROFILER), `src/system/kernel/scheduler/scheduler.cpp` (`switch_thread()`).
+* **Test:** profile Netfarer (and other multi-threaded apps) many times, including quitting `profile` while the target runs and threads exit. Expect no panic.
+
 ### X512's riscv64 fixes (from X547/haiku `riscv-milkv-titan`) — pending
 Cherry-picked with authorship kept: same-team check on context switch,
 SBI timer clear, i-cache coherency, misaligned-access fixes (kernel and
@@ -229,6 +236,56 @@ be a statement (`do { } while (0)`) or an `if/else` breaks.
 * **Files:** `src/add-ons/kernel/drivers/video/wave511_jh7110/decode.cpp`
   (`dma_create()`, `dma_delete()`, `stream_free_frames()`,
   `stream_seq_result()`, `stream_teardown()`, end of the decode test).
+* **Note (2026-12-04 evening):** this fix is commit b1bb056530, but the
+  working tree's `decode.cpp` had been put back to the v0.5.2 tag copy
+  (about 14:14, during the release build) and stayed so; images built from
+  the tree after that (incl. test-shutdown-2026-12-04) did NOT have it (no
+  "driver DMA" lines in the syslog). Re-applied in the tree with the entry
+  below.
+
+### Wave511: after a client is killed, every later stream fails with B_NO_MEMORY — not a leak, contiguous memory (2026-12-04) — pending (compile-tested)
+* **Seen:** Orange Pi RV, image test-shutdown-2026-12-04. Netfarer played a
+  720p H.264 clip on the Wave511; that Netfarer was killed with `kill -9`
+  with the stream open; the next Netfarer fell back to software:
+  `stream: instance open ...` then
+  `vm_page_allocate_page_run(): Failed to allocate run of length 14450
+  (0 785920) in second iteration` and `stream: sequence failed: Out of
+  memory (reason 0x0)`. Every later stream failed until a power cycle.
+* **Why (from the board, read-only):** the killed stream was torn down
+  properly: the `free` hook runs when the dead team's descriptor goes
+  (`wave511_free()` -> `stream_teardown()`: abort in flight,
+  `DESTROY_INSTANCE`, delete areas); no "keeping DMA areas" error, so the
+  busy-until-reboot path did not fire; the next `STREAM_OPEN` (one
+  descriptor only) and `CREATE_INSTANCE` worked; and `listarea 1` later
+  shows no `wave511 stream` area at all. What failed is the next INIT_SEQ
+  allocation: 14450 pages = 56 MiB physically contiguous below 4 GiB (task
+  buffer + 11 frames in one area), and the kernel could not find such a
+  run even after stealing cached pages. The 8 GiB board has only 3 GiB
+  below 4 GiB; while the browser ran, the kernel added wired 8 MiB slab
+  areas (five between the two streams in the log) and the browser's pages
+  filled the run the first stream had freed, so no run that long came back
+  until reboot. Linux's wave5 avoids this with CMA (a reserved region from
+  which contiguous runs can always be had).
+* **Fix:** (1) separate areas for task buffer and each frame (b1bb056530,
+  re-applied): largest run ~23 MiB instead of 56-94 MiB. (2) A stream's
+  areas are parked when it closes, after the instance is destroyed, and
+  the next stream takes them (smallest parked area that fits, up to 160
+  MiB parked): once one stream got its memory, play / kill / play reuses
+  the same pages and does not need a new contiguous run. If a needed size
+  is not parked and cannot be allocated, the parked areas are freed and it
+  is retried once. Areas a wedged instance may still own are never parked.
+  The parked areas are freed when the driver unloads. Syslog lines now say
+  how much the driver holds and how much of it is parked.
+* **Cost:** after the first hardware stream the driver keeps up to 160 MiB
+  (55 MiB at 720p) pinned below 4 GiB until reboot or driver unload.
+* **Files:** `src/add-ons/kernel/drivers/video/wave511_jh7110/decode.cpp`
+  (`dma_get()`, `dma_put()`, `dma_cache_flush()`, `stream_free_frames()`,
+  `stream_teardown()`, `stream_open()`, `stream_seq_result()`,
+  `wave511_stream_shutdown()`), `decode.h`, `kernel_interface.cpp`
+  (`wave511_uninit_driver()`).
+* **Reusable:** any Haiku-family driver that needs large contiguous DMA
+  buffers per session (camera, video, display overlay): keep them across
+  sessions instead of asking the VM for a long run every time.
 
 ## Translators
 
@@ -244,6 +301,17 @@ background is a JPEG). We ship BMP wallpapers until it is fixed.
   `HDMI_AUDIO_PLAN.md`. Known: timer feeder sometimes runs up to 30 ms late
   (audible pops); DMA is the planned fix.
 
+### JH7110 HDMI audio played at half speed (I2S TX0 at 32 fs) (2026-12-04) — confirmed (Orange Pi RV, 0.6: measured 48223-48317 Hz on HDMI, sounds right by ear)
+* **Seen:** Netfarer/YouTube over HDMI "slow, low pitched, crackly, breaks"; the jack on the same stream sounds right. Syslog: `stats (hdmi)` ~24169 Hz measured (= 48339.8 / 2) in every window, also on rv37 (2026-11-20, before the CPU boost; the "normal pitch" check then was by ear). Jack: 48339 Hz.
+* **Why:** the HDMI sink clocked the DesignWare I2S TX0 at 32 fs (bclk = mclk / 8, lrck_mst = bclk_mst / 32, 16 bit clocks per channel). The FIFO then drains at half the LRCK: frames per window = TXFE refills x 4 and some ticks find the FIFO above threshold, so the FIFO was full and the feeder was not the limit. Linux (StarFive's upstream `dwc-i2s.c`, `jh7110_i2stx0_clk_cfg()`) and the chip's reset values use 64 fs: bclk = mclk / 4, lrck_mst = bclk_mst_inv / 64, CCR 0x00. Not the CPU boost: audio_root hangs off PLL2 and the boot clock dump is identical with and without it.
+* **Fix:** 64 fs / bclk_mst_inv / CCR 0x00 by default (`I2sHdmi.cpp`, `Engine.cpp`); old setup via `i2s_bclk_fs 32`; the driver prints an ERROR when a sink drains at the wrong rate with few underruns.
+* **Reusable:** on the JH7110 (and likely other DW I2S slaves fed by a CRG LRCK) use 64 fs for S16, not data width x 2.
+
+### Kernel dprintf() stalls a CPU ~87 us per character (serial debug on) (2026-12-04) — confirmed from logs
+* **Seen:** audio feeder `max late` ~29 ms in windows where the 330-character stats line was printed; 8-22 ms stalls from other drivers' lines (jack too).
+* **Why:** `debug_output()` writes to the polled 8250 UART (115200 baud) with interrupts off under `sSpinlock`; other CPUs that dprintf meanwhile spin with interrupts off. A timer-fed 16-frame FIFO (0.35 ms) underruns.
+* **Fix (audio driver):** stats only for the first window after start/switch, on a wrong rate, on new underruns (max once a minute), at stop (`stats_s <n>` for the old behaviour). Kernel-wide (open): asynchronous serial output, or boot without serial debug output on user images; DMA for audio.
+
 ## Web browser
 
 ### HaikuWebKit 1.10.0 + WebPositive on riscv64 — confirmed
@@ -256,6 +324,31 @@ cross-compiling; GL/EGL must be optional without Mesa. Haiku's riscv64
 build-packages snapshot is too old for WebKit's dependencies; the image
 builder needs a locally generated HaikuPorts index (`RepositoryRules`) and
 rejects packages whose vendor is not "Haiku Project" in that index.
+
+### Netfarer (Firefox 160) JIT: misaligned loads trap to firmware on the U74 (2026-12-04) — confirmed on the board (Orange Pi RV)
+* **Seen:** some JS operations cost ~500 ns each instead of a few ns: comparing a string to a constant (`s === "example"`), `obj[key]` with a non-atom key, `DataView` reads at odd offsets.
+* **Why:** SpiderMonkey's riscv64 backend reports `SupportsUnalignedAccesses() == true` and `SupportsFastUnalignedFPAccesses() == true`, so its `load/store*Unaligned` helpers are plain `lw/ld/sw/sd`, Ion's DataView path loads directly, and the inline string-vs-constant compare reads 8/4 bytes at character offsets. The SiFive U74 has no misaligned access in hardware; each one traps to OpenSBI, which emulates it (~500-700 ns). Clang's C/C++ code is safe: `riscv64-unknown-haiku` does not enable `+unaligned-scalar-mem`, so `memcpy`-style reads become byte loads.
+* **Fix:** the `*Unaligned` helpers use byte loads/stores (`loadBytewiseAny`/`storeBytewiseAny`), `SupportsFastUnalignedFPAccesses()` returns false, Ion's DataView fast path only covers 1-byte types on riscv64, and `branchIfNotStringCharsEquals` compares one character at a time on riscv64. Board, 1 GHz, ns per op: string compare 560 -> 50, `obj[nonAtomKey]` 840 -> 170, misaligned `getFloat64` 780 -> 40. Patch `beacon-ion-0003-riscv64-unaligned-helpers-bytewise.patch` (on top of 0001, which did the same for Baseline Interpreter operand reads and irregexp). The integer DataView part (`CodeGenerator.cpp`) is built but not yet measured on the board.
+* **Reusable:** any SpiderMonkey/V8-style JIT on cores without hardware misaligned access (U74, U54, many embedded RISC-V parts). A quick check from userland: time a loop of `lw` at an odd address (~500 ns means firmware emulation).
+
+### Netfarer (Firefox 160) JIT: quadratic branch chains in the riscv64 assembler made YouTube take 4 minutes (2026-12-04) — confirmed on the board (Orange Pi RV, 1.5 GHz)
+* **Seen:** the YouTube watch page took 234-254 s to finish loading; one content-process main thread sat at 100% CPU the whole time while the JS helper threads were idle.
+* **Why:** a thread sampler built on the debug nub (stop thread, read registers and stack, continue; no kernel profiler) put 97% of samples in `Assembler::jumpChainGetNextLink`, called from the Baseline compiler for the shared `postBarrierSlot_` label. Uses of an unbound label form a chain through the branch instructions. When the newest use is out of short range (jal ±1 MB, conditional branch ±4 KB), `branchOffset()` walks the whole chain and appends the new branch at the tail without moving the head, so every later use of that label walks the chain again: O(n^2). On ARM64 the same logic rarely triggers (128 MB range).
+* **Fix:** `MacroAssemblerRiscv64::UseShortBranch` picks the long form (auipc+jalr) when the label is unbound and its newest use is out of short range; the long branch reaches the head and is inserted at the front (O(1)). Board: YouTube load-stop 252 s -> 44.5-46.7 s; a 110 000-element array literal test 29.7 s -> 2.1 s with identical results. Patch `beacon-ion-0004-riscv64-label-chain-no-quadratic.patch`.
+* **Reusable:** any port with short branch ranges that uses the vixl-style linked label chains (riscv64, loong64-like backends). Symptom: one thread pegged inside the JIT compiler on big scripts.
+
+### Haiku libroot `memcpy` falls back to a byte loop when source and destination alignments differ (2026-12-04) — slowness measured on the board; OS fix pending (built, host + qemu tested)
+* **Seen:** the generic riscv64 `memcpy` (`src/system/libroot/posix/string/arch/generic/generic_memcpy.c`) copies 220-230 MB/s whenever `src` and `dst` have different alignment mod 8 (6-7x slower than its aligned case); it was the top function on Netfarer's parent main thread (6%). The same pattern was in musl `memmove.c` (byte loop unless the alignments match), the generic `memcmp.c` (byte loop unless both are 8-aligned) and `strcmp.c` (byte loop unless both are 4-aligned). The kernel used the same `generic_memcpy.c`, so `user_memcpy()`/`user_memset()` (setjmp + `memcpy`, `arch/generic/user_memory.h`) and every kernel copy had it too, and so did the EFI boot loader and `runtime_loader`.
+* **Why:** the SiFive U74 (JH7110) has no misaligned access in hardware; a misaligned `ld`/`sd` traps to OpenSBI (~500-700 ns), so portable code that cannot assume misaligned access falls back to bytes.
+* **Fix (in the OS, replaces the Netfarer `mmapfix_fastmem` preload):** new riscv64 cores in `src/system/libroot/posix/string/arch/riscv64/beacon_string_riscv64.h` (plain C, RV64GC, MIT): align the destination, then 8x-unrolled aligned 8-byte copies; when the source alignment differs, aligned source loads are shifted and merged (`(prev >> 8k) | (next << (64-8k))`), never a misaligned access. `memmove` copies backward with the same scheme when needed; `memcpy` is `memmove` (one compare up front), so programs that relied on the old forward-copying `memcpy` with overlapping buffers keep working. `memset` uses aligned unrolled 8-byte stores; `memcmp` compares words (shifted for mismatched alignment); `strcmp` compares words for any alignment pair, loading the next word only after the bytes already held were checked for the NUL, so no load ever crosses into a page the string does not reach. Wired into libroot (`riscv64_*.c` in that directory; generic `memcmp.c`/`strcmp.c` and musl `memmove.c` left out for riscv64), the kernel (`src/system/kernel/lib/arch/riscv64/Jamfile`, `src/system/kernel/lib/Jamfile`), `runtime_loader` and the EFI boot loader (`src/system/boot/Jamfile`). libroot's exported symbols and versions are unchanged. musl `strlen`/`memchr`/`strchr`/`strcpy` already use aligned-only word reads (or bytes) and were left as they are. Design notes and board commands: [fastmem-riscv64.md](fastmem-riscv64.md).
+* **Tests:** `src/tests/system/libroot/posix/string/riscv64_fastmem_test.c` (every src/dst alignment 0-15, sizes 0-1024 plus large, guard bytes, overlaps in both directions, data ending before a `PROT_NONE` page) passes on x86_64 (gcc -O0/-O2/-O3, clang + UBSan) and under qemu-riscv64 (gcc 13 and clang 19 riscv64 code). Board speed: pending (the Netfarer preload of the same idea was 4-7x faster in the mismatched cases).
+* **Build note:** jam does not re-merge a `MergeObject` when a source is only removed from its list; delete the stale merged objects once (`posix_string.o`, `posix_musl.o`, `posix_musl_string.o`, `kernel_lib_posix.o`, `kernel_lib_posix_arch_riscv64.o`, `boot_libroot_*.o`, `libruntime_loader*.a`) or the link fails with duplicate `memmove`/`memcmp`/`strcmp`.
+* **Reusable:** any OS or libc on cores without fast misaligned access (U74, U54, many embedded RISC-V and older ARM parts). The header has no Haiku dependencies.
+
+### Netfarer: uBlock Origin holds every request for ~18 s on the first launch of a profile (2026-12-04) — confirmed on the board
+* **Seen:** right after a fresh profile starts, one request stalls for 17-19 s (the HTTP log shows `nsHttpChannel::Suspend called from script: WebRequest.sys.mjs`).
+* **Why:** uBO's blocking `webRequest` listener cannot answer while its extension process compiles the 8 bundled filter lists (~18 s at 1-1.5 GHz). The uBO setting `suspendUntilListsAreLoaded=false` does not help. From the second launch on, uBO loads its "selfie" cache and the stall is gone (warm per-request overhead is small).
+* **Note:** this is not what makes YouTube slow. A warm YouTube load spends ~3.5 min in the content process with no network traffic (investigation ongoing).
 
 ## Clock wrong after every boot (no battery-backed RTC)
 
@@ -309,8 +402,77 @@ is in RUN but nothing has been received for 3 minutes.
 
 ## Restart hangs ("pmic_ops: cannot read pmic power register")
 
-*Open.* `shutdown -r` stops everything, then fails to reset the board through
-the PMIC, so the board hangs until power-cycled.
+*Pending (fix in arch_jh7110_restart.cpp, first image test-restart-2026-12-04,
+not yet on a board).* A software restart or power-off on JH7110 boards stops
+everything, then the board firmware fails to reset the board through the PMIC
+and the board hangs until power-cycled. **It has never worked on Beacon:**
+VisionFive 2 Lite and Orange Pi RV 2026-11-26 (unified-01), and the only
+software restart on 2026-12-04 (test-shutdown, Orange Pi RV, serial log
+`serial-logs/wifi-panic-2026-12-04_v1/serial-161712.log` line 21222:
+`shutdown: file systems synced, restarting`, then OpenSBI
+`pmic_ops: cannot read pmic power register`, hang). Every other "U-Boot SPL"
+in that log is the user pulling the power, not a restart (corrected
+2026-12-04; an earlier version of this entry counted them as good restarts).
+Restart works under Linux on the same boards and firmware.
+
+* **What the firmware does** (Orange Pi / StarFive SPI firmware: OpenSBI v1.2,
+  StarFive `platform/generic/starfive/jh7110.c` + `lib/utils/i2c/dw_i2c.c`,
+  read as reference): SRST -> `pm_system_reset()` -> turn on the I2C5 APB
+  clock only if the whole clock register reads 0 (SYSCRG 0x228 + 4 * 5) ->
+  power off all device power domains (PMU 0x17030000, waits for mode 0x3) ->
+  read AXP15060 (I2C5, 0x36) register 0x32 -> write it back with bit 7 (+ bit
+  6 for restart). Its DesignWare driver only writes IC_ENABLE 0, IC_TAR,
+  IC_ENABLE 1 (no wait), then polls TFE and RFNE for 20 ms each. It never
+  programs IC_CON (addressing mode, speed, master), the SCL counts or the SDA
+  hold, never aborts or clears a failed transfer and never touches the I2C5
+  reset: it relies on whoever used I2C5 last having programmed it. Any
+  failure -> the message above and `sbi_hart_hang()`, no fallback.
+* **Why it fails after Beacon and not after Linux (likely root cause):**
+  U-Boot's ExitBootServices removes its I2C5 device and asserts the I2C5
+  reset (SYSCRG 0x300 bit 17 = reset 81); the loader's display replay then
+  releases it again. Every boot logs it:
+  `BEACON-DISP: syscrg +0x300: 0xffe7efcc -> 0xffe5efcc`. So under Beacon
+  I2C5 comes out of that reset with **all registers at their hardware reset
+  defaults**, and nothing in Beacon ever programs it again (no Beacon kernel
+  driver touches I2C5; the loader's own PMIC access happens before the reset
+  and is wiped by it). At SRST OpenSBI therefore talks with the reset-default
+  IC_CON / SCL counts, which on a DesignWare block are synthesis choices (the
+  default IC_CON can select 10-bit addressing and fast/high speed), and the
+  AXP15060 does not answer. Under Linux, i2c-designware programs IC_CON
+  (7-bit master, standard/fast), the SCL counts and SDA hold at probe and
+  they stay programmed, so OpenSBI's minimal driver works. Not yet proven on
+  the board: the new kernel logs the register values it finds at boot
+  (`jh7110 restart: boot: IC_CON ...`), so the first boot of the test image
+  shows them without any restart. Ruled out: the CPU boost / loader I2C5
+  state (wiped by the reset), the I2C5 clock gate (stays on; U-Boot's "clk
+  u5_dw_i2c_clk_* already disabled" is only its reference count), Beacon's
+  shutdown order (restart never worked, before or after it changed), pins
+  (no Beacon driver writes GPIO19/20 or their pad/mux words).
+* **Fix:** `src/system/kernel/arch/riscv64/arch_jh7110_restart.cpp` (MIT, own
+  code), called from `arch_cpu_shutdown()` just before SRST on JH7110 boards
+  (detected by the loader's `arch_args.cpuFrequency`, and IC_COMP_TYPE must
+  read the DesignWare signature 0x44570140). It logs the I2C5 / clock /
+  reset / PMU / GPIO19-20 state (`jh7110 restart: before restart: ...`),
+  forces the clock on and the reset released, aborts any transfer, disables
+  the controller and waits for IC_ENABLE_STATUS, clears all interrupts,
+  **programs IC_CON = 7-bit master, standard speed, restart enable, slave
+  disable** and target 0x36, standard-mode SCL counts 0x200/0x200 (~50-100 kHz),
+  then does the same PMIC write as OpenSBI (read 0x32, write back | 0x80,
+  | 0x40 for restart; STOP on the last command, which this
+  IC_EMPTYFIFO_HOLD_MASTER_EN block needs), up to 3 attempts, and waits 1 s
+  for the power to go. If anything fails it logs why (TX_ABRT_SOURCE,
+  IC_STATUS) and leaves I2C5 disabled, idle and programmed (as Linux leaves
+  it), then calls SRST as before, so OpenSBI's own attempt also gets a
+  usable controller. Also works for power-off and from KDL `reboot`.
+* **Test:** first boot: note the `jh7110 restart: boot:` lines (reset-default
+  IC_CON etc.). Then restarts and power-offs (Deskbar, `shutdown -r`,
+  `shutdown`). Serial must show `jh7110 restart: AXP15060 reg 0x32 = ...,
+  writing ...` followed directly by U-Boot SPL (restart) or the board going
+  dark (power-off), and no `pmic_ops` line.
+* **Reusable:** OpenSBI v1.2's JH7110 PMIC reset needs I2C5 programmed by
+  someone else; if your OS boots via U-Boot EFI (which resets I2C5 at
+  ExitBootServices) and has no I2C driver for I2C5, program it (or do the
+  PMIC write yourself) before SRST.
 
 ## HaikuPorts riscv64 fontconfig can't load
 
@@ -1089,6 +1251,46 @@ Clocks and resets are raw SYSCRG words, same numbering as `pwmdac_jh7110` (PWMDA
 * **Other ports:** any OpenBSD-net80211 driver on Haiku whose firmware commands sleep has the same problem: serialise the
   driver's entry points, because `tsleep()` does not keep the big lock.
 
+## Orange Pi RV: no way to leave a Wi-Fi network, and no scan while associated (bwfm, 2026-12-04) — fix pending board test
+
+* **Seen (test-next-2026-12-04, AP6256/BCM43456):** "I am unable to leave a network and then scan for available networks.
+  There is no option to leave a network either." Joining, switching networks, wrong password then the right one, and
+  disable/enable all worked. Serial during a switch: three `X -> INIT` lines, a few `bwfm: event 54` (BWFM_E_IF, 5 bytes of
+  interface data, not a scan result) and two `bwfm: unexpected scan result (4)`, then `connect: join sent` and RUN.
+* **Why, part 1 (UI):** Haiku has `BNetworkDevice::LeaveNetwork()` and `ifconfig <device> leave` (net_server ->
+  wpa_supplicant -> `IEEE80211_IOC_MLME` DEAUTH -> empty NWID), but neither the Deskbar NetworkStatus menu nor the Network
+  preferences offer it. Upstream Haiku has the same gap.
+* **Why, part 2 (scanning):** with OpenBSD net80211 on Haiku a scan request (`IEEE80211_IOC_SCAN_REQ`) is a no-op in the
+  wlan glue (`ieee80211_haiku.cpp`); it only reports whether the device happens to be in SCAN. Intel drivers rescan via
+  their background-scan hook, but OpenBSD's bwfm has none. So once associated the node table is never refreshed, while the
+  glue ages nodes out whenever results are read (`ieee80211_clean_inactive_nodes()`, 10 raises at >= 5 s): after about a
+  minute the menus show only the current network, or nothing. Also, while joining (or failing to join) a named network,
+  bwfm's escan asks only for that SSID (directed probe), and the firmware then reports only that network, so every other
+  network vanished from the menus.
+* **"unexpected scan result (4)" is (normally) harmless:** status 4 = BWFM_E_STATUS_ABORT. A join is three ENETRESETs
+  (NWID, WPAPSK, WPAPARMS), each a `bwfm_stop()` + `bwfm_init()`; every stop aborts the escan the previous init started.
+  The event task waits on the state gate meanwhile, so it sees those aborts only after the last init's scan is running
+  (`ic_state` is SCAN again, not INIT, so the OpenBSD "abort after SCAN -> INIT" check doesn't match). The last scan then
+  completes and the join goes on, as in the log. But if an abort ever *was* for the current scan, nothing restarted it and
+  net80211 stayed in SCAN for good.
+* **Fix:**
+  * `src/apps/networkstatus/NetworkStatusView.cpp`: "Disconnect from wireless network" in the Deskbar menu when associated
+    (`LeaveNetwork()`), and a scan request each time the menu opens.
+  * `src/preferences/network/InterfaceView.{cpp,h}`: a "Disconnect" button for an associated wireless device; also asks
+    for a scan every 30 s while networks are listed (before: only when the list was empty).
+  * `src/libs/compat/openbsd_wlan/net80211/ieee80211_haiku.cpp`: `IEEE80211_IOC_SCAN_REQ` in RUN passes `SIOCS80211SCAN` to
+    the driver (net80211 itself ignores it, so other OpenBSD drivers are unchanged).
+  * `broadcomfullmac/dev/ic/bwfm.c`: `bwfm_list_scan()` handles `SIOCS80211SCAN` in RUN: a wildcard firmware escan
+    without leaving the network, with `IEEE80211_F_BGSCAN` set so net80211 keeps the RSN IEs of the results; at most one per
+    5 s, not during a WPA handshake; nodes are not freed first (the glue reads one node per ioctl); the end of that scan only
+    clears the flag (no `ieee80211_end_scan()`, whose background path would roam). Escan requests with a wanted SSID also
+    carry the wildcard SSID (as Linux brcmfmac gets from cfg80211). A scan watchdog (`bwfm_scan_watchdog()`, called from the
+    SDIO poll thread in `dev/sdmmc/if_bwfm_sdio.c`) restarts a scan still running after 20 s and drops a stale list-scan flag.
+* **Not changed:** after a leave the NWID is empty, so OpenBSD net80211 would join an *open* network on its own if one is in
+  range (its normal "-nwid" behaviour; WPA networks are never joined without a password).
+* **Reusable:** any OpenBSD-net80211 driver on Haiku without a bgscan hook needs a way to scan in RUN, or its network list
+  empties a minute after associating; FullMAC firmware can scan while associated (Linux does it for every user scan).
+
 ## Wave511 mid-stream stall = firmware task buffer used linearly (2026-12-03) — cause and fix confirmed
 
 * **Seen:** H.264 decode stops with one DEC_PIC queued but never started, at a point that fits "bitstream bytes + ~3 bytes per
@@ -1117,7 +1319,7 @@ Clocks and resets are raw SYSCRG words, same numbering as `pwmdac_jh7110` (PWMDA
 
 ## Wave511 copy-out: 2 ms per MB from per-line Flush64 + a plain kernel memcpy, and a double copy in ffmpeg (2026-12-04) — v7 built, board split pending
 * **Seen:** `STREAM_GET_FRAME` cost 6.1-6.6 ms per 1080p I420 frame (about 2.1 ms/MB at every size), while the VPU decodes at 157-199 fps. Through the ffmpeg wrapper the picture was copied a second time (bounce buffer -> `AVFrame`), so 1080p played at 70-75 fps.
-* **Facts (from the source):** the DMA frame buffers are ordinary cached areas (not uncached). Each copy-out did one Flush64 store + `fence iorw` per 64-byte line of the whole buffer, then read every line from DRAM (455 us/MiB after a flush, v2 self-test). On riscv64, kernel `user_memcpy()` is setjmp + `generic_memcpy.c`, an 8-byte load/store loop with no unrolling, so a load miss stalls the in-order U74 on every line. A kernel add-on can use `user_access()` from `<arch/user_memory.h>`, because the kernel exports `setjmp`/`longjmp`.
+* **Facts (from the source):** the DMA frame buffers are ordinary cached areas (not uncached). Each copy-out did one Flush64 store + `fence iorw` per 64-byte line of the whole buffer, then read every line from DRAM (455 us/MiB after a flush, v2 self-test). On riscv64, kernel `user_memcpy()` is setjmp + `generic_memcpy.c`, an 8-byte load/store loop with no unrolling, so a load miss stalls the in-order U74 on every line. (Since 2026-12-04 pending: the kernel uses the unrolled, alignment-safe `beacon_string_riscv64.h` copy instead; see the libroot `memcpy` entry.) A kernel add-on can use `user_access()` from `<arch/user_memory.h>`, because the kernel exports `setjmp`/`longjmp`.
 * **Changed (ioctl v7):** flush only the cropped rows that get copied. Copy with an unrolled 64-byte loop plus a load 256 bytes ahead, inside one `user_access()` per plane. Added `WAVE511_STREAM_GET_FRAME_PLANES`, which copies straight into the caller's planes and strides, so ffmpeg wrapper v3 writes into Firefox's `get_buffer2` texture with one copy and no bounce buffer. `flush_usecs` splits the flush from the copy. Test switches: `--one-fence` and `--plain-copy`.
 * **Reusable:** (1) For a big device-to-user copy on this SoC, flush only the range you read. Use an unrolled copy, not `user_memcpy`. Let the caller pass strides so userland needs no bounce buffer. (2) Versioned ioctls can stay compatible by buffer length: `GET_INFO` with the old 16-byte struct reports version 6, so clients that test `version == 6` keep working against a v7 driver.
 * **Pending:** board numbers for Flush64 vs copy, and whether one fence per walk is safe (`board_v7.sh` in `~/beacon/local-build/ffmpeg-wave511_v3/tools/`).
@@ -1150,6 +1352,12 @@ Clocks and resets are raw SYSCRG words, same numbering as `pwmdac_jh7110` (PWMDA
 - `dc8200_overlay` (stage 1) displayed XRGB, NV12, I420 and YUY2 test bars and a 2x scaled picture correctly on the Orange Pi RV over HDMI; hiding restores every register. See docs/beacon/DC8200-OVERLAY.md.
 - Measured on the board: writes to the uncached frame-buffer alias run at 741 MiB/s, faster than cached writes plus Flush64 (about 500 MiB/s combined), so the uncached frame buffer is the right choice; Flush64 costs 60.5 ns per 64-byte line.
 
+### DC8200 destination colour keying works with a key RANGE; streaming video on overlay 0 (confirmed 2026-12-04)
+- **Seen:** the stage-1 `show --keyed` test showed the bars only inside the key-coloured window, with the desktop intact (user confirmed on HDMI). Swapping the z order (overlay at z 0, primary at z 1 with source-key transparency, primary format forced to XRGB) gives Haiku's destination-key model on this source-key hardware.
+- **Use:** the key registers 0x1508/0x1510 take a per-channel range. Netfarer fills the video rect with (16, 0, 16) and keys (1..16, 0, 1..16). That range also matches the key darkened by a translucent black overlay (player control gradients), but not pure black, so black windows over the video stay opaque. Set the background colour 0x1528 (U-Boot leaves 0xdeadbeef light blue) to black while keyed, so a stray key-range pixel outside the overlay shows black.
+- **Streaming (driver version 2):** buffers come from one contiguous pool mapped through the uncached alias as a cloneable area. The client writes the frame with 64-bit stores (no flush), and FLIP swaps the address inside the 0x2518 hold bracket. The pool is never freed while a clone may exist, because a stale clone would otherwise write into reused RAM. Files: `src/add-ons/kernel/drivers/graphics/dc8200_overlay/`, Netfarer `gfx/webrender_bindings/HaikuVideoOverlay.cpp`. Board (1.5 GHz): `dc8200_overlay_test stream` 720p at 30 fps copies a frame in 3.4 ms (10% of one core), 1080p at 60 fps in 8.0 ms, flip 5-20 us. Moving and scaled planes were smooth with no tearing (user). Netfarer showed a 720p video on the overlay with the right placement and colours.
+- **Gotcha (Netfarer):** WebRender reports the video rect in the `StartCompositing` dirty rects on every new picture. Unless that rect is dropped while the video is on the overlay, the window is repainted with the key every frame (21 ms present, app_server 14%). Dropping it brought presents from 27/s to 2/s.
+
 ## Storage / boot volume
 
 ### The SD image's boot volume never grew past 1.4 GiB; it now fills the card (2026-12-04) — pending (host-tested, not yet on a board)
@@ -1165,6 +1373,15 @@ Clocks and resets are raw SYSCRG words, same numbering as `pwmdac_jh7110` (PWMDA
 * **Also worth knowing:** BFS initialize parameters are driver-settings text: `"block_size 2048 grow_reserve 1"` is ONE parameter with three values; separate parameters with `;` or a newline.
 * **Files:** `src/add-ons/kernel/file_systems/bfs/Volume.cpp` (`Initialize()`, `_GrowToDevice()`), `bfs_disk_system.cpp`, `src/bin/beacon_growfs.cpp`, `src/bin/beacon_growfs_math.h`, `build/jam/images/MMCImage`, `build/scripts/build_haiku_image`, `data/launch/system`, `data/launch/user`. How-to and recovery: `docs/beacon/FILL-CARD.md`.
 
+### Fill-card step 2 never happened after an unclean shutdown: BFS skipped the grow when the log was dirty (2026-12-04) — pending (host-tested; fix not yet on a board)
+* **Seen (Orange Pi RV, 32 GB card, test image test-wifi-scan-2026-12-04):** step 1 worked (`beacon_growfs.log`: `decision: resize`, MBR entry 2 = 60581888 sectors, `/dev/disk/mmc/0/1` 31017926656 bytes), but after the restart the volume was still 1.4 GiB, the state stayed `restart-pending` and the syslog had no `growing volume` line. Earlier the same day the 0.5.2 release and respin2 cards grew fine (serial log: `bfs: growing volume "System Disk" from 716800 to 15145472 blocks`).
+* **Why:** the boot that grew the partition did not end cleanly: the serial log shows the Wi-Fi driver hanging on SDIO timeouts (`bwfm: SDIO ... Operation timed out`) and then a board reset, with no unmount. On the next boot the kernel saw the big partition (`partition 2 ... size 31017926656, content size 1468006400`) but BFS printed `Replay log, disk was not correctly unmounted...`. `Volume::_GrowToDevice()` runs before the journal exists and returns at once when `log_start != log_end` (a dirty log must be replayed with the old layout), silently, and `Mount()` never tried again after `Journal::ReplayLog()`. So every boot after an unclean shutdown skipped the grow; a board that never shuts down cleanly never grows. The loader splash, the panel cache and the CPU boost were not involved (the BFS code is unchanged since v0.5.2; the loader passes only the partition offset, not its size).
+* **Fix:** `Volume::Mount()` remembers whether the log was dirty; after a successful replay (the log is clean then) it deletes the journal and the block cache, calls `_GrowToDevice()` again and recreates the cache (with the new block count) and the journal, all before the block allocator and the root node exist, so nothing else uses the volume. `_GrowToDevice()` now logs `bfs: grow: log not clean, growing after the replay`, and Mount logs `bfs: grow: done after replaying the log`. Cards already in this state (partition grown, volume not) fix themselves on the next boot with the new kernel, clean shutdown or not.
+* **Tested on the laptop:** `run_host_test.sh` section 9 copies an image while `bfs_shell` is writing until the copy has a dirty log, enlarges it to 8000 MiB and mounts it: log replayed, volume grown, checkfs clean. All earlier sections still pass.
+* **Correction (2026-12-04):** the "restart" in the Seen/Why points above was the user pulling the power (they never use software restart; restart hangs on these boards, see "Restart hangs"). The SDIO timeouts just before the reset in the serial log are the Wi-Fi chip losing power during the unplug, not a shutdown hang. The fix is unchanged and still right: an unplug leaves the BFS log dirty just the same, and growing after the replay covers it.
+* **Also worth knowing:** any "do X at mount before the journal" code in BFS must handle a dirty log; boards are often switched off by pulling the power.
+* **Files:** `src/add-ons/kernel/file_systems/bfs/Volume.cpp` (`Mount()`, `_GrowToDevice()`), `src/tests/add-ons/kernel/file_systems/bfs/beacon_grow/run_host_test.sh`.
+
 ## Image build / release
 
 ### Keys baked into an image were refused by sshd: files kept the build host's 0664 mode (2026-12-04) — pending (fix built into 0.5.2, not yet run on a board)
@@ -1177,3 +1394,120 @@ Clocks and resets are raw SYSCRG words, same numbering as `pwmdac_jh7110` (PWMDA
 * **What:** `chagall.bin` (Chips&Media Wave511, from starfive-tech/soft_3rdpart) may be redistributed in binary form with its licence text (conditions 1-2; no reverse engineering, condition 3). Beacon 0.5.2 ships it unmodified in `wave511_firmware.hpkg` (`build/jam/packages/Wave511Firmware`, `src/data/package_infos/any/wave511_firmware`), installed at `/boot/system/data/firmware/wave511/` with `LICENSE.txt` and `PROVENANCE`, and the licence also in `/boot/system/data/licenses/`. The blob is not in the repository: the package is built only when `BEACON_WAVE511_FIRMWARE_DIR` points at a folder holding `chagall.bin` and `LICENSE.txt` (same pattern as `BEACON_AIC8800_FIRMWARE_DIR`).
 * **Driver:** `WAVE511_LOAD_FIRMWARE` now takes the first `chagall.bin` found in `/boot/system/data/firmware/wave511/`, `/boot/system/non-packaged/data/firmware/wave511/`, then `/boot/home/` (the old test location) — `wave511_firmware_find_chagall()` in `firmware.cpp`.
 * **Files:** the ones above, `src/add-ons/kernel/drivers/video/wave511_jh7110/{firmware.cpp,firmware.h,kernel_interface.cpp,README.md}`, `data/beacon/wave511_firmware/PROVENANCE`, `build/jam/HaikuPackages`, `build/jam/images/HaikuImage`.
+
+## JH7110: CPU ran at 1.0 GHz (Linux runs it at 1.5 GHz)
+
+*Pending (test image test-cpufreq-2026-12-04, not yet flashed).* Measured
+2026-12-04 with a cycle-counter tool: the Orange Pi RV's U74 cores ran at
+1.000 GHz under Beacon, 1.5 GHz under StarFive's Debian. Cause: the board
+firmware (StarFive / Orange Pi U-Boot 2021.10 SPL) leaves PLL0 at its
+1.0 GHz reset value (24 MHz x 125 / 3) with cpu_root = PLL0 and cpu_core /1.
+Linux raises it itself: mainline `jh7110-common.dtsi` has
+`assigned-clock-rates` cpu_core 500 MHz then PLL0 1.5 GHz, the sys CRG driver
+moves cpu_root to the oscillator while PLL0 changes (PLL0 rate notifier), and
+cpufreq-dt then takes the 1.5 GHz OPP after raising vdd_cpu. Numbers:
+`jh7110.dtsi` OPPs 375/500/750 MHz at 0.80 V and 1.5 GHz at 1.04 V;
+VisionFive 2 Lite (JH7110S, `jh7110-starfive-visionfive-2-lite.dtsi`)
+312.5/417/625 MHz at 0.80 V and 1.25 GHz at 1.00 V. vdd_cpu is AXP15060
+DCDC2 (I2C5, address 0x36; register 0x14, 0.5-1.2 V in 10 mV steps, then
+20 mV steps to 1.54 V). StarFive's U-Boot reads a per-chip binning word from
+OTP offset 0x7fc (0xef0 = 1.02 V, 0xfff/default = 1.04 V, 0xff0 = 1.06 V,
+0x8f0 = 1.00 V, which it treats as a 1.25 GHz part) and patches the 1.5 GHz
+OPP voltage. The DT that U-Boot's `bootefi` hands to Beacon has no OPP table.
+Other PLL0 children: perh_root (if muxed to PLL0), wave511_vce,
+qspi_ref_src, usb_125m, gmac_src, gmac0/1_gtxclk, gclk0 (via pll0_div2).
+
+Fix: `src/system/boot/platform/efi/arch/riscv64/arch_jh7110_cpufreq.cpp`
+(MIT, own code) runs once in the EFI loader before ExitBootServices (so the
+display snapshot/replay keeps the new values): checks PLL0 is the 1.0 GHz
+integer setting, finds the AXP15060 under I2C5 in the DT, reads the OTP
+binning, raises DCDC2 first (5 ms settle, read back), scales up the PLL0
+children dividers so no peripheral clock rises, moves cpu_root to the
+oscillator, reprograms PLL0 (1.5 GHz = 125/2; 1.25 GHz = 625/12 on the
+JH7110S or a 1.00 V-binned chip), waits 1 ms, moves cpu_root back. Any error
+before the PLL step keeps 1.0 GHz. Log lines "JH7110 cpufreq: before/after"
+with measured clock and voltage are in the syslog; the kernel reports the
+new clock (`arch_args.cpuFrequency`, `sysinfo -cpu`). Opt out: safe mode
+menu "Keep CPU at firmware clock" or `beacon_no_cpu_boost true` in
+`~/config/settings/kernel/drivers/kernel`. Side effect to watch: the loader
+leaves the I2C5 clock on and out of reset (U-Boot had gated it: "clk
+u5_dw_i2c_clk_* already disabled"); this may also matter for the open
+"pmic_ops: cannot read pmic power register" restart hang, which needs I2C5.
+(It turned out not to matter: U-Boot's ExitBootServices resets I2C5 and the
+display replay releases it, see "Restart hangs"; the restart fix is in the
+kernel.)
+
+First board run (test-next-2026-12-04, Orange Pi RV): the fallback worked
+(stayed at 1 GHz) but the PMIC read failed with "I2C5 read timed out
+(status 0xa7)". Cause: the JH7110's DesignWare I2C5 is built with
+IC_EMPTYFIFO_HOLD_MASTER_EN. When the TX FIFO runs empty the master holds
+SCL low (IC_STATUS 0xa7 = ACTIVITY | TFNF | TFE | MST_ACTIVITY |
+MST_HOLD_TX_FIFO_EMPTY) and waits for a command with the STOP bit
+(IC_DATA_CMD bit 9). The data byte had already arrived; only the
+wait-for-idle step timed out. Fix (test-cpufreq2-2026-12-04): STOP on the
+last command of each transfer (as U-Boot's designware_i2c.c does), clear
+STOP_DET, and on any error abort and disable the controller so the bus is
+released. That run also read the OTP binning word as 0xfffffff0;
+StarFive's U-Boot masks it to 0xff0, which it maps to 1.06 V.
+
+Opt-in for 1.5 GHz on the JH7110S (added 2026-12-04, *pending*, not yet run
+on a VisionFive 2 Lite): `beacon_jh7110s_allow_1500 true` (same settings file,
+or the boot menu safe-mode item "JH7110S: allow 1.5 GHz (at own risk)") makes
+the JH7110S, and JH7110 chips with the 1.25 GHz binning word 0x8f0, use the
+JH7110's 1.5 GHz preset (125/2) at the JH7110 1.5 GHz voltage: 1.04 V, or the
+chip's binned 1.02 V (0xef0) / 1.06 V (0xff0); a 0x8f0 binning (1.00 V) is
+for 1.25 GHz, so it gets 1.04 V. Off by default; the loader logs
+"JH7110 cpufreq: JH7110S running above its 1.25 GHz rating by user opt-in".
+**At your own risk: above the chip's rating, may be unstable, runs warmer.**
+Safe mode and `beacon_no_cpu_boost` still win. JH7110 boards are unchanged.
+User-facing how-to: `docs/beacon/CPU-CLOCK.md`.
+
+## Boot splash
+
+### The boot splash window is drawn by app_server's own decorator, offscreen (2026-12-04) — pending (compiled and linked for riscv64, not yet run on a board)
+* **Wanted:** the boot splash panel should look exactly like a Beacon window ("System Starting" in the user's decorator, tab colour and title font), but the boot loader cannot render fonts or read app_server settings.
+* **Found:** app_server's decorators can be run outside app_server. They only need a `DrawingEngine`, a `DesktopSettings` and a font manager: `BitmapDrawingEngine` (already used by `DefaultDecorator` for its button bitmaps) draws into a heap bitmap with no screen, and `GlobalFontManager` works in any process as an un-run `BLooper` (it stays locked by the creating thread; fonts are scanned on demand). The decorators never call into `Desktop`, so a forward declaration is enough; Stack & Tile's `SATDecorator` (base of the built-in Default and of BeDecorator) only adds a drag highlight, so a 10-line shim replaces it. The only other app_server code the drawing libraries pull in is picture clipping (`Canvas`, `ServerPicture`) and client shared memory (`ClientMemory`), which are stubbed. A real `BWindow` read back with `BScreen::GetBitmap()` would have to be visible on screen.
+* **Also worth knowing:** the two decorator add-ons export the same `instantiate_decor_addon`; to link both into one program, rename it per object (`ObjectDefines ... : instantiate_decor_addon=...`). `libpainter.a` needs `drawing_support.cpp` from `libasdrawing.a`, which is linked before it; compile that file into the program (or repeat the library). Titled-window tabs use the **bold** font setting, not the plain one (`TabDecorator::_UpdateFont()`).
+* **Files:** `src/bin/beacon_splash_render/` (README.md there), `data/launch/user` (`beacon-splash-render`), contract and loader side in `docs/beacon/SPLASH.md`.
+
+### The boot loader can show a userland-rendered window: panel cache + kernel_args field (2026-12-04) — pending (host-tested, not yet on a board)
+* **Wanted:** a boot splash that looks like a real window in the user's own tab colour and UI font, although the loader cannot read app_server settings or render fonts.
+* **How:** userland renders the window once and stores it as `/boot/system/settings/beacon/splash/panel.bsp` (32-byte "BSPL" header + BGRA rows). The loader reads it after the boot volume is registered as `/boot` (`platform_switch_to_logo()` runs then, also on the riscv64 deferred path), checks it strictly, converts it to 24 bit and blits it with the existing blitters (32/24/16/15 bit). Any failure means the built-in panel. Checks and pixel steps are header-only (`headers/private/kernel/boot/beacon_splash_panel.h`) so a host test runs exactly the same code (`src/tests/system/boot/beacon_splash/`).
+* **Opaque icons on a new background:** the built-in stage icons are opaque pictures on the desktop colour. Instead of colour keys in the kernel blitter, the loader moves near-desktop-colour pixels (background, ghost, shadows) onto the panel pixel underneath, once, in the icon buffer it hands to the kernel. The kernel's plain column copies then blend in.
+* **kernel_args without breaking old kernels:** new last field `boot_splash_panel` (geometry only, 32 bytes via `kernel_args_malloc()`). The loader sends the bigger `kernel_args_size` only when it actually drew a cached panel, otherwise Haiku's two old sizes (`kernel_args_size_v1`, `kernel_args_size_v1_ucode`), so booting an older kernel keeps working unless a cache is present. Old kernels refuse unknown sizes ("Version mismatch"); pick "show debug output" in the boot menu (no splash, no cache) to boot one anyway.
+* **Reusable:** any Haiku-family loader can show userland-made boot art the same way; the size-gated field is a pattern for adding kernel_args data without locking out older kernels.
+* **riscv64 deferred path, no new gap (2026-12-04):** the cache is read in `beacon_prepare_deferred_splash()` while the RISC-V screen is still up (efi/video.cpp no longer calls GOP.SetMode for the current mode, so nothing blanks it). With a valid cache the built-in logo is not decompressed at all, so loader work before the splash grows by the file read only (minus ~0.6 MB of inflate). `video_draw_deferred_splash()` now fills the desktop colour *around* the panel and icon row instead of under them, so the centre of the RISC-V screen is never blanked before the panel lands (same lesson as the RISC-V-screen tear).
+* **Files:** `src/system/boot/platform/generic/video_splash.cpp`, `headers/private/kernel/boot/{beacon_splash_panel.h,kernel_args.h}`, `src/system/boot/loader/main.cpp`, `src/system/kernel/{main.cpp,boot_splash.cpp}`, `headers/private/kernel/boot_splash.h`, `src/system/boot/platform/{efi/start.cpp,riscv/start.cpp,bios_ia32/long.cpp}`, `data/artwork/beacon/splash_v1/src/{make_splash.py,flat_tab.py}`. Design: `docs/beacon/SPLASH.md`.
+
+## Desktop / launch_daemon
+
+### No tray icons on first boot: launch_daemon only ever handled the first job waiting on a service (2026-12-04) — cause confirmed on the board, fix pending
+* **Seen (Orange Pi RV, 0.5.2 and respin2):** on first boot Deskbar had no sound or network icons. `launch_roster log --user` showed "Skipped job beacon-fill-card-notice" **twice** and nothing at all for `first-login` (the upstream job that adds the tray replicants); `launch_roster start first-login` by hand worked and the icons appeared.
+* **Why:** both jobs `requires x-vnd.Be-TSKB` (Deskbar). When the desktop target starts, Deskbar's event (`initial_volumes_mounted`) has not fired yet, so `_CanLaunchJobRequirements()` adds each job to Deskbar's pending list. When Deskbar launches, `LaunchDaemon::_LaunchJob()` walks that list; for each job it launched (or skipped) it does `index--; count--` "to remove the job from the pending list", but never removes the entry. So the next turn handles entry 0 again: with pending = {beacon-fill-card-notice, first-login}, the skipped notice job was handled twice and the loop ended before first-login. This hits any service with two or more pending requirers (jobs are kept sorted by name, so a Beacon job named before `first-login` was enough). Upstream Haiku has the same code; it only stayed hidden because stock Haiku has one job requiring Deskbar.
+* **Fix:** `job->Pending().Remove(index)` before `index--; count--` (`src/servers/launch/LaunchDaemon.cpp`). Belt and braces: the Beacon jobs `beacon-fill-card-notice` and `beacon-splash-render` no longer `require` Deskbar (`data/launch/user`); `beacon_growfs --notify` (`src/bin/beacon_growfs.cpp`, only when a restart is pending) and `beacon_splash_render --watch` (`src/bin/beacon_splash_render/beacon_splash_render.cpp`) run `waitfor -m application/x-vnd.Be-TSKB` themselves. `data/system/boot/first_login/default_deskbar_items.sh` keeps its earlier `waitfor` + `sleep 3` (harmless).
+* **Reusable:** in a Haiku launch file, don't let more than one job wait on the same service until this is fixed in your launch_daemon; or wait in the program (`waitfor -m <signature>`).
+
+### Restart with Wi-Fi joined left the boot volume dirty: bwfm kept hammering a silent chip, and the kernel reset the board right after one sync (2026-12-04) — pending (built into test-shutdown-2026-12-04, not yet on a board)
+* **Correction (2026-12-04, after the user's report):** the premise of this entry was wrong. There was no software restart at serial line ~14164: the user unplugged the board (they never use software restart, and agents may not restart it), and the SDIO timeouts just before were the AP6256 losing power during the unplug. The other "restarts" listed below were unplugs too. The dirty volume came from the unplug. The only real software restart that day (test-shutdown, line ~21220) showed the kernel part working (`bwfm: system shutting down: Wi-Fi chip left alone`, `shutdown: all teams gone after 64 ms`, `shutdown: file systems synced, restarting`) and then the firmware restart hang (see "Restart hangs"). The changes below are still sound hardening (a dead chip no longer blocks anything; the kernel waits for killed teams and syncs before the reset) and stay in. The loader's `i2c5_keep_usable_for_firmware()` has no effect on the restart: U-Boot resets I2C5 at ExitBootServices after it runs.
+* **Seen (Orange Pi RV, test-wifi-scan-2026-12-04, Wi-Fi joined, user restart after fill-card step 1):** serial log `serial-logs/wifi-panic-2026-12-04_v1/serial-161712.log` lines ~14140-14164: with no driver activity just before (no `-> INIT`, no `wlan_control` lines; the last `bwfm: stats` line shows normal traffic), every SDIO command to the AP6256 suddenly times out (`sdio: ERROR: CMD53 read fn1 addr 0xc020 ... Operation timed out; aborting`, `bwfm: SDIO read_4 fn 1 reg 0xc020 failed`, then 0xc04c, 0xc040, the 0x1000a-c window, fn2 0x8000). That is the SDIO poll thread's service pass (`bwfm_sdio_task()`), repeated every 10 ms. The board reset in the middle of a line (`...; abor`) and the next boot printed `bfs: Replay log, disk was not correctly unmounted...` (line 15105). Every other restart in the same log (several with Wi-Fi joined, lines 2031, 3672, 5312, 6891, 8506, 10333, 12202) printed nothing at shutdown and came back clean.
+* **How Haiku shuts down (this is the order that matters):** the registrar quits user apps, then system apps, then background apps (net_server, wpa_supplicant: its BSD driver deinit marks the interface down, i.e. `bwfm_stop()`), kills what is left, then calls `_kern_shutdown()`. `system_shutdown()` (`src/system/kernel/shutdown.cpp`) then, for a restart, only *sends* SIGKILL to every team, calls `sync()` once and immediately calls SBI SRST (OpenSBI "pm-reset" -> AXP15060 over I2C5). No driver is detached and nothing is unmounted. A killed team is still closing its files when `sync()` returns; a BFS close can start a transaction (size / last_modified index update, freeing a deleted-while-open file), so anything slowing the dying teams down leaves a non-empty log at the reset.
+* **Why Wi-Fi made that likely (from the code):** once the chip stops answering, (1) the poll thread kept serving it every 10 ms, ~12 failing commands per pass, each printing `sdio: ERROR` lines (not rate-limited in the bus manager) synchronously to the serial port with interrupts off, so CPUs were busy printing during the final phase; (2) every firmware command waited 1 s for a reply that could not come, and a `bwfm_stop()` + `bwfm_init()` is ~30 commands: ~30 s per state change with the state gate held, with net_server / wpa_supplicant stuck in the ioctl (a team in a driver call cannot die, so its files stay open past the sync); (3) after 30 timeouts the chip-restart thread could power-cycle the card in the middle of the shutdown. What made the chip go silent at that moment is not in the log (Haiku prints nothing during shutdown); note that on the Orange Pi RV WL_REG_ON (GPIO62) is driven by the SDIO0 controller's `RST_N` output (DOUT 19 = GPOUT_SYS_SDIO0_RST_N, boot log "jh7110_gpio: GPIO62"), so anything that resets mmc0 or its RST_N register cuts the chip's power.
+* **Fix:**
+  * `bwfm` (`broadcomfullmac/dev/ic/bwfm.c`, `dev/ic/bwfmvar.h`, `dev/sdmmc/if_bwfm_sdio.c`): `bwfm_bus_unusable()` = `sc_dying` (set first thing in detach) or `sc_bus_dead` (the poll thread sets it after 8 SDIO timeouts in a row, clears it when the chip answers or after a chip restart) or the kernel's `gKernelShutdown`. Then firmware commands fail at once (`bwfm_proto_bcdc_txctl()`, which also waits in 50 ms steps and stops waiting when the bus goes bad), `bwfm_stop()` only takes net80211 to INIT, the link/scan watchdogs don't queue work, the chip restart never starts, the poll thread serves a dead chip every 250 ms instead of 10 ms, and once shutdown or detach began it does not touch the card at all (`bwfm: system shutting down: Wi-Fi chip left alone`). Same idea as Linux brcmfmac (`brcmf_sdio_bus_txctl()` returns -EIO unless the bus state is DATA; `brcmf_sdio_remove()` sets the state DOWN first) and OpenBSD's `bwfm_activate(DVACT_QUIESCE)`.
+  * MMC bus manager (`src/add-ons/kernel/bus_managers/mmc/sdio.cpp`, `sdio.h`): CMD53 and INT_PENDING errors are shown for the first 16 failures in a row, then one "further errors are not shown" line until a command works again.
+  * Kernel (`src/system/kernel/shutdown.cpp`): `gKernelShutdown` first, `sync()` before killing anything, then after the kills wait up to 3 s until all teams are gone (logs `shutdown: all teams gone after N ms` or lists the ones still alive), then `sync()` twice, log `shutdown: file systems synced, restarting|powering off`, then SRST.
+  * EFI loader (`src/system/boot/platform/efi/arch/riscv64/arch_jh7110_cpufreq.cpp`): `i2c5_keep_usable_for_firmware()` turns the I2C5 clock on and releases its reset on every JH7110 boot, also when the CPU boost is opted out or gives up early, so OpenSBI's PMIC restart (the open "pmic_ops: cannot read pmic power register" hang) does not depend on the boost running.
+* **Test:** several restarts and shutdowns with Wi-Fi joined; next boot's syslog must not contain `Replay log`; serial must show `shutdown: all teams gone ...` and `shutdown: file systems synced`, and no endless SDIO error stream.
+* **Reusable:** on Haiku, never rely on a driver uninit at shutdown (there is none); a driver can read `gKernelShutdown`. Any firmware-command driver should fail fast once its bus is known dead instead of waiting out a timeout per command.
+
+### beacon_splash_render showed up in Deskbar's application list (2026-12-04) — pending
+* **Seen:** after every login Deskbar listed "beacon_..._render" as a running
+  application, next to Tracker and the user's apps.
+* **Why:** the launch job starts `beacon_splash_render --watch`, a BApplication
+  that stays running to refresh the boot splash cache when the colours or
+  decorator change. Without an `app_flags` resource Deskbar treats any
+  BApplication as a normal app.
+* **Fix:** a resource file marks it `B_EXCLUSIVE_LAUNCH | B_BACKGROUND_APP`
+  (same as launch_daemon and keymap), so it runs but is not listed.
+* **Files:** `src/bin/beacon_splash_render/beacon_splash_render.rdef`,
+  `src/bin/beacon_splash_render/Jamfile` (`AddResources`).
