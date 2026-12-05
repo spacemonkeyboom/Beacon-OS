@@ -21,6 +21,10 @@ extern "C" void SVec();
 
 extern uint32 gPlatform;
 
+// Beacon: arch_jh7110_restart.cpp
+void arch_jh7110_restart_init(kernel_args* args);
+void arch_jh7110_restart_prepare(bool reboot);
+
 
 status_t
 arch_cpu_preboot_init_percpu(kernel_args *args, int curr_cpu)
@@ -81,6 +85,9 @@ arch_cpu_init_post_vm(kernel_args *args)
 	for (uint32 i = 0; i < args->num_cpus; i++) {
 		VMAddressSpace::Kernel()->Get();
 	}
+
+	// Beacon: map I2C5/SYSCRG for the JH7110 PMIC restart path
+	arch_jh7110_restart_init(args);
 
 	return B_OK;
 }
@@ -163,6 +170,9 @@ status_t
 arch_cpu_shutdown(bool reboot)
 {
 	if (gPlatform == kPlatformSbi) {
+		// Beacon: JH7110 + AXP15060: clean I2C5 and do the PMIC write
+		// ourselves; returns only if the board is still running.
+		arch_jh7110_restart_prepare(reboot);
 		sbi_system_reset(
 			reboot ? SBI_RESET_TYPE_COLD_REBOOT : SBI_RESET_TYPE_SHUTDOWN,
 			SBI_RESET_REASON_NONE);
