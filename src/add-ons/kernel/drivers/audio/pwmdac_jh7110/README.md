@@ -22,9 +22,47 @@ The add-on and the published path keep their old names (`pwmdac_jh7110`,
 server need no changes. The device is still found via the pwmdac FDT node;
 the I2S/HDMI blocks are at fixed addresses.
 
-Status: jack confirmed on hardware (tones and MediaPlayer). HDMI path and
-the switch: compile- and link-checked only (2026-11-20), **not run on
-hardware yet**.
+Status: jack confirmed on hardware (tones, MediaPlayer, Netfarer). HDMI
+path and the switch run on hardware since rv37 (2026-11-20), but HDMI
+played at half speed until the 2026-12-04 fix below (64 fs bit clock,
+compile-checked, waiting for a board run).
+
+## HDMI at half speed (fixed 2026-12-04, pending board test)
+
+Every HDMI stats line since rv37 (2026-11-20, before the CPU boost
+existed) says ~24169 Hz measured = 48339.8 / 2, while the jack on the same
+audio_root measures 48339 Hz. The I2S TX0 FIFO drained at exactly half the
+programmed LRCK, so the media clock ran at half speed: "slow, an octave
+low", and the HDMI sink, told 48 kHz by N/CTS, got half the samples
+("crackly, breaks"). Not the feeder: TXFE refills per window x 4 frames =
+the frames written, and ~0.3% of ticks found the FIFO above threshold, so
+the FIFO was full, not starved. Not the CPU boost (rv37 had none; the boot
+clock dump lines are identical with and without it; audio_root hangs off
+PLL2, cpufreq only rescales PLL0 children). Not the switch (a fresh HDMI
+start showed the same).
+
+The old setup was 32 fs: bclk = mclk / 8, lrck_mst = bclk_mst / 32 (16
+bit clocks per channel). Linux (StarFive's upstream `dwc-i2s.c`) and the
+firmware's reset values use 64 fs: bclk = mclk / 4, lrck_mst =
+bclk_mst_inv / 64, CCR 0x00 for S16. The driver now does exactly that by
+default. If a board still shows about half the rate, the driver prints
+`ERROR: hdmi consumes <n> Hz, expected 48339 Hz (about half ...)`; the old
+setup is still reachable with `i2s_bclk_fs 32` (and `i2s_lrck_inv`).
+
+## Clicks: stats lines and other dprintf()s stall the feeder
+
+`dprintf()` writes to the serial port synchronously with interrupts off
+(`debug_output()`, polled 8250 at 115200 baud, ~87 us per character) and
+other CPUs that dprintf meanwhile spin with interrupts off. The feeder timer
+runs on the CPU that started the stream; a FIFO holds 16 (HDMI) / 17 (jack)
+frames = ~0.35 ms. The ~330-character stats line, printed every 10 s from
+the buffer-exchange thread, blocked that CPU for ~29 ms whenever it ran
+there: the `max late ~29 ms` values in the logs, one click each. Lines of
+other drivers give the 8-22 ms ones (jack too, under Netfarer load). The
+driver now prints stats rarely (table above). A real cure for the other
+stalls is DMA (dw-axi-dmac ring, planned) or a kernel dprintf that does not
+spin on the UART with interrupts off; booting without serial debug output
+also removes them.
 
 ## Switching the output
 
@@ -63,7 +101,9 @@ stopped (it streams).
 | `output headphones\|hdmi` | headphones | selected output (written by the driver) |
 | `10bit true` | off | jack: 10-bit PWM (49.5 MHz core clock, 48 kHz only; untested) |
 | `period_us <n>` | from FIFOs | timer period override |
-| `i2s_bclk_fs 32\|64` | 32 | HDMI: bit clock per frame. 32 = vendor kernel (bclk = rate x 16 x 2, CCR 16-cycle words); 64 = Linux mainline `jh7110_i2stx0_clk_cfg()` (CCR 32-cycle words). Try 64 if HDMI is silent or plays at the wrong pitch |
+| `i2s_bclk_fs 32\|64` | 64 | HDMI: bit clock per frame. 64 = Linux mainline `jh7110_i2stx0_clk_cfg()` (bclk = mclk / 4, lrck = bclk / 64, the values the firmware leaves). 32 = the old default (bclk = mclk / 8, lrck = bclk / 32): the I2S TX0 then takes only every second frame, HDMI plays at half speed (see "HDMI at half speed" below) |
+| `i2s_lrck_inv true\|false` | true at 64 fs, false at 32 fs | lrck_mst parent: bclk_mst_inv (Linux, reset value) or bclk_mst |
+| `stats_s <n>` | off | print the stats line every n seconds while playing (default: only the first window after a start/switch, rate WARNINGs, new underruns at most once a minute, and at stop; each line costs ~30 ms of interrupts-off serial output, see below) |
 | `hdmi_tmds_khz <n>` | 148500 | TMDS clock for CTS (1080p60 from the loader's display replay) |
 | `hdmi_n <n>` | 128 x fs / 1000 | force N (e.g. 6187 for the real 48.34 kHz) |
 
@@ -148,10 +188,10 @@ At boot (`<>` = unknown until run on hardware):
     jh7110_audio: pwmdac@100b0000: audio_root divider 2 -> 8 (148500000 Hz, assuming PLL2 = 1188000000 Hz)
     jh7110_audio: pwmdac@100b0000: jack: ... / jack clocks on / pinmux / jack rate / jack FIFO probe / jack FIFO depth 17 frames ...
     jh7110_audio: pwmdac@100b0000: jack ready: rates 44100 48000, S16 stereo, FIFO depth 17 frames (full flag)
-    jh7110_audio: pwmdac@100b0000: hdmi rate 48000 Hz: mclk_inner = 148500000 / 12 (256 fs), bclk = mclk / 8 (32 fs), lrck = bclk / 32 -> real 48339.843 Hz
+    jh7110_audio: pwmdac@100b0000: hdmi rate 48000 Hz: mclk_inner = 148500000 / 12 (256 fs), bclk = mclk / 4 (64 fs), lrck = bclk_inv / 64 -> real 48339.843 Hz
     jh7110_audio: pwmdac@100b0000: hdmi clocks on: i2stx0_apb 0x8....... mclk ... mclk_inner 0x0000000c bclk_mst 0x80000008 lrck_mst 0x01000020 ...
     jh7110_audio: pwmdac@100b0000: i2stx0: COMP_PARAM_1 0x........ COMP_PARAM_2 0x........ (tx present, <n> channel pair(s), FIFO depth <D>, ...)
-    jh7110_audio: pwmdac@100b0000: hdmi ready: I2S TX0 FIFO depth <D> frames, TXFE threshold <3D/4-1>, bclk 32 fs, AUDIO_CFG 0x81 PINS_ENA 0x.. CHANNEL_INPUT 0x00 DEV_MUTE 0x.. (audio muted until playback)
+    jh7110_audio: pwmdac@100b0000: hdmi ready: I2S TX0 FIFO depth <D> frames, TXFE threshold <3D/4-1>, bclk 64 fs, AUDIO_CFG 0x81 PINS_ENA 0x.. CHANNEL_INPUT 0x00 DEV_MUTE 0x.. (audio muted until playback)
     jh7110_audio: pwmdac@100b0000: ready: output headphones (choices: headphones, hdmi), rates 44100 48000, S16 stereo
     jh7110_audio: pwmdac@100b0000: published /dev/audio/hmulti/pwmdac/1
 
@@ -165,18 +205,19 @@ Playing / switching:
     jh7110_audio: ...: start on hdmi: 48339 Hz, 2 x <frames> frames, FIFO depth <D> frames, timer every <p> us (<n> ticks/s), latency ~<n> us
     jh7110_audio: ...: output switch: hdmi -> headphones (while playing, real rate 48339.843 Hz, switch #1)
     jh7110_audio: ...: saved "output headphones" in /boot/home/config/settings/kernel/drivers/pwmdac_jh7110
-    jh7110_audio: ...: stats (hdmi): 10 s window: 483398 frames -> 48339 Hz measured, <n> ticks, hook 0.5% of one core (avg 6 us/tick), max late <n> us; total <n> ticks, underruns 0 (late > FIFO time) / 0 (empty flag); hdmi: TX overruns 0, TXFE refills <n>, last ISR 0x.., FIFO <D>/thr <t>
+    jh7110_audio: ...: stats (hdmi): <n> s window: 483398 frames -> 48339 Hz measured, <n> ticks, hook 0.5% of one core (avg 6 us/tick), max late <n> us; total <n> ticks, underruns 0 (+0, late > FIFO time) / 0 (empty flag); hdmi: TX overruns 0, TXFE refills <n>, last ISR 0x.., FIFO <D>/thr <t>
     jh7110_audio: ...: stop (hdmi)
 
 What to look at for HDMI:
 * `COMP_PARAM_1` / `FIFO depth`: the I2S FIFO size (Linux formula).
-* `Hz measured` close to 48339: the FIFO drains, i.e. bclk/lrck run. Much
-  lower or `ERROR: no buffer completed in 1 s on hdmi`: the I2S is not
-  clocked (check `hdmi clocks on`), TXFE never rises.
+* `Hz measured` close to 48339: the FIFO drains, i.e. bclk/lrck run. About
+  24169 (half): the I2S takes one frame per two LRCK periods (old 32 fs
+  setup). Much lower or `ERROR: no buffer completed in 1 s on hdmi`: the
+  I2S is not clocked (check `hdmi clocks on`), TXFE never rises.
 * `TX overruns` > 0: TXFE threshold or budget wrong (writes into a full
   FIFO).
 * No sound but `Hz measured` right: N/CTS or sink side; try
-  `i2s_bclk_fs 64`, then `hdmi_n 6187`. The vendor code sends no Audio
+  `i2s_lrck_inv false`, then `hdmi_n 6187`. The vendor code sends no Audio
   InfoFrame; some sinks need one (open point in docs/beacon/HDMI_AUDIO_PLAN.md).
 
 ## How to test

@@ -57,7 +57,8 @@ static const uint32 kClkI2stx0LrckMst = JH7110_SYSCLK(164);	// mux+div 64
 static const uint32 kClkI2stx0Bclk = JH7110_SYSCLK(165);	// mux: mst / ext
 static const uint32 kClkI2stx0Lrck = JH7110_SYSCLK(167);	// mux: mst / ext
 static const uint32 kMclkInnerDivMax = 64;
-static const uint32 kLrckMstParentBclkMst = 1;	// parents: bclk_mst_inv, bclk_mst
+static const uint32 kLrckMstParentBclkMstInv = 0;	// parents: bclk_mst_inv,
+static const uint32 kLrckMstParentBclkMst = 1;		// bclk_mst
 
 // SYS resets
 static const uint32 kRstVoutTopSrc = 43;
@@ -80,7 +81,8 @@ class HdmiSink : public AudioSink {
 public:
 							HdmiSink(volatile uint32* sysCrg,
 								const char* name, uint32 bclkFs,
-								uint32 tmdsKHz, uint32 forcedN);
+								int32 lrckInv, uint32 tmdsKHz,
+								uint32 forcedN);
 	virtual					~HdmiSink();
 
 	virtual	const char*		Label() const { return "hdmi"; }
@@ -116,7 +118,8 @@ private:
 
 			volatile uint32* fSysCrg;
 			char			fName[40];
-			uint32			fBclkFs;		// 32 (vendor) or 64 (Linux)
+			uint32			fBclkFs;		// 64 (Linux, default) or 32
+			bool			fLrckInv;		// lrck_mst from bclk_mst_inv
 			uint32			fTmdsKHz;
 			uint32			fForcedN;
 			bool			fReady;
@@ -142,10 +145,13 @@ private:
 
 
 HdmiSink::HdmiSink(volatile uint32* sysCrg, const char* name, uint32 bclkFs,
-		uint32 tmdsKHz, uint32 forcedN)
+		int32 lrckInv, uint32 tmdsKHz, uint32 forcedN)
 	:
 	fSysCrg(sysCrg),
-	fBclkFs(bclkFs == 64 ? 64 : 32),
+	fBclkFs(bclkFs == 32 ? 32 : 64),
+	// Linux leaves lrck_mst on its reset parent bclk_mst_inv (64 fs);
+	// the old 32 fs setup used bclk_mst.
+	fLrckInv(lrckInv >= 0 ? lrckInv != 0 : bclkFs != 32),
 	fTmdsKHz(tmdsKHz != 0 ? tmdsKHz : kDefaultTmdsKHz),
 	fForcedN(forcedN),
 	fReady(false),
@@ -381,7 +387,10 @@ HdmiSink::Init()
 	_I2sWrite(I2S_TXFFR, 1);
 	_I2sWrite(I2S_TCR(0), I2S_TCR_WLEN_16);
 	_I2sWrite(I2S_TFCR(0), fThreshold);
-	_I2sWrite(I2S_CCR, fBclkFs == 64 ? I2S_CCR_WSS_32 : I2S_CCR_WSS_16);
+	// Linux dw_i2s_config(): CCR 0x00 for S16 at any bit clock. The JH7110
+	// I2S TX0 has no master logic (COMP_PARAM_1 MODE_EN 0), WS comes from
+	// the CRG (lrck_mst), so WSS should not matter; keep Linux's value.
+	_I2sWrite(I2S_CCR, I2S_CCR_WSS_16);
 	// JH7110 quirk (Linux i2s_start()): TXFE/TXFO unmasked. The I2S TX0
 	// interrupt is not wired to a handler; we poll ISR.
 	_I2sWrite(I2S_IMR(0), _I2sRead(I2S_IMR(0)) & ~I2S_IMR_TX_MASK);
@@ -427,15 +436,17 @@ HdmiSink::ProgramRate(uint32 rateCode, uint32& milliHz)
 	_SetClock(kClkMclkInner, JH7110_CLK_DIV_MASK, (uint32)div);
 	_SetClock(kClkI2stx0BclkMst, JH7110_CLK_DIV_MASK, bclkDiv);
 	_SetClock(kClkI2stx0LrckMst, JH7110_CLK_MUX_MASK | JH7110_CLK_DIV_MASK,
-		(kLrckMstParentBclkMst << JH7110_CLK_MUX_SHIFT) | fBclkFs);
+		((fLrckInv ? kLrckMstParentBclkMstInv : kLrckMstParentBclkMst)
+			<< JH7110_CLK_MUX_SHIFT) | fBclkFs);
 	jh7110_io_fence();
 
 	if (fMilliHz != milliHz) {
 		INFO("%s: hdmi rate %" B_PRIu32 " Hz: mclk_inner = %" B_PRIu64 " / %"
 			B_PRIu64 " (256 fs), bclk = mclk / %" B_PRIu32 " (%" B_PRIu32
-			" fs), lrck = bclk / %" B_PRIu32 " -> real %" B_PRIu32 ".%03"
+			" fs), lrck = bclk%s / %" B_PRIu32 " -> real %" B_PRIu32 ".%03"
 			B_PRIu32 " Hz\n", fName, hz, JH7110_AUDIO_ROOT_HZ, div, bclkDiv,
-			fBclkFs, fBclkFs, milliHz / 1000, milliHz % 1000);
+			fBclkFs, fLrckInv ? "_inv" : "", fBclkFs, milliHz / 1000,
+			milliHz % 1000);
 	}
 	fHz = hz;
 	fMilliHz = milliHz;
@@ -471,7 +482,7 @@ HdmiSink::HwStart()
 	_I2sWrite(I2S_TCR(0), I2S_TCR_WLEN_16);
 	_I2sWrite(I2S_TFCR(0), fThreshold);
 	_I2sWrite(I2S_TER(0), I2S_TER_TXCHEN);
-	_I2sWrite(I2S_CCR, fBclkFs == 64 ? I2S_CCR_WSS_32 : I2S_CCR_WSS_16);
+	_I2sWrite(I2S_CCR, I2S_CCR_WSS_16);
 	_I2sWrite(I2S_IER, 1);
 	_I2sWrite(I2S_ITER, 1);
 	_I2sRead(I2S_TOR(0));		// clear a stale overrun
@@ -561,8 +572,8 @@ HdmiSink::StatsExtra(char* buffer, size_t size) const
 
 AudioSink*
 create_hdmi_sink(volatile uint32* sysCrg, const char* name, uint32 bclkFs,
-	uint32 tmdsKHz, uint32 forcedN)
+	int32 lrckInv, uint32 tmdsKHz, uint32 forcedN)
 {
-	return new(std::nothrow) HdmiSink(sysCrg, name, bclkFs, tmdsKHz,
+	return new(std::nothrow) HdmiSink(sysCrg, name, bclkFs, lrckInv, tmdsKHz,
 		forcedN);
 }

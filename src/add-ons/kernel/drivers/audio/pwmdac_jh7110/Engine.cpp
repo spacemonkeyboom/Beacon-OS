@@ -31,6 +31,7 @@ static_assert(JH7110_AUDIO_ROOT_DIV <= kAudioRootDivMax, "audio_root divider");
 static const bigtime_t kMinPeriod = 100;
 static const bigtime_t kMaxPeriod = 2000;
 static const bigtime_t kStatsInterval = 10000000;
+static const bigtime_t kStatsQuietInterval = 60000000;
 
 static const char* const kOutputNames[AUDIO_OUTPUT_COUNT] = {
 	"Headphones", "HDMI"
@@ -134,7 +135,11 @@ Jh7110AudioDevice::Jh7110AudioDevice()
 	fPeriod(500),
 	fPeriodOverride(0),
 	fRunning(false),
-	fBufferSem(-1)
+	fBufferSem(-1),
+	fStatsEvery(0),
+	fLastStatsPrint(0),
+	fLastPrintedUnderruns(0),
+	fStatsVerifyPending(false)
 {
 	memset(&fConfig, 0, sizeof(fConfig));
 	fSinks[0] = fSinks[1] = NULL;
@@ -179,6 +184,9 @@ Jh7110AudioDevice::_ResetCounters()
 	fLastStatsFrames = 0;
 	fLastStatsHook = 0;
 	fLastStatsTicks = 0;
+	fLastStatsPrint = 0;
+	fLastPrintedUnderruns = 0;
+	fStatsVerifyPending = true;
 }
 
 
@@ -191,7 +199,13 @@ Jh7110AudioDevice::Init(const Jh7110AudioConfig& config)
 		return fEngineSem;
 
 	bool tenBit = false;
-	uint32 bclkFs = 32, tmdsKHz = 0, forcedN = 0;
+	// HDMI I2S: 64 fs bit clock by default (Linux mainline / StarFive
+	// 6.12 jh7110_i2stx0_clk_cfg(), and what the firmware leaves: bclk_mst
+	// /4, lrck_mst /64 from bclk_mst_inv). 32 fs made the I2S TX0 take
+	// only every second frame (HDMI at fs/2, an octave low; measured
+	// 24169.9 Hz = 48339.8 / 2 on every board run since 2026-11-20).
+	uint32 bclkFs = 64, tmdsKHz = 0, forcedN = 0;
+	int32 lrckInv = -1;		// -1: by bclkFs (64: inverted, as Linux)
 	uint32 wanted = AUDIO_OUTPUT_HEADPHONES;
 	void* settings = load_driver_settings(JH7110_AUDIO_SETTINGS);
 	if (settings != NULL) {
@@ -203,6 +217,14 @@ Jh7110AudioDevice::Init(const Jh7110AudioConfig& config)
 		value = get_driver_parameter(settings, "i2s_bclk_fs", NULL, NULL);
 		if (value != NULL)
 			bclkFs = strtoul(value, NULL, 10);
+		value = get_driver_parameter(settings, "i2s_lrck_inv", NULL, NULL);
+		if (value != NULL) {
+			lrckInv = get_driver_boolean_parameter(settings, "i2s_lrck_inv",
+				false, true) ? 1 : 0;
+		}
+		value = get_driver_parameter(settings, "stats_s", NULL, NULL);
+		if (value != NULL)
+			fStatsEvery = (bigtime_t)strtoul(value, NULL, 10) * 1000000;
 		value = get_driver_parameter(settings, "hdmi_tmds_khz", NULL, NULL);
 		if (value != NULL)
 			tmdsKHz = strtoul(value, NULL, 10);
@@ -227,7 +249,7 @@ Jh7110AudioDevice::Init(const Jh7110AudioConfig& config)
 	fSinks[AUDIO_OUTPUT_HEADPHONES] = create_pwmdac_sink(fSysCrg,
 		fConfig.pwmdacBase, Name(), tenBit);
 	fSinks[AUDIO_OUTPUT_HDMI] = create_hdmi_sink(fSysCrg, Name(), bclkFs,
-		tmdsKHz, forcedN);
+		lrckInv, tmdsKHz, forcedN);
 	if (fSinks[0] == NULL || fSinks[1] == NULL)
 		return B_NO_MEMORY;
 
@@ -661,6 +683,11 @@ Jh7110AudioDevice::SetOutput(uint32 output, bool persist)
 		return status;
 	}
 
+	// Close the old sink's stats window, so the first window printed
+	// after the switch measures the new sink alone.
+	if (running)
+		MaybeLogStats(true);
+
 	// Same buffers, same position: only the sink the hook feeds changes.
 	cpu_status cpu = disable_interrupts();
 	acquire_spinlock(&fLock);
@@ -670,6 +697,7 @@ Jh7110AudioDevice::SetOutput(uint32 output, bool persist)
 	fNextTick = 0;
 	fLastTick = 0;
 	fSwitches++;
+	fStatsVerifyPending = true;
 	if (running)
 		_Fill();
 	release_spinlock(&fLock);
@@ -879,6 +907,22 @@ Jh7110AudioDevice::WaitBuffer(bigtime_t& realTime, int64& frames,
 }
 
 
+/*!	Prints the stats line. Policy: every dprintf() writes to the serial
+	port synchronously with interrupts off on the calling CPU (debug.cpp
+	debug_output(), polled 8250 at 115200 baud: ~87 us per character), and
+	the timer hook runs on the CPU that started the stream. A ~330 character
+	stats line printed from that CPU delays the hook by ~29 ms, far more
+	than a 16/17-frame FIFO (~0.35 ms) holds: the old every-10-s line was
+	itself a source of clicks (max late ~29 ms in the 2026-12-04 logs).
+	So by default the line is printed only
+	  - for the first window after a start or an output switch (rate check),
+	  - when the measured rate is off by more than 2% (WARNING),
+	  - when new underruns happened, at most once per minute,
+	  - at stop.
+	"stats_s <n>" in the driver settings restores a line every n seconds.
+	Unprinted windows keep accumulating, so a printed line covers all the
+	time since the previous one.
+*/
 void
 Jh7110AudioDevice::MaybeLogStats(bool force)
 {
@@ -893,32 +937,66 @@ Jh7110AudioDevice::MaybeLogStats(bool force)
 		return;
 	}
 	int64 frames = fFramesWritten - fLastStatsFrames;
+	int64 lateUnderruns = fLateUnderruns;
+	uint32 expectedHz = fActualMilliHz / 1000;
+	int64 rate = since > 0 ? frames * 1000000 / since : 0;
+	bool rateOff = expectedHz != 0 && since > 0
+		&& (rate * 100 < (int64)expectedHz * 98
+			|| rate * 100 > (int64)expectedHz * 102);
+	bool print = force;
+	if (fStatsEvery != 0)
+		print = print || now - fLastStatsPrint >= fStatsEvery;
+	else {
+		bool minuteOver = fLastStatsPrint == 0
+			|| now - fLastStatsPrint >= kStatsQuietInterval;
+		print = print || fStatsVerifyPending
+			|| ((rateOff || lateUnderruns != fLastPrintedUnderruns)
+				&& minuteOver);
+	}
+	if (!print) {
+		// keep accumulating this window
+		release_spinlock(&fLock);
+		restore_interrupts(cpu);
+		return;
+	}
 	int64 ticks = fTicks - fLastStatsTicks;
 	bigtime_t hook = fHookTime - fLastStatsHook;
 	int64 totalTicks = fTicks;
-	int64 lateUnderruns = fLateUnderruns;
+	int64 newUnderruns = lateUnderruns - fLastPrintedUnderruns;
 	int64 flagUnderruns = fActive->FlagUnderruns();
 	bigtime_t maxLate = fMaxLate;
 	const char* label = fActive->Label();
+	bool hdmi = fActive == fSinks[AUDIO_OUTPUT_HDMI];
 	fActive->StatsExtra(extra, sizeof(extra));
 	fLastStats = now;
 	fLastStatsFrames = fFramesWritten;
 	fLastStatsTicks = fTicks;
 	fLastStatsHook = fHookTime;
 	fMaxLate = 0;
+	fLastStatsPrint = now;
+	fLastPrintedUnderruns = lateUnderruns;
+	fStatsVerifyPending = false;
 	release_spinlock(&fLock);
 	restore_interrupts(cpu);
 
 	if (since <= 0)
 		return;
-	int64 rate = frames * 1000000 / since;
 	int64 perMille = hook * 1000 / since;
 	INFO("%s: stats (%s): %" B_PRId64 " s window: %" B_PRId64 " frames -> %"
 		B_PRId64 " Hz measured, %" B_PRId64 " ticks, hook %" B_PRId64 ".%"
 		B_PRId64 "%% of one core (avg %" B_PRId64 " us/tick), max late %"
 		B_PRId64 " us; total %" B_PRId64 " ticks, underruns %" B_PRId64
-		" (late > FIFO time) / %" B_PRId64 " (empty flag); %s\n", Name(),
-		label, since / 1000000, frames, rate, ticks, perMille / 10,
+		" (+%" B_PRId64 ", late > FIFO time) / %" B_PRId64 " (empty flag); %s\n",
+		Name(), label, since / 1000000, frames, rate, ticks, perMille / 10,
 		perMille % 10, ticks > 0 ? hook / ticks : 0, maxLate, totalTicks,
-		lateUnderruns, flagUnderruns, extra);
+		lateUnderruns, newUnderruns, flagUnderruns, extra);
+	if (rateOff && since >= 5000000 && newUnderruns * 50 < since / 100000) {
+		// Few gaps, yet the FIFO drains at the wrong speed: clocking.
+		ERROR("%s: %s consumes %" B_PRId64 " Hz, expected %" B_PRIu32
+			" Hz (%s)%s\n", Name(), label, rate, expectedHz,
+			rate * 10 < (int64)expectedHz * 6 ? "about half: the sink takes "
+				"one frame per two LRCK periods" : "clock setup",
+			hdmi ? "; check i2s_bclk_fs / i2s_lrck_inv in the driver "
+				"settings" : "");
+	}
 }

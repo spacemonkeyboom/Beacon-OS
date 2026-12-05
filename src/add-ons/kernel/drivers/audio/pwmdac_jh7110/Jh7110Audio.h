@@ -227,6 +227,13 @@ private:
 			int64			fLastStatsFrames;
 			bigtime_t		fLastStatsHook;
 			int64			fLastStatsTicks;
+			// stats logging policy (each line is ~30 ms of interrupts-off
+			// serial output on one CPU, see MaybeLogStats())
+			bigtime_t		fStatsEvery;	// 0 = quiet policy (default)
+			bigtime_t		fLastStatsPrint;
+			int64			fLastPrintedUnderruns;
+			bool			fStatsVerifyPending;	// first window after
+									// start / switch
 };
 
 
@@ -238,7 +245,7 @@ status_t jh7110_audio_multi_control(Jh7110AudioDevice* device, void* cookie,
 AudioSink* create_pwmdac_sink(volatile uint32* sysCrg, phys_addr_t base,
 	const char* name, bool tenBit);
 AudioSink* create_hdmi_sink(volatile uint32* sysCrg, const char* name,
-	uint32 bclkFs, uint32 tmdsKHz, uint32 forcedN);
+	uint32 bclkFs, int32 lrckInv, uint32 tmdsKHz, uint32 forcedN);
 
 
 #endif	// JH7110_AUDIO_H
