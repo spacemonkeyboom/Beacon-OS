@@ -48,8 +48,10 @@ arch_fill_topology_node(cpu_topology_node_info* node, int32 cpu)
 status_t
 arch_system_info_init(struct kernel_args *args)
 {
-	#warning IMPLEMENT arch_system_info_init clock frequency
-	sCPUClockFrequency = 1000000000;
+	// Beacon: the boot loader passes the clock it set or found (JH7110:
+	// arch_jh7110_cpufreq.cpp); 1 GHz when it does not know.
+	sCPUClockFrequency = args->arch_args.cpuFrequency != 0
+		? args->arch_args.cpuFrequency : 1000000000;
 	return B_OK;
 }
 

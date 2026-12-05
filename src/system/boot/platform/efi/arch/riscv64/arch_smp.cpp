@@ -238,6 +238,28 @@ arch_smp_add_safemode_menus(Menu *menu)
 {
 	MenuItem *item;
 
+	// Beacon: arch_jh7110_cpufreq.cpp raises JH7110 boards to their rated
+	// CPU clock; this keeps the firmware clock (1 GHz).
+	item = new(nothrow) MenuItem("Keep CPU at firmware clock");
+	if (item != NULL) {
+		menu->AddItem(item);
+		item->SetData("beacon_no_cpu_boost");
+		item->SetType(MENU_ITEM_MARKABLE);
+		item->SetHelpText("Do not raise the StarFive JH7110 CPU clock and "
+			"voltage (1.5 GHz, 1.25 GHz on the JH7110S) at boot.");
+	}
+
+	// Beacon: opt-in, off by default: the JH7110S (VisionFive 2 Lite) and
+	// 1.25 GHz-binned JH7110 chips at 1.5 GHz, above their rating.
+	item = new(nothrow) MenuItem("JH7110S: allow 1.5 GHz (at own risk)");
+	if (item != NULL) {
+		menu->AddItem(item);
+		item->SetData("beacon_jh7110s_allow_1500");
+		item->SetType(MENU_ITEM_MARKABLE);
+		item->SetHelpText("Run a JH7110S (VisionFive 2 Lite) at 1.5 GHz and "
+			"1.04 V, above its 1.25 GHz rating. May be unstable, runs warmer.");
+	}
+
 	if (gKernelArgs.num_cpus < 2)
 		return;
 

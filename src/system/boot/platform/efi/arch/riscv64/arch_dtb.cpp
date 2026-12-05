@@ -27,6 +27,11 @@ static addr_range sPlic = {0};
 static addr_range sClint = {0};
 static addr_range sCcache = {0};
 static bool sNonCoherentDisplaySoC = false;
+static bool sJh7110S = false;
+
+// Beacon: arch_jh7110_cpufreq.cpp
+extern "C" uint64 beacon_jh7110_cpu_boost(const void* fdt, bool isJh7110S,
+	uint64 timerFrequency);
 
 
 void
@@ -105,6 +110,8 @@ arch_handle_fdt(const void* fdt, int node)
 	if (dtb_has_fdt_string(compatible, compatibleLen, "starfive,jh7110")
 		|| dtb_has_fdt_string(compatible, compatibleLen, "starfive,jh7110s")) {
 		sNonCoherentDisplaySoC = true;
+		if (!dtb_has_fdt_string(compatible, compatibleLen, "starfive,jh7110"))
+			sJh7110S = true;
 		// From RenkuOS (PR #490, atomozero), MIT: the display controller
 		// reads memory behind the L2 cache, so draw through the uncached
 		// "system port" view of the DDR (0x4_4000_0000, the memory port at
@@ -162,6 +169,15 @@ arch_dtb_set_kernel_args(void)
 	gKernelArgs.arch_args.htif  = {.start = 0, .size = 0};
 	gKernelArgs.arch_args.plic  = sPlic;
 	gKernelArgs.arch_args.clint = sClint;
+
+	// Beacon: JH7110 boards boot at 1.0 GHz; raise vdd_cpu and PLL0 to the
+	// rated clock (before the display snapshot taken at ExitBootServices,
+	// so its replay keeps the new dividers).
+	gKernelArgs.arch_args.cpuFrequency = 0;
+	if (sNonCoherentDisplaySoC && gKernelArgs.arch_args.fdt != NULL) {
+		gKernelArgs.arch_args.cpuFrequency = beacon_jh7110_cpu_boost(
+			gKernelArgs.arch_args.fdt, sJh7110S, sTimerFrequency);
+	}
 
 	if (sNonCoherentDisplaySoC && sCcache.size != 0) {
 		gKernelArgs.arch_args.ccache = sCcache;

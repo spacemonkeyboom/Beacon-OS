@@ -57,6 +57,9 @@ typedef struct {
 	// display engine is not cache coherent (StarFive JH7110). The kernel then
 	// flushes the boot frame buffer to RAM periodically. size 0 = unused.
 	addr_range	ccache;
+
+	// Beacon: CPU clock set or found by the boot loader (Hz), 0 = unknown.
+	uint64		cpuFrequency;
 } _PACKED arch_kernel_args;
 
 #endif	/* KERNEL_ARCH_RISCV64_KERNEL_ARGS_H */
