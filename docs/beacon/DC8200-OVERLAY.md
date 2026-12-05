@@ -3,9 +3,11 @@
 
 # DC8200 overlay planes on the JH7110 (Orange Pi RV, VisionFive 2 / Lite)
 
-Status 2026-12-04: research done, stage-1 driver and test app written and
-compiling (`dc8200_overlay`, `dc8200_overlay_test`). **Nothing below has
-run on hardware yet.** Facts marked *(Linux)* come from the StarFive
+Status 2026-12-04: stage-1 driver and test app run on the Orange Pi RV
+(XRGB/NV12/I420/YUY2, 2x scaling and keyed mode all shown correctly).
+Stage 2a (streaming ioctls, version 2) is confirmed on the board with
+`dc8200_overlay_test stream` and Netfarer's video overlay. Sections 1-4 were written before the
+board tests. Facts marked *(Linux)* come from the StarFive
 vendor DRM driver. Facts marked *(board)* come from our own serial logs.
 Facts marked *(guess)* still need a board test.
 
@@ -267,6 +269,43 @@ of a decoded frame (or exports its area), plus a `SHOW_PHYS` in
 dc8200_overlay that takes an address instead of a copy. Pace flips with
 `snooze` at the stream's frame rate. Release a frame back to the VPU one
 vsync after the next flip.
+
+### Stage 2a: streaming ioctls (driver version 2, confirmed 2026-12-04)
+
+Netfarer needed a moving picture before the accelerant hooks, so the
+driver got three ioctls (`dc8200_overlay_ioctl.h`, version 2):
+
+* `ALLOC {format, width, height, count}`: one 12.6 MB
+  `B_32_BIT_CONTIGUOUS` pool (4 x NV12/I420 1080p), allocated on first
+  use, Flush64'd once, and mapped through the **uncached alias** as a
+  `B_CLONEABLE_AREA`. The client clones it and writes pictures directly
+  (64-bit stores only, 741 MiB/s measured; no flush needed). Luma stride
+  is the width rounded up to 64, so the I420 chroma stride stays 32-byte
+  aligned. The pool stays allocated until the driver unloads, and is
+  leaked on unload if it was ever handed out. A client's clone can outlive
+  its file descriptor, so these pages must never return to the allocator.
+* `CONFIGURE {flags, buffer, src crop, dst rect, key_low, key_high,
+  background}`: the stage-1 programming sequence, plus a source crop.
+  `src_x` must be a multiple of 128 px for 4:2:0 and `src_y` must be even.
+  Linux's VF2 path never offsets the address for a crop, so the alignment
+  is kept conservative. Keyed mode takes a per-channel key **range** and
+  sets 0x1528 (BG colour, normally U-Boot's 0xdeadbeef light blue) to
+  `background` while the plane is shown. Flags 0 hides the plane.
+* `FLIP {buffer}`: writes 0x15c0/0x1840/0x1880 inside the hold bracket
+  (0x2518 bit 0, 0x1540 bit 31). Lands at the next vsync without tearing.
+
+`dc8200_overlay_test stream [--size WxH] [--dst WxH] [--keyed] [--moving]
+[--file raw.i420] [--fps N]` drives these ioctls. It prints the copy cost,
+the flip cost and its own CPU use.
+
+Netfarer's key: the window fills the video rect with (16, 0, 16). The
+desktop is transparent for R and B in 1..16 with G = 0, which also covers
+the key darkened by a translucent black (YouTube's control gradient).
+Pure black (0, 0, 0) stays opaque, so black windows over the video do not
+leak. The background is set to black, so a stray key-range pixel outside
+the overlay shows black instead of light blue. Confirmed on the board
+2026-12-04 with the stage-1 `show --keyed` test (bars visible only in the
+key window, desktop intact).
 
 ### Stage 2: accelerant hooks
 

@@ -20,6 +20,12 @@ can be proven before accelerant hooks exist. It publishes
   desktop keyed out on one colour: Haiku's overlay model).
 * The overlay is tied to the open file descriptor: closing it hides the
   overlay and restores every register the driver changed.
+* Version 2 (streaming): `ALLOC` hands out up to 4 picture buffers in
+  one contiguous pool, mapped uncached and cloneable (write directly,
+  no flush). `CONFIGURE` sets the crop, screen rectangle, scaling and a
+  colour-key range. `FLIP` swaps the shown buffer at vsync. The pool is
+  kept for the driver's lifetime (see the ioctl header). Used by
+  Netfarer's video overlay and `dc8200_overlay_test stream`.
 * `BENCH` measures cached writes, Flush64, and uncached-alias writes,
   copies and reads (the cost of today's framebuffer path).
 
@@ -35,5 +41,6 @@ GPL-2.0, ioctl header MIT).
 
 Status 2026-12-04: tested on the Orange Pi RV (image test-v7-splash):
 `info` and `bench` OK; XRGB, NV12, I420, YUY2 and 2x scaled bars shown
-correctly (seen on HDMI). Keyed mode not run yet. Not run on the
+correctly (seen on HDMI). Keyed mode shown correctly (user confirmed,
+image test-cpufreq2). Version 2 (streaming): confirmed (720p30 and 1080p60 from `stream`, moving/scaled, keyed; Netfarer video). Not run on the
 VisionFive 2 or the Lite.

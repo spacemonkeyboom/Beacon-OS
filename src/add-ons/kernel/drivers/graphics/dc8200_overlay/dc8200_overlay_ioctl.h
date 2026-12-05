@@ -20,13 +20,17 @@
 
 
 #define DC8200_OVERLAY_DEVICE		"/dev/misc/dc8200_overlay"
-#define DC8200_OVERLAY_VERSION		1
+#define DC8200_OVERLAY_VERSION		2
 
 enum {
 	DC8200_OVERLAY_GET_INFO = B_DEVICE_OP_CODES_END + 0x8200,
 	DC8200_OVERLAY_SHOW,
 	DC8200_OVERLAY_HIDE,
 	DC8200_OVERLAY_BENCH,
+	// version 2: streaming (video players)
+	DC8200_OVERLAY_ALLOC,		// dc8200_overlay_alloc
+	DC8200_OVERLAY_CONFIGURE,	// dc8200_overlay_config
+	DC8200_OVERLAY_FLIP,		// dc8200_overlay_flip
 };
 
 // Picture formats the stage-1 driver understands.
@@ -96,6 +100,80 @@ struct dc8200_overlay_bench {
 								// (CopyBackToFront at 1080p)
 	uint32	uncached_read_us;	// 64-bit loads through the alias
 	uint32	reserved[6];
+};
+
+
+
+// #pragma mark - version 2: streaming
+//
+// A video player keeps the device open and:
+//  1. ALLOC: the driver hands out 1..4 picture buffers in one physically
+//     contiguous area (below 4 GiB), mapped through the JH7110 UNCACHED
+//     DDR alias. Clone 'area' with clone_area(B_ANY_ADDRESS,
+//     B_READ_AREA | B_WRITE_AREA) and write pictures straight into it:
+//     no cache flush is needed, the DC8200 reads what was written. Only
+//     write (sequential 64-bit stores are fast, ~740 MiB/s); reads
+//     through the alias are slow.
+//  2. CONFIGURE: where and how to show it (source crop, screen rectangle,
+//     hardware scaling 1/3x..10x, colour key). Call again whenever the
+//     rectangle changes, and with DC8200_CONFIG_VISIBLE clear to hide.
+//  3. FLIP: show buffer N from the next vsync on (no tearing). Do not
+//     write into a buffer until another one has been flipped to and one
+//     frame (~17 ms) has passed.
+// The buffers belong to the driver and stay allocated (and mapped in the
+// clone) until the driver is unloaded, so a stale clone can never write
+// into memory that someone else owns. Closing the device hides the
+// overlay and restores every register.
+
+enum {
+	DC8200_CONFIG_VISIBLE	= 1 << 0,
+	DC8200_CONFIG_KEYED		= 1 << 1,	// overlay under the desktop; desktop
+										// pixels inside [key_low, key_high]
+										// (per channel) are transparent
+	DC8200_CONFIG_BT601		= 1 << 2,	// default BT.709, limited range
+};
+
+struct dc8200_overlay_alloc {
+	uint32	format;				// DC8200_FMT_NV12 / I420 / YUY2 / XRGB
+	uint16	width;				// picture size, even, 16..1920 x 16..1088
+	uint16	height;
+	uint32	count;				// buffers wanted, 1..4 (fewer may be given)
+	// out
+	area_id	area;				// cloneable, uncached; all buffers
+	uint32	area_size;
+	uint32	buffer_size;		// distance between buffers in the area
+	uint32	bytes_per_row;		// luma / packed stride (multiple of 64)
+	uint32	chroma_offset;		// from the buffer start (NV12 CbCr, I420 Cb)
+	uint32	chroma_bytes_per_row;
+	uint32	cr_offset;			// I420 Cr plane, 0 otherwise
+	uint32	reserved[6];
+};
+
+struct dc8200_overlay_config {
+	uint32	flags;				// DC8200_CONFIG_*
+	uint32	buffer;				// buffer index shown from now on
+	// Source crop inside the picture. src_x must be a multiple of 128
+	// pixels (I420/NV12) or 32 (YUY2/XRGB), src_y even; 0/0/0/0 = whole.
+	uint16	src_x;
+	uint16	src_y;
+	uint16	src_width;
+	uint16	src_height;
+	int32	dst_x;				// screen rectangle; must lie on screen
+	int32	dst_y;
+	uint16	dst_width;
+	uint16	dst_height;
+	uint32	key_low;			// 0x00RRGGBB, keyed mode
+	uint32	key_high;			// 0x00RRGGBB
+	uint32	background;			// 0x00RRGGBB shown in keyed holes that
+								// the overlay does not cover
+	uint32	reserved[6];
+};
+
+struct dc8200_overlay_flip {
+	uint32	buffer;
+	uint32	reserved[3];
+	// out
+	bigtime_t	last_flip;		// system_time() of the previous flip
 };
 
 

@@ -7,6 +7,7 @@
  *   dc8200_overlay_test info
  *   dc8200_overlay_test show [options]
  *   dc8200_overlay_test bench [bytes]
+ *   dc8200_overlay_test stream [options]     (driver version 2)
  *
  * show options:
  *   --format nv12|i420|yuy2|xrgb   (default nv12)
@@ -23,6 +24,16 @@
  *   --keyed                        overlay under the desktop, shown
  *                                  through a key-coloured window
  *   --seconds N                    how long to show it (default 10)
+ *
+ * stream options (moving picture through ALLOC / CONFIGURE / FLIP, the
+ * path a video player uses; prints copy and flip cost):
+ *   --size WxH  --pos X,Y  --dst WxH  --keyed  --seconds N  --bt601
+ *   --fps N                        frames per second (default 30)
+ *   --buffers N                    1..4 (default 3)
+ *   --file PATH                    raw I420 frames, tightly packed
+ *                                  (ffmpeg -pix_fmt yuv420p -f rawvideo),
+ *                                  looped; default: scrolling bars
+ *   --moving                       also move the rectangle every frame
  *
  * The overlay disappears when this program exits (the driver ties it
  * to the open file descriptor), so Ctrl+C is always a way out.
@@ -290,7 +301,9 @@ usage()
 	fprintf(stderr, "usage: dc8200_overlay_test info | bench [bytes] |\n"
 		"  show [--format nv12|i420|yuy2|xrgb] [--size WxH] [--pos X,Y]\n"
 		"       [--dst WxH] [--file PATH] [--bpr N] [--bt601] [--keyed]\n"
-		"       [--seconds N]\n");
+		"       [--seconds N] |\n"
+		"  stream [--size WxH] [--pos X,Y] [--dst WxH] [--fps N] [--buffers N]\n"
+		"       [--file I420] [--keyed] [--moving] [--bt601] [--seconds N]\n");
 	return 2;
 }
 
@@ -441,6 +454,301 @@ do_show(int argc, char** argv)
 }
 
 
+// #pragma mark - stream (driver version 2)
+
+
+// Netfarer-style colour key: the key window is (16, 0, 16); the desktop is
+// transparent for (1..16, 0, 1..16), which also covers the key darkened by
+// a translucent black on top (video player control gradients).
+static const uint32 kStreamKey = 0x100010;
+static const uint32 kStreamKeyLow = 0x010001;
+static const uint32 kStreamKeyHigh = 0x100010;
+
+
+// Row copy into the uncached overlay buffer with 64-bit stores only: a
+// byte or halfword store through the alias is a whole bus transaction.
+// dst is 8-byte aligned (64-byte aligned rows).
+static void
+copy_row_uncached(uint8* dst, const uint8* src, size_t n)
+{
+	volatile uint64* d = (volatile uint64*)dst;
+	size_t words = n / 8;
+	if (((addr_t)src & 7) == 0) {
+		const uint64* s = (const uint64*)src;
+		size_t i = 0;
+		for (; i + 4 <= words; i += 4) {
+			uint64 a = s[i], b = s[i + 1], c = s[i + 2], e = s[i + 3];
+			d[i] = a;
+			d[i + 1] = b;
+			d[i + 2] = c;
+			d[i + 3] = e;
+		}
+		for (; i < words; i++)
+			d[i] = s[i];
+	} else {
+		for (size_t i = 0; i < words; i++) {
+			uint64 v = 0;
+			for (int k = 7; k >= 0; k--)
+				v = (v << 8) | src[i * 8 + k];
+			d[i] = v;
+		}
+	}
+	size_t rest = n & 7;
+	if (rest != 0) {
+		uint64 v = 0;
+		for (int k = (int)rest - 1; k >= 0; k--)
+			v = (v << 8) | src[words * 8 + k];
+		d[words] = v;
+	}
+}
+
+
+static int
+do_stream(int argc, char** argv)
+{
+	int32 w = 1280, h = 720, x = 100, y = 100, dw = 0, dh = 0;
+	int32 fps = 30, buffers = 3, seconds = 10;
+	const char* file = NULL;
+	bool bt601 = false, keyed = false, moving = false;
+
+	for (int i = 0; i < argc; i++) {
+		const char* a = argv[i];
+		const char* v = i + 1 < argc ? argv[i + 1] : NULL;
+		if (strcmp(a, "--bt601") == 0)
+			bt601 = true;
+		else if (strcmp(a, "--keyed") == 0)
+			keyed = true;
+		else if (strcmp(a, "--moving") == 0)
+			moving = true;
+		else if (v == NULL)
+			return usage();
+		else if (strcmp(a, "--size") == 0 && parse_pair(v, 'x', w, h))
+			i++;
+		else if (strcmp(a, "--dst") == 0 && parse_pair(v, 'x', dw, dh))
+			i++;
+		else if (strcmp(a, "--pos") == 0 && parse_pair(v, ',', x, y))
+			i++;
+		else if (strcmp(a, "--file") == 0) {
+			file = v;
+			i++;
+		} else if (strcmp(a, "--fps") == 0) {
+			fps = atoi(v);
+			i++;
+		} else if (strcmp(a, "--buffers") == 0) {
+			buffers = atoi(v);
+			i++;
+		} else if (strcmp(a, "--seconds") == 0) {
+			seconds = atoi(v);
+			i++;
+		} else
+			return usage();
+	}
+	if (w < 16 || h < 16 || w > 1920 || h > 1088 || (w & 1) || (h & 1)
+		|| fps < 1 || fps > 240)
+		return usage();
+	if (dw == 0 || dh == 0) {
+		dw = w;
+		dh = h;
+	}
+
+	// Source frames: tightly packed I420 (Firefox / libavcodec layout with
+	// stride == width), either from a file or two pattern frames.
+	size_t frameSize = (size_t)w * h * 3 / 2;
+	FILE* f = NULL;
+	if (file != NULL) {
+		f = fopen(file, "rb");
+		if (f == NULL) {
+			fprintf(stderr, "%s: %s\n", file, strerror(errno));
+			return 1;
+		}
+	}
+	// Pattern: bars twice as wide as the picture, scrolled per frame.
+	uint32 patW = (uint32)w * 2;
+	uint8* src = (uint8*)malloc(file != NULL ? frameSize
+		: picture_size(DC8200_FMT_I420, patW, h));
+	if (src == NULL)
+		return 1;
+	if (file == NULL)
+		fill_pattern(src, DC8200_FMT_I420, patW, h, patW, bt601);
+
+	int fd = open_device();
+	if (fd < 0)
+		return 1;
+
+	dc8200_overlay_alloc alloc;
+	memset(&alloc, 0, sizeof(alloc));
+	alloc.format = DC8200_FMT_I420;
+	alloc.width = w;
+	alloc.height = h;
+	alloc.count = buffers;
+	if (ioctl(fd, DC8200_OVERLAY_ALLOC, &alloc, sizeof(alloc)) != 0) {
+		fprintf(stderr, "ALLOC: %s (driver version 2 needed)\n",
+			strerror(errno));
+		close(fd);
+		return 1;
+	}
+	uint8* pool = NULL;
+	area_id clone = clone_area("dc8200 overlay buffers (test)",
+		(void**)&pool, B_ANY_ADDRESS, B_READ_AREA | B_WRITE_AREA, alloc.area);
+	if (clone < 0) {
+		fprintf(stderr, "clone_area: %s\n", strerror(clone));
+		close(fd);
+		return 1;
+	}
+	printf("%u buffers of %u bytes, bpr %u, chroma at %u (bpr %u), cr at %u\n",
+		(unsigned)alloc.count, (unsigned)alloc.buffer_size,
+		(unsigned)alloc.bytes_per_row, (unsigned)alloc.chroma_offset,
+		(unsigned)alloc.chroma_bytes_per_row, (unsigned)alloc.cr_offset);
+
+	BApplication* app = NULL;
+	BWindow* window = NULL;
+	if (keyed) {
+		app = new BApplication("application/x-vnd.Beacon-dc8200-overlay-test");
+		BRect frame(x, y, x + dw - 1, y + dh - 1);
+		window = new BWindow(frame, "dc8200 overlay key",
+			B_NO_BORDER_WINDOW_LOOK, B_FLOATING_ALL_WINDOW_FEEL,
+			B_NOT_MOVABLE | B_NOT_RESIZABLE | B_AVOID_FOCUS);
+		BView* view = new BView(window->Bounds(), "key", B_FOLLOW_ALL,
+			B_WILL_DRAW);
+		view->SetViewColor((kStreamKey >> 16) & 0xff,
+			(kStreamKey >> 8) & 0xff, kStreamKey & 0xff);
+		window->AddChild(view);
+		window->Show();
+		snooze(300000);
+	}
+
+	dc8200_overlay_config config;
+	memset(&config, 0, sizeof(config));
+	config.flags = DC8200_CONFIG_VISIBLE | (keyed ? DC8200_CONFIG_KEYED : 0)
+		| (bt601 ? DC8200_CONFIG_BT601 : 0);
+	config.dst_x = x;
+	config.dst_y = y;
+	config.dst_width = dw;
+	config.dst_height = dh;
+	config.key_low = kStreamKeyLow;
+	config.key_high = kStreamKeyHigh;
+	config.background = 0;
+
+	uint32 bpr = alloc.bytes_per_row, cbpr = alloc.chroma_bytes_per_row;
+	int frames = seconds * fps;
+	bigtime_t period = 1000000 / fps;
+	bigtime_t copyUs = 0, flipUs = 0, maxCopy = 0, configUs = 0;
+	int result = 0, shown = 0;
+	bigtime_t start = system_time();
+	bigtime_t cpuStart;
+	{
+		thread_info ti;
+		get_thread_info(find_thread(NULL), &ti);
+		cpuStart = ti.user_time + ti.kernel_time;
+	}
+	for (int n = 0; n < frames; n++) {
+		uint32 index = n % alloc.count;
+		uint8* buf = pool + (size_t)index * alloc.buffer_size;
+		const uint8 *sy, *su, *sv;
+		size_t sStride, cStride;
+		if (f != NULL) {
+			if (fread(src, 1, frameSize, f) != frameSize) {
+				rewind(f);
+				if (fread(src, 1, frameSize, f) != frameSize) {
+					fprintf(stderr, "%s: short file\n", file);
+					result = 1;
+					break;
+				}
+			}
+			sy = src;
+			su = src + (size_t)w * h;
+			sv = su + (size_t)(w / 2) * (h / 2);
+			sStride = w;
+			cStride = w / 2;
+		} else {
+			uint32 shift = (uint32)(n * 8) % (uint32)w & ~1u;
+			sy = src + shift;
+			su = src + (size_t)patW * h + shift / 2;
+			sv = src + (size_t)patW * h + (size_t)(patW / 2) * (h / 2)
+				+ shift / 2;
+			sStride = patW;
+			cStride = patW / 2;
+		}
+		bigtime_t t0 = system_time();
+		for (int32 r = 0; r < h; r++)
+			copy_row_uncached(buf + (size_t)r * bpr, sy + r * sStride, w);
+		for (int32 r = 0; r < h / 2; r++) {
+			copy_row_uncached(buf + alloc.chroma_offset + (size_t)r * cbpr,
+				su + r * cStride, w / 2);
+			copy_row_uncached(buf + alloc.cr_offset + (size_t)r * cbpr,
+				sv + r * cStride, w / 2);
+		}
+		bigtime_t t1 = system_time();
+		copyUs += t1 - t0;
+		if (t1 - t0 > maxCopy)
+			maxCopy = t1 - t0;
+
+		if (n == 0 || moving) {
+			config.buffer = index;
+			if (moving) {
+				int32 maxX = 1920 - dw, maxY = 1080 - dh;
+				config.dst_x = maxX > 0 ? (x + n * 4) % maxX : 0;
+				config.dst_y = maxY > 0 ? (y + n * 2) % maxY : 0;
+			}
+			if (ioctl(fd, DC8200_OVERLAY_CONFIGURE, &config,
+					sizeof(config)) != 0) {
+				fprintf(stderr, "CONFIGURE: %s\n", strerror(errno));
+				result = 1;
+				break;
+			}
+			configUs += system_time() - t1;
+			if (n == 0) {
+				shown++;
+				goto pace;
+			}
+		}
+		{
+			dc8200_overlay_flip flip;
+			memset(&flip, 0, sizeof(flip));
+			flip.buffer = index;
+			bigtime_t t2 = system_time();
+			if (ioctl(fd, DC8200_OVERLAY_FLIP, &flip, sizeof(flip)) != 0) {
+				fprintf(stderr, "FLIP: %s\n", strerror(errno));
+				result = 1;
+				break;
+			}
+			flipUs += system_time() - t2;
+			shown++;
+		}
+pace:
+		bigtime_t next = start + (bigtime_t)(n + 1) * period;
+		bigtime_t now = system_time();
+		if (next > now)
+			snooze(next - now);
+	}
+	bigtime_t elapsed = system_time() - start;
+	thread_info ti;
+	get_thread_info(find_thread(NULL), &ti);
+	bigtime_t cpu = ti.user_time + ti.kernel_time - cpuStart;
+
+	if (shown > 0) {
+		double mb = (double)frameSize / (1024.0 * 1024.0);
+		printf("%d frames in %.2f s = %.1f fps; copy %.2f ms avg (max %.2f, "
+			"%.0f MiB/s), flip %.0f us avg, configure %.0f us total; "
+			"CPU %.1f%% of one core\n", shown, elapsed / 1e6,
+			shown / (elapsed / 1e6), copyUs / 1000.0 / shown,
+			maxCopy / 1000.0, mb * shown / (copyUs / 1e6),
+			shown > 1 ? (double)flipUs / (shown - 1) : 0.0,
+			(double)configUs, 100.0 * cpu / elapsed);
+	}
+	ioctl(fd, DC8200_OVERLAY_HIDE, NULL, 0);
+	delete_area(clone);
+	close(fd);
+	if (f != NULL)
+		fclose(f);
+	if (window != NULL && window->Lock())
+		window->Quit();
+	delete app;
+	free(src);
+	return result;
+}
+
+
 int
 main(int argc, char** argv)
 {
@@ -452,5 +760,7 @@ main(int argc, char** argv)
 		return do_bench(argc > 2 ? strtoul(argv[2], NULL, 0) : 0);
 	if (strcmp(argv[1], "show") == 0)
 		return do_show(argc - 2, argv + 2);
+	if (strcmp(argv[1], "stream") == 0)
+		return do_stream(argc - 2, argv + 2);
 	return usage();
 }

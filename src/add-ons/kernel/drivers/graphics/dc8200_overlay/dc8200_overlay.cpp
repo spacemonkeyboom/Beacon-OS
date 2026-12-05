@@ -3,12 +3,15 @@
  *
  * Copyright 2026, The Beacon Project.
  *
- * dc8200_overlay: stage-1 test driver for the StarFive JH7110 DC8200
- * overlay plane 0. It puts one static picture (NV12, I420, YUY2 or
- * XRGB) on overlay 0 of display 0, above the desktop or, with
+ * dc8200_overlay: driver for the StarFive JH7110 DC8200 overlay plane 0.
+ * Version 1 (test): puts one static picture (NV12, I420, YUY2 or XRGB)
+ * on overlay 0 of display 0, above the desktop or, with
  * DC8200_SHOW_KEYED, under it with the desktop colour-keyed out (the
  * Haiku overlay model). It also has a memory benchmark for the
  * framebuffer path (cached+Flush64 vs the uncached DDR alias).
+ * Version 2 (streaming, for video players): ALLOC hands out picture
+ * buffers through the uncached alias, CONFIGURE places/scales/keys the
+ * plane, FLIP swaps the shown buffer at vsync (see the ioctl header).
  *
  * It is NOT an accelerant and does not touch the display mode, the
  * clocks, HDMI or the primary plane's address. The display must already
@@ -92,9 +95,10 @@ static uint64 sBootFrameBuffer = 0;
 struct overlay_state {
 	bool		visible;
 	bool		keyed;
-	area_id		area;
+	area_id		area;			// version-1 picture (freed on hide)
 	phys_addr_t	physical;
 	size_t		size;
+	uint32		savedFbBgColor;
 	// Registers saved at the first SHOW, put back by HIDE.
 	uint32		savedOvConfig;
 	uint32		savedOvConfigEx;
@@ -104,7 +108,37 @@ struct overlay_state {
 	uint32		savedFbColorKeyHigh;
 };
 
-static overlay_state sState = { false, false, -1, 0, 0, 0, 0, 0, 0, 0, 0 };
+static overlay_state sState = { false, false, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+
+// Version 2 buffer pool: allocated once, kept until the driver unloads
+// (a client's clone of the alias area may outlive its file descriptor;
+// the pages must never go back to the system while it can write them).
+static const size_t kPoolSize = 4 * (1920 * 1088 * 3 / 2);	// 4 x NV12 1080p
+static area_id sPoolArea = -1;			// contiguous, cached kernel map
+static phys_addr_t sPoolPhysical = 0;
+static area_id sPoolAlias = -1;			// uncached alias, B_CLONEABLE_AREA
+static volatile uint64* sPoolAliasVirt = NULL;
+static bool sPoolHandedOut = false;
+
+struct stream_state {
+	bool		allocated;
+	uint32		format;
+	uint32		width;
+	uint32		height;
+	uint32		count;
+	uint32		bufferSize;
+	uint32		bpr;
+	uint32		chromaOffset;
+	uint32		chromaBpr;
+	uint32		crOffset;
+	// current configuration
+	bool		configured;
+	dc8200_overlay_config config;
+	bigtime_t	lastFlip;
+};
+
+static stream_state sStream;
+
 
 
 // #pragma mark - io helpers
@@ -262,6 +296,7 @@ hide_overlay()
 	commit_begin(keyed);
 	wr(kDcOvConfigEx, sState.savedOvConfigEx);
 	if (keyed) {
+		wr(kDcFbBgColor, sState.savedFbBgColor);
 		wr(kDcFbColorKey, sState.savedFbColorKey);
 		wr(kDcFbColorKeyHigh, sState.savedFbColorKeyHigh);
 		wr(kDcFbConfig, sState.savedFbConfig);
@@ -274,9 +309,12 @@ hide_overlay()
 	sState.keyed = false;
 
 	// The DC only reads memory, but do not hand the pages back while the
-	// scanout might still fetch the old picture.
-	snooze(kScanoutDrain);
-	release_buffer();
+	// scanout might still fetch the old picture. (Version-2 pool pages are
+	// never handed back, so no wait is needed for them.)
+	if (sState.area >= 0) {
+		snooze(kScanoutDrain);
+		release_buffer();
+	}
 	INFO("overlay hidden, registers restored\n");
 }
 
@@ -356,6 +394,8 @@ show_overlay(dc8200_overlay_show& s)
 		return status;
 
 	hide_overlay();
+	sStream.configured = false;
+	sStream.allocated = false;
 
 	size_t areaSize = (size + B_PAGE_SIZE - 1) & ~(size_t)(B_PAGE_SIZE - 1);
 	void* virt = NULL;
@@ -392,6 +432,7 @@ show_overlay(dc8200_overlay_show& s)
 	sState.savedFbConfigEx = rd(kDcFbConfigEx);
 	sState.savedFbColorKey = rd(kDcFbColorKey);
 	sState.savedFbColorKeyHigh = rd(kDcFbColorKeyHigh);
+	sState.savedFbBgColor = rd(kDcFbBgColor);
 
 	uint32 y = (uint32)entry.address;
 	uint32 bpr = s.bytes_per_row;
@@ -504,6 +545,387 @@ show_overlay(dc8200_overlay_show& s)
 		s.height, bpr, s.dst_x, s.dst_y, s.dst_width, s.dst_height,
 		scaling ? " scaled" : "", keyed ? " keyed" : "", entry.address,
 		rd(kDcOvConfig));
+	return B_OK;
+}
+
+
+// #pragma mark - version 2: streaming
+
+
+static bool
+format_geometry(uint32 format, uint32 width, uint32 height, uint32& bpr,
+	uint32& chromaOffset, uint32& chromaBpr, uint32& crOffset, size_t& size)
+{
+	chromaOffset = chromaBpr = crOffset = 0;
+	switch (format) {
+		case DC8200_FMT_NV12:
+			bpr = (width + 63) & ~63u;
+			chromaOffset = bpr * height;
+			chromaBpr = bpr;
+			size = (size_t)bpr * height * 3 / 2;
+			return true;
+		case DC8200_FMT_I420:
+			// luma stride multiple of 64, so the chroma stride (bpr/2) stays
+			// 32-byte aligned (the DC's pitch alignment)
+			bpr = (width + 63) & ~63u;
+			chromaOffset = bpr * height;
+			chromaBpr = bpr / 2;
+			crOffset = chromaOffset + chromaBpr * (height / 2);
+			size = (size_t)bpr * height * 3 / 2;
+			return true;
+		case DC8200_FMT_YUY2:
+			bpr = (width * 2 + 63) & ~63u;
+			size = (size_t)bpr * height;
+			return true;
+		case DC8200_FMT_XRGB:
+			bpr = (width * 4 + 63) & ~63u;
+			size = (size_t)bpr * height;
+			return true;
+	}
+	return false;
+}
+
+
+// Caller holds sLock.
+static status_t
+ensure_pool()
+{
+	if (sPoolArea >= 0)
+		return B_OK;
+
+	void* virt = NULL;
+	area_id area = create_area("dc8200 overlay pool", &virt,
+		B_ANY_KERNEL_ADDRESS, kPoolSize, B_32_BIT_CONTIGUOUS,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
+	if (area < 0) {
+		ERROR("pool: create_area failed: %s\n", strerror(area));
+		return area;
+	}
+	physical_entry entry;
+	status_t status = get_memory_map(virt, kPoolSize, &entry, 1);
+	if (status != B_OK || entry.size < kPoolSize
+		|| entry.address + kPoolSize > kFourGiB) {
+		delete_area(area);
+		return status != B_OK ? status : B_BAD_ADDRESS;
+	}
+	// No dirty line of the pool may be left in the L2: from now on the
+	// pages are only written through the uncached alias, and a later
+	// write-back would overwrite those writes.
+	flush_phys(entry.address, kPoolSize);
+
+	void* aliasVirt = NULL;
+	area_id alias = map_physical_memory("dc8200 overlay buffers",
+		entry.address + kUncachedAlias, kPoolSize, B_ANY_KERNEL_ADDRESS,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA | B_CLONEABLE_AREA,
+		&aliasVirt);
+	if (alias < 0) {
+		ERROR("pool: alias map failed: %s\n", strerror(alias));
+		delete_area(area);
+		return alias;
+	}
+	sPoolArea = area;
+	sPoolPhysical = entry.address;
+	sPoolAlias = alias;
+	sPoolAliasVirt = (volatile uint64*)aliasVirt;
+	INFO("pool: %zu bytes at %#" B_PRIxPHYSADDR "\n", kPoolSize,
+		entry.address);
+	return B_OK;
+}
+
+
+// Black, so a buffer shown before the first picture arrives is not noise.
+static void
+fill_black(uint32 index)
+{
+	uint8* base = (uint8*)sPoolAliasVirt + (size_t)index * sStream.bufferSize;
+	volatile uint64* p = (volatile uint64*)base;
+	size_t lumaWords;
+	uint64 luma, chroma = 0x8080808080808080ULL;
+	switch (sStream.format) {
+		case DC8200_FMT_NV12:
+		case DC8200_FMT_I420:
+			luma = 0x1010101010101010ULL;
+			lumaWords = (size_t)sStream.chromaOffset / 8;
+			break;
+		case DC8200_FMT_YUY2:
+			luma = chroma = 0x8010801080108010ULL;
+			lumaWords = (size_t)sStream.bpr * sStream.height / 8;
+			break;
+		default:
+			luma = chroma = 0;
+			lumaWords = (size_t)sStream.bpr * sStream.height / 8;
+			break;
+	}
+	size_t words = (size_t)sStream.bufferSize / 8;
+	for (size_t i = 0; i < words; i++)
+		p[i] = i < lumaWords ? luma : chroma;
+	io_fence();
+}
+
+
+// Caller holds sLock.
+static status_t
+stream_alloc(dc8200_overlay_alloc& a)
+{
+	uint32 bpr, chromaOffset, chromaBpr, crOffset;
+	size_t size;
+	if (a.width < 16 || a.height < 16 || a.width > kMaxWidth
+		|| a.height > kMaxHeight || (a.width & 1) || (a.height & 1)
+		|| !format_geometry(a.format, a.width, a.height, bpr, chromaOffset,
+			chromaBpr, crOffset, size))
+		return B_BAD_VALUE;
+	size_t bufferSize = (size + B_PAGE_SIZE - 1) & ~(size_t)(B_PAGE_SIZE - 1);
+	uint32 count = a.count < 1 ? 1 : (a.count > 4 ? 4 : a.count);
+	if (bufferSize > kPoolSize)
+		return B_BAD_VALUE;
+	while ((size_t)count * bufferSize > kPoolSize)
+		count--;
+
+	// A new geometry while shown: hide first, the old layout is gone.
+	hide_overlay();
+	status_t status = ensure_pool();
+	if (status != B_OK)
+		return status;
+
+	memset(&sStream, 0, sizeof(sStream));
+	sStream.allocated = true;
+	sStream.format = a.format;
+	sStream.width = a.width;
+	sStream.height = a.height;
+	sStream.count = count;
+	sStream.bufferSize = (uint32)bufferSize;
+	sStream.bpr = bpr;
+	sStream.chromaOffset = chromaOffset;
+	sStream.chromaBpr = chromaBpr;
+	sStream.crOffset = crOffset;
+	for (uint32 i = 0; i < count; i++)
+		fill_black(i);
+	sPoolHandedOut = true;
+
+	a.count = count;
+	a.area = sPoolAlias;
+	a.area_size = kPoolSize;
+	a.buffer_size = (uint32)bufferSize;
+	a.bytes_per_row = bpr;
+	a.chroma_offset = chromaOffset;
+	a.chroma_bytes_per_row = chromaBpr;
+	a.cr_offset = crOffset;
+	INFO("alloc: fmt %" B_PRIu32 " %ux%u bpr %" B_PRIu32 ", %" B_PRIu32
+		" buffers of %zu bytes\n", a.format, a.width, a.height, bpr, count,
+		bufferSize);
+	return B_OK;
+}
+
+
+// Plane addresses of buffer 'index' with the configured crop.
+static void
+stream_addresses(uint32 index, const dc8200_overlay_config& c, uint32& y,
+	uint32& u, uint32& v)
+{
+	uint32 base = (uint32)(sPoolPhysical + (phys_addr_t)index
+		* sStream.bufferSize);
+	uint32 sx = c.src_x, sy = c.src_y;
+	u = v = 0;
+	switch (sStream.format) {
+		case DC8200_FMT_NV12:
+			y = base + sy * sStream.bpr + sx;
+			u = base + sStream.chromaOffset + (sy / 2) * sStream.chromaBpr + sx;
+			break;
+		case DC8200_FMT_I420:
+			y = base + sy * sStream.bpr + sx;
+			u = base + sStream.chromaOffset + (sy / 2) * sStream.chromaBpr
+				+ sx / 2;
+			v = base + sStream.crOffset + (sy / 2) * sStream.chromaBpr + sx / 2;
+			break;
+		case DC8200_FMT_YUY2:
+			y = base + sy * sStream.bpr + sx * 2;
+			break;
+		default:
+			y = base + sy * sStream.bpr + sx * 4;
+			break;
+	}
+}
+
+
+// Caller holds sLock.
+static status_t
+stream_configure(dc8200_overlay_config c)
+{
+	if (!sStream.allocated)
+		return B_NO_INIT;
+	if ((c.flags & DC8200_CONFIG_VISIBLE) == 0) {
+		hide_overlay();
+		sStream.configured = false;
+		return B_OK;
+	}
+	if (c.buffer >= sStream.count)
+		return B_BAD_VALUE;
+
+	// Source crop.
+	if (c.src_width == 0 || c.src_height == 0) {
+		c.src_x = c.src_y = 0;
+		c.src_width = sStream.width;
+		c.src_height = sStream.height;
+	}
+	bool yuv420 = sStream.format == DC8200_FMT_NV12
+		|| sStream.format == DC8200_FMT_I420;
+	uint32 xAlign = yuv420 ? 128 : 32;
+	if ((c.src_x % xAlign) != 0 || (c.src_y & 1) != 0
+		|| c.src_width < 16 || c.src_height < 16
+		|| (uint32)c.src_x + c.src_width > sStream.width
+		|| (uint32)c.src_y + c.src_height > sStream.height
+		|| (yuv420 && ((c.src_width & 1) || (c.src_height & 1))))
+		return B_BAD_VALUE;
+
+	// Screen rectangle and scaler range (1/3x .. 10x per axis).
+	uint32 activeW = rd(kDcDisplayH) & 0xffff;
+	uint32 activeH = rd(kDcDisplayV) & 0xffff;
+	if (c.dst_x < 0 || c.dst_y < 0 || c.dst_width < 16 || c.dst_height < 16
+		|| (uint32)c.dst_x + c.dst_width > activeW
+		|| (uint32)c.dst_y + c.dst_height > activeH)
+		return B_BAD_VALUE;
+	if ((uint32)c.dst_width * 3 < c.src_width
+		|| (uint32)c.dst_height * 3 < c.src_height
+		|| c.dst_width > (uint32)c.src_width * 10
+		|| c.dst_height > (uint32)c.src_height * 10)
+		return B_BAD_VALUE;
+
+	bool keyed = (c.flags & DC8200_CONFIG_KEYED) != 0;
+	if (sState.visible && sState.keyed != keyed)
+		hide_overlay();
+
+	bool first = !sState.visible;
+	if (first) {
+		sState.savedOvConfig = rd(kDcOvConfig);
+		sState.savedOvConfigEx = rd(kDcOvConfigEx);
+		sState.savedFbConfig = rd(kDcFbConfig);
+		sState.savedFbConfigEx = rd(kDcFbConfigEx);
+		sState.savedFbColorKey = rd(kDcFbColorKey);
+		sState.savedFbColorKeyHigh = rd(kDcFbColorKeyHigh);
+		sState.savedFbBgColor = rd(kDcFbBgColor);
+	}
+
+	uint32 format = 0, uStride = 0, vStride = 0;
+	bool yuv = true;
+	switch (sStream.format) {
+		case DC8200_FMT_NV12:
+			format = kDcFormatNV12;
+			uStride = sStream.chromaBpr;
+			break;
+		case DC8200_FMT_I420:
+			format = kDcFormatYV12;
+			uStride = vStride = sStream.chromaBpr;
+			break;
+		case DC8200_FMT_YUY2:
+			format = kDcFormatYUY2;
+			break;
+		default:
+			format = kDcFormatX8R8G8B8;
+			yuv = false;
+			break;
+	}
+	uint32 colorSpace = (c.flags & DC8200_CONFIG_BT601) != 0
+		? kDcColorSpace601 : kDcColorSpace709;
+	bool scaling = c.dst_width != c.src_width || c.dst_height != c.src_height;
+	uint32 y, u, v;
+	stream_addresses(c.buffer, c, y, u, v);
+
+	commit_begin(keyed);
+
+	uint32 config = kOvCfgEnable | (format << kOvCfgFormatShift);
+	if (yuv) {
+		config |= kOvCfgYuvConvert | (colorSpace << kOvCfgColorSpaceShift);
+		load_yuv_to_rgb(colorSpace == kDcColorSpace601
+			? kDcYuv601ToRgb : kDcYuv709ToRgb);
+	}
+	wr(kDcOvAddress, y);
+	wr(kDcOvUAddress, u);
+	wr(kDcOvVAddress, v);
+	wr(kDcOvStride, sStream.bpr);
+	wr(kDcOvUStride, uStride);
+	wr(kDcOvVStride, vStride);
+	wr(kDcOvSize, (uint32)c.src_width | ((uint32)c.src_height << 15));
+	wr(kDcOvWaterMark, 0);
+	wr(kDcOvColorKey, 0);
+	wr(kDcOvColorKeyHigh, 0);
+
+	if (first || scaling)
+		load_default_filter();
+	if (scaling) {
+		wr(kDcOvScaleFactorX, scale_factor(c.src_width, c.dst_width));
+		wr(kDcOvScaleFactorY, scale_factor(c.src_height, c.dst_height));
+		wr(kDcOvScaleConfig, kOvScaleDefaultTaps | kOvScaleEnable);
+	} else {
+		wr(kDcOvScaleFactorX, 1 << 16);
+		wr(kDcOvScaleFactorY, 1 << 16);
+		wr(kDcOvScaleConfig, kOvScaleDefaultTaps);
+	}
+
+	wr(kDcOvTopLeft, (uint32)c.dst_x | ((uint32)c.dst_y << 15));
+	wr(kDcOvBottomRight, ((uint32)c.dst_x + c.dst_width)
+		| (((uint32)c.dst_y + c.dst_height) << 15));
+
+	wr(kDcOvSrcGlobalColor, 0xffu << 24);
+	wr(kDcOvDstGlobalColor, 0xffu << 24);
+	wr(kDcOvBlendConfig, kDcBlendPixelNone);
+
+	if (keyed) {
+		wr(kDcFbColorKey, c.key_low & 0x00ffffff);
+		wr(kDcFbColorKeyHigh, (c.key_high & 0x00ffffff) | 0xff000000);
+		wr(kDcFbBgColor, c.background & 0x00ffffff);
+		uint32 fb = sState.savedFbConfig
+			& ~(kFbCfgFormatMask | kFbCfgTransparencyMask);
+		fb |= (kDcFormatX8R8G8B8 << kFbCfgFormatShift)
+			| (kDcTransparencyKey << kFbCfgTransparencyShift);
+		wr(kDcFbConfig, fb);
+		uint32 fbEx = sState.savedFbConfigEx
+			& ~(kFbCfgExZposMask | kFbCfgExShadow);
+		wr(kDcFbConfigEx, fbEx | (1u << kFbCfgExZposShift));
+		wr(kDcOvConfigEx, 0);
+	} else
+		wr(kDcOvConfigEx, 1);
+
+	wr(kDcOvConfig, config);
+	commit_end(keyed);
+
+	sState.visible = true;
+	sState.keyed = keyed;
+	sStream.configured = true;
+	sStream.config = c;
+	if (first) {
+		INFO("stream shown: fmt %" B_PRIu32 " src %u,%u %ux%u -> %" B_PRId32
+			",%" B_PRId32 " %ux%u%s%s\n", sStream.format, c.src_x, c.src_y,
+			c.src_width, c.src_height, c.dst_x, c.dst_y, c.dst_width,
+			c.dst_height, scaling ? " scaled" : "", keyed ? " keyed" : "");
+	}
+	return B_OK;
+}
+
+
+// Caller holds sLock.
+static status_t
+stream_flip(dc8200_overlay_flip& f)
+{
+	if (!sStream.allocated)
+		return B_NO_INIT;
+	if (f.buffer >= sStream.count)
+		return B_BAD_VALUE;
+	f.last_flip = sStream.lastFlip;
+	sStream.lastFlip = system_time();
+	sStream.config.buffer = f.buffer;
+	if (!sState.visible || !sStream.configured)
+		return B_OK;
+
+	uint32 y, u, v;
+	stream_addresses(f.buffer, sStream.config, y, u, v);
+	// Only the overlay's shadow registers: hold, write, mark valid, release.
+	wr(kDcPanelConfigEx, rd(kDcPanelConfigEx) | kPanelCfgExHold);
+	wr(kDcOvConfig, rd(kDcOvConfig) & ~kOvCfgShadow);
+	wr(kDcOvAddress, y);
+	wr(kDcOvUAddress, u);
+	wr(kDcOvVAddress, v);
+	wr(kDcOvConfig, rd(kDcOvConfig) | kOvCfgShadow);
+	wr(kDcPanelConfigEx, rd(kDcPanelConfigEx) & ~kPanelCfgExHold);
 	return B_OK;
 }
 
@@ -628,6 +1050,8 @@ dc_close(void* cookie)
 	// The overlay never outlives its owner.
 	MutexLocker _(sLock);
 	hide_overlay();
+	sStream.allocated = false;
+	sStream.configured = false;
 	return B_OK;
 }
 
@@ -708,7 +1132,44 @@ dc_control(void* cookie, uint32 op, void* buffer, size_t length)
 
 		case DC8200_OVERLAY_HIDE:
 			hide_overlay();
+			sStream.configured = false;
 			return B_OK;
+
+		case DC8200_OVERLAY_ALLOC:
+		{
+			if (length < sizeof(dc8200_overlay_alloc))
+				return B_BAD_VALUE;
+			dc8200_overlay_alloc alloc;
+			if (user_memcpy(&alloc, buffer, sizeof(alloc)) != B_OK)
+				return B_BAD_ADDRESS;
+			status_t status = stream_alloc(alloc);
+			if (status != B_OK)
+				return status;
+			return user_memcpy(buffer, &alloc, sizeof(alloc));
+		}
+
+		case DC8200_OVERLAY_CONFIGURE:
+		{
+			if (length < sizeof(dc8200_overlay_config))
+				return B_BAD_VALUE;
+			dc8200_overlay_config config;
+			if (user_memcpy(&config, buffer, sizeof(config)) != B_OK)
+				return B_BAD_ADDRESS;
+			return stream_configure(config);
+		}
+
+		case DC8200_OVERLAY_FLIP:
+		{
+			if (length < sizeof(dc8200_overlay_flip))
+				return B_BAD_VALUE;
+			dc8200_overlay_flip flip;
+			if (user_memcpy(&flip, buffer, sizeof(flip)) != B_OK)
+				return B_BAD_ADDRESS;
+			status_t status = stream_flip(flip);
+			if (status != B_OK)
+				return status;
+			return user_memcpy(buffer, &flip, sizeof(flip));
+		}
 
 		case DC8200_OVERLAY_BENCH:
 		{
@@ -825,6 +1286,17 @@ uninit_driver(void)
 	{
 		MutexLocker _(sLock);
 		hide_overlay();
+		if (sPoolHandedOut) {
+			// A client may still hold a clone of the alias: keep the pages
+			// out of the allocator for good (leak) rather than let it
+			// write into memory someone else gets next.
+			INFO("pool kept allocated at unload (%zu bytes)\n", kPoolSize);
+		} else if (sPoolArea >= 0) {
+			delete_area(sPoolAlias);
+			delete_area(sPoolArea);
+		}
+		sPoolArea = sPoolAlias = -1;
+		sPoolAliasVirt = NULL;
 	}
 	unmap_all();
 }
