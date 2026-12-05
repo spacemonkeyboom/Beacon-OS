@@ -32,6 +32,18 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 		AddResources [ MultiArchDefaultGristFiles runtime_loader ]
 			: runtime_loader.rdef ;
 
+		# Beacon: on riscv64, memmove/memcmp/strcmp come from
+		# posix_string_arch_riscv64.o (arch/riscv64/Jamfile), not from
+		# these generic objects.
+		local loaderGenericStringObjects =
+			<src!system!libroot!posix!musl!string!$(architecture)>memmove.o
+			<src!system!libroot!posix!string!$(architecture)>memcmp.o
+			<src!system!libroot!posix!string!$(architecture)>strcmp.o
+			;
+		if $(TARGET_ARCH) = riscv64 {
+			loaderGenericStringObjects = ;
+		}
+
 		# needed for "runtime_loader" only
 		StaticLibrary <$(architecture)>libruntime_loader.a :
 			kernel_vsprintf.cpp
@@ -53,7 +65,6 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			<src!system!libroot!posix!locale!$(architecture)>LocaleData.o
 
 			<src!system!libroot!posix!musl!string!$(architecture)>memchr.o
-			<src!system!libroot!posix!musl!string!$(architecture)>memmove.o
 			<src!system!libroot!posix!musl!string!$(architecture)>stpcpy.o
 			<src!system!libroot!posix!musl!string!$(architecture)>strcat.o
 			<src!system!libroot!posix!musl!string!$(architecture)>strchr.o
@@ -68,13 +79,12 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			<src!system!libroot!posix!musl!string!$(architecture)>strspn.o
 			<src!system!libroot!posix!musl!string!$(architecture)>strstr.o
 
-			<src!system!libroot!posix!string!$(architecture)>memcmp.o
 			<src!system!libroot!posix!string!$(architecture)>strcasecmp.o
-			<src!system!libroot!posix!string!$(architecture)>strcmp.o
 			<src!system!libroot!posix!string!$(architecture)>strdup.o
 			<src!system!libroot!posix!string!$(architecture)>strerror.o
 			<src!system!libroot!posix!string!$(architecture)>strncmp.o
 			<src!system!libroot!posix!string!$(architecture)>strrchr.o
+			$(loaderGenericStringObjects)
 		;
 
 		SEARCH on [ FGristFiles kernel_cpp.cpp ]

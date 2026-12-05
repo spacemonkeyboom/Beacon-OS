@@ -28,8 +28,13 @@ KernelMergeObject kernel_lib_posix_arch_$(TARGET_ARCH).o :
 	kernel_longjmp_return.c
 	kernel_setjmp_save_sigs.c
 
-	generic_memcpy.c
-	generic_memset.c
+	# Beacon: word copies without misaligned accesses; also used by
+	# user_memcpy()/user_memset() (arch/generic/user_memory.h).
+	riscv64_memcmp.c
+	riscv64_memcpy.c
+	riscv64_memmove.c
+	riscv64_memset.c
+	riscv64_strcmp.c
 
 	: $(TARGET_KERNEL_PIC_CCFLAGS)
 ;

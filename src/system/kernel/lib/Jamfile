@@ -62,6 +62,13 @@ SourceHdrs $(muslSources) :
 	[ FDirName $(posixSources) musl internal ]
 	[ FDirName $(posixSources) musl arch $(TARGET_KERNEL_ARCH_DIR) ] ;
 
+# Beacon: riscv64 takes memcmp/memmove/strcmp from
+# posix/string/arch/riscv64 (kernel/lib/arch/riscv64/Jamfile).
+local kernelGenericStringSources = memcmp.c memmove.c strcmp.c ;
+if $(TARGET_ARCH) = riscv64 {
+	kernelGenericStringSources = ;
+}
+
 KernelMergeObject kernel_lib_posix.o :
 	kernel_errno.cpp
 	kernel_vsprintf.cpp
@@ -122,16 +129,14 @@ KernelMergeObject kernel_lib_posix.o :
 
 	# string
 	memchr.c
-	memcmp.c
 	memmem.c
-	memmove.c
+	$(kernelGenericStringSources)
 	stpcpy.c
 	strcasecmp.c
 	strcasestr.c
 	strcat.c
 	strchr.c
 	strchrnul.c
-	strcmp.c
 	strcpy.c
 	strcspn.c
 	strdup.cpp

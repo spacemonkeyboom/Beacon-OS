@@ -10,12 +10,18 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 	on $(architectureObject) {
 		local architecture = $(TARGET_PACKAGING_ARCH) ;
 
+		# Beacon: riscv64 has its own memmove (posix/string/arch/riscv64).
+		local muslMemmove = memmove.c ;
+		if $(TARGET_ARCH) = riscv64 {
+			muslMemmove = ;
+		}
+
 		MergeObject <$(architecture)>posix_musl_string.o :
 			index.c
 			memccpy.c
 			memchr.c
 			memmem.c
-			memmove.c
+			$(muslMemmove)
 			memrchr.c
 			stpcpy.c
 			stpncpy.c

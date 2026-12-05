@@ -1,7 +1,13 @@
 SubDir HAIKU_TOP src system libroot posix string arch riscv64 ;
 
 # Optimizations create infinite recursion otherwise.
-SubDirCcFlags -fno-builtin ;
+SubDirCcFlags -fno-builtin -fno-tree-loop-distribute-patterns ;
+
+# Beacon: word-at-a-time string functions that never issue a misaligned word
+# access (the U74 traps those to OpenSBI). They replace generic_memcpy.c,
+# generic_memset.c, musl memmove.c and the generic memcmp.c/strcmp.c, which
+# are left out for riscv64 in their own Jamfiles. See
+# beacon_string_riscv64.h and docs/beacon/fastmem-riscv64.md.
 
 local architectureObject ;
 for architectureObject in [ MultiArchSubDirSetup riscv64 ] {
@@ -10,11 +16,12 @@ for architectureObject in [ MultiArchSubDirSetup riscv64 ] {
 
 		UsePrivateSystemHeaders ;
 
-		SEARCH_SOURCE += [ FDirName $(SUBDIR) $(DOTDOT) generic ] ;
-
 		MergeObject <$(architecture)>posix_string_arch_$(TARGET_ARCH).o :
-			generic_memcpy.c
-			generic_memset.c
+			riscv64_memcmp.c
+			riscv64_memcpy.c
+			riscv64_memmove.c
+			riscv64_memset.c
+			riscv64_strcmp.c
 			;
 	}
 }

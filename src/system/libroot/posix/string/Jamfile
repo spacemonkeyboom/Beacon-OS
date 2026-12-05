@@ -16,14 +16,19 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 	on $(architectureObject) {
 		local architecture = $(TARGET_PACKAGING_ARCH) ;
 
+		# Beacon: riscv64 has its own memcmp/strcmp (arch/riscv64).
+		local genericStringSources = memcmp.c strcmp.c ;
+		if $(TARGET_ARCH) = riscv64 {
+			genericStringSources = ;
+		}
+
 		MergeObject <$(architecture)>posix_string.o :
 			bcmp.c
 			bcopy.c
 			bzero.c
-			memcmp.c
+			$(genericStringSources)
 			strcasecmp.c
 			strcasestr.c
-			strcmp.c
 			strcoll.cpp
 			strdup.cpp
 			strerror.c

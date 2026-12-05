@@ -310,25 +310,32 @@ for platform in [ MultiBootSubDirSetup ] {
 		SEARCH_SOURCE += [ FDirName $(SUBDIR) $(DOTDOT) libroot posix locale ] ;
 		SEARCH_SOURCE += [ FDirName $(SUBDIR) $(DOTDOT) kernel lib ] ;
 
+		# Beacon: riscv64 uses the word-copy string functions from
+		# posix/string/arch/riscv64 (no misaligned accesses).
+		local bootStringSources = generic_memcpy.c generic_memset.c
+			memcmp.c memmove.c strcmp.c ;
+		if $(TARGET_ARCH) = riscv64 {
+			SEARCH_SOURCE += [ FDirName $(SUBDIR) $(DOTDOT) libroot posix
+				string arch riscv64 ] ;
+			bootStringSources = riscv64_memcmp.c riscv64_memcpy.c
+				riscv64_memmove.c riscv64_memset.c riscv64_strcmp.c ;
+		}
+
 		BootMergeObject boot_libroot_$(platform:G=).o :
 			abs.c
 			ctype_loc_global.cpp
 			ctype_l.cpp
 			ctype.cpp
-			generic_memcpy.c
-			generic_memset.c
+			$(bootStringSources)
 			LocaleData.cpp
 			qsort.c
 			kernel_vsprintf.cpp
 			memchr.c
-			memcmp.c
-			memmove.c
 			stpcpy.c
 			strdup.cpp
 			strndup.cpp
 			strlen.c
 			strnlen.c
-			strcmp.c
 			strcasecmp.c
 			strncmp.c
 			strcat.c
