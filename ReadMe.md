@@ -90,7 +90,7 @@ Measured on an Orange Pi RV on December 4, 2026:
 
 | Board | Status |
 |---|---|
-| Orange Pi RV (JH7110) | Desktop, USB, Wi-Fi, audio, Ethernet, WebPositive, Netfarer with YouTube, hardware H.264 decoding, video overlay, 1.5 GHz |
+| Orange Pi RV (JH7110) | Desktop, USB, Wi-Fi, HDMI audio and 3.5 mm jack, Ethernet, WebPositive, Netfarer with YouTube, hardware H.264 decoding, video overlay, 1.5 GHz |
 | VisionFive 2 Lite (JH7110S) | Desktop, built-in Wi-Fi (WPA2), USB keyboard and mouse, HDMI audio, WebPositive, Netfarer with YouTube, power off (other 0.6 features not tested on it yet) |
 | VisionFive 2 (JH7110) | Desktop, USB keyboard and mouse, HDMI audio, wired Ethernet, Netfarer with YouTube (other 0.6 features not tested on it yet) |
 
@@ -182,7 +182,7 @@ each board's own U-Boot; nothing on the board is changed.
 | HDMI desktop | Works (1920x1080) | Works | Works |
 | USB keyboard, mouse | Works (VL805 over PCIe, hot-plug) | Works (new Cadence USB 3 driver) | Works (VL805 over PCIe) |
 | **Wi-Fi** | Works: AP6256 (BCM43456), scan, WPA/WPA2, DHCP | **Works (0.5):** built-in AIC8800D80, new `aic8800` driver; scan, WPA2, DHCP, reconnects after a power cycle | No built-in Wi-Fi |
-| **Audio** | 3.5 mm jack and HDMI, switchable while playing (`audio_output`); HDMI half-speed fixed in 0.6 (confirmed) | **Works (0.5): HDMI** (the Lite has no headphone jack) | **HDMI works (0.6, confirmed)**; 3.5 mm jack not tested yet |
+| **Audio** | **HDMI audio: works, tested.** 3.5 mm jack also works; switchable while playing (`audio_output`) | **HDMI audio: works, tested** (the Lite has no headphone jack) | **HDMI audio: works, tested**; 3.5 mm jack not tested yet |
 | Wired Ethernet | **Works:** tested with link, a fixed IP address, SSH, and file copy (DHCP not tested yet) | In the image, not tested yet | **Works (0.6)** |
 | Web browser: WebPositive (HTTPS) | Works | Works | Works |
 | **Hardware video decoding** (Wave511, H.264 to 1080p) | **Works** (0.5.2); used by Netfarer. Media Kit plug-in included, not tested | Not tested | Not tested |
