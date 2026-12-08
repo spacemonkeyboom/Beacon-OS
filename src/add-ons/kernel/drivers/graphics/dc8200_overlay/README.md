@@ -26,6 +26,39 @@ can be proven before accelerant hooks exist. It publishes
   colour-key range. `FLIP` swaps the shown buffer at vsync. The pool is
   kept for the driver's lifetime (see the ioctl header). Used by
   Netfarer's video overlay and `dc8200_overlay_test stream`.
+* Memory (2026-12-05): the pool and the stage-1 picture come first from
+  the Beacon DMA pool, contiguous memory below 4 GiB reserved by the
+  kernel at boot (`headers/private/drivers/beacon_dma_pool.h`,
+  `docs/beacon/DMA-POOL.md`); the streaming pool is placed at its top and
+  cleared before userland can clone it. Without a pool (or when it is
+  full) `create_area(B_32_BIT_CONTIGUOUS)` as before. After hours of
+  browsing that create_area failed for the 12 MiB pool.
+* Version 3 (2026-12-07, fullscreen GL scan-out; board-tested on
+  test-scanout-2026-12-07 with three buffers, four from test-60fps-2026-12-07):
+  * `ALLOC` with `DC8200_ALLOC_SCANOUT` (in the former first reserved
+    word; older clients pass 0) hands out XRGB buffers from a second
+    pool. That pool holds four 1920x1088 frames (31.9 MiB; three until
+    test-60fps-2026-12-07: without a usable line counter `WAIT_FLIP` waits
+    a whole frame period, and three buffers held 1080p GL near 52 fps). It is
+    allocated at the first such ALLOC only, from the Beacon DMA pool only
+    (no `create_area()` fallback), and kept like the video pool. Mesa's
+    Haiku EGL imports the buffers into the GPU, which renders into them;
+    powervr_jh7110 accepts the alias area.
+  * `DC8200_CONFIG_WATCHDOG`: a kernel thread hides the overlay when no
+    FLIP or CONFIGURE came for 2 s (a hung game), and the next FLIP shows
+    it again. Closing the device, also when the team dies, hides it as
+    before.
+  * `WAIT_FLIP` returns once the last FLIP has been latched. It uses the
+    display line counter (`DC_DISPLAY_CURRENT_LOCATION`, 0x1450). Which
+    half of the register counts lines, and whether it counts at all, is
+    checked at run time (`probe_scanline()`, ~50 ms, logged). Without a
+    usable counter it waits one frame period after the FLIP.
+  * DMA pool budget at 256 MiB: Wave511 1080p ~100 MiB, video overlay
+    12.5, stage-1 picture 8, PowerVR firmware 8, plus scan-out 25 = ~154
+    MiB. That leaves ~100 MiB, so a fullscreen game and a 1080p video can
+    be open together. On a 160 MiB pool (2 GB boards) that is 154 of 160:
+    when the pool is full, the scan-out ALLOC fails and EGL keeps the
+    normal path.
 * `BENCH` measures cached writes, Flush64, and uncached-alias writes,
   copies and reads (the cost of today's framebuffer path).
 

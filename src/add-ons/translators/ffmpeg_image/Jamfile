@@ -1,0 +1,39 @@
+SubDir HAIKU_TOP src add-ons translators ffmpeg_image ;
+
+# Beacon: still images through the system FFmpeg (LGPL, dynamic).
+
+SubDirHdrs [ FDirName $(SUBDIR) $(DOTDOT) shared ] ;
+
+AddResources FFmpegImageTranslator : FFmpegImageTranslator.rdef ;
+
+SubDirC++Flags -D__STDC_CONSTANT_MACROS -Wno-deprecated-declarations ;
+
+local architectureObject ;
+for architectureObject in [ MultiArchSubDirSetup ] {
+	on $(architectureObject) {
+		UseBuildFeatureHeaders ffmpeg ;
+		Includes [ FGristFiles FFmpegImageTranslator.cpp ]
+			: [ BuildFeatureAttribute ffmpeg : headers ] ;
+
+		Translator [ MultiArchDefaultGristFiles FFmpegImageTranslator ] :
+			main.cpp
+			FFmpegImageTranslator.cpp
+			: be translation
+			[ MultiArchDefaultGristFiles libtranslatorsutils.a ]
+			[ BuildFeatureAttribute ffmpeg : libraries ]
+			[ TargetLibsupc++ ] localestub
+			: true
+		;
+	}
+}
+
+# The catalog extractor preprocesses the sources too, so it needs the FFmpeg
+# headers (otherwise "libavcodec/avcodec.h: No such file or directory").
+UseBuildFeatureHeaders ffmpeg ;
+
+DoCatalogs FFmpegImageTranslator :
+	x-vnd.Beacon-FFmpegImageTranslator
+	:
+	main.cpp
+	FFmpegImageTranslator.cpp
+;

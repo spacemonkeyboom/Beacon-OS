@@ -57,9 +57,73 @@ until reboot. The syslog prints the driver's DMA total and the parked
 part at open, sequence and close, and the free memory on a failed
 allocation.
 
+Since 2026-12-05 every buffer comes first from the Beacon DMA pool, a
+contiguous region below 4 GiB the kernel reserves at boot (private module
+`generic/beacon_dma_pool/v1`, `headers/private/drivers/beacon_dma_pool.h`,
+see `docs/beacon/DMA-POOL.md`). Pool blocks go straight back to the pool
+when a stream closes (not parked). Without a pool, or when it is full, the
+`B_32_BIT_CONTIGUOUS` path and parking above are used unchanged. To lift
+the driver into another kernel without the pool, `dma_pool()` returning
+NULL is the whole port.
+
 No interrupt handler is installed (PLIC 13 stays masked); completion is
 polled. GPIO is never touched. The display alias `0x400000000` is never
 added to a DMA address. `B_UNCACHED_MEMORY` is not relied on.
+
+## Seeks, timestamps and hang recovery (2026-12-06)
+
+* `WAVE511_STREAM_FLUSH` (seek) keeps the bitstream ring where the
+  firmware stopped reading: after `FLUSH_INSTANCE` it reads
+  `GET_BS_RD_PTR` and sets both ring pointers there. Rewinding the ring to
+  its start (what the driver did before) is not taken by the firmware: it
+  kept reading at its old position, decoded stale and overwritten data
+  after every seek, and hung after a few thousand looped frames
+  (`DEC_PIC: no interrupt ... pc 0x317fe`). Clients can tell a fixed
+  driver by `WAVE511_FEATURE_SEEK_KEEPS_RING` in `GET_INFO`; on older
+  drivers, open a new stream (STREAM_OPEN again) instead of FLUSH.
+* PTS: FEED with `WAVE511_FEED_PTS` accepts 0 bytes while the 64-entry PTS
+  FIFO is full (`WAVE511_FEATURE_PTS_BACKPRESSURE`); it used to drop the
+  oldest entry and shift every later PTS. A skipped access unit (decoded
+  index -2) also takes its PTS.
+* Recovery (`WAVE511_FEATURE_RECOVER`): when a command timed out, closing
+  the stream resets the VPU (bus drained, `W5_VPU_RESET_REQ`, SYSCRG reset
+  lines as a fallback), loads `chagall.bin` again into the existing
+  firmware area and frees the stream's buffers; no reboot. Syslog:
+  `recover: firmware running again in N ms` and `stream: VPU reset after a
+  hang (recovery n)`. If that fails, STREAM_OPEN and LOAD_FIRMWARE retry.
+* Test hook `WAVE511_STREAM_TEST_WEDGE`: marks the open stream hung now;
+  the close runs the recovery for real.
+* Stress test: `~/beacon/local-build/w511stress_v1/` (`w511stress`, the
+  `.w5s` inputs with software-decode hashes, `run_all.sh`). It checks every
+  picture against the software decode and every PTS against the display
+  order, with seeks, 5-15 s pauses, open/close cycles and forced hangs.
+
+Board status (2026-12-07, test-w511fix-2026-12-06 image):
+- About 210,000 stress frames ran with seeks every pass, pauses, 200 open/close cycles, 1080p, HEVC and a small ring. There were 0 hangs and 0 PTS errors.
+- 23 forced wedges all recovered without a reboot.
+- Media Kit seeking (H.264 and HEVC) matches software decode exactly.
+- One open item: a single pass once decoded wrong pictures until the next seek, and it has not happened again. See docs/beacon/FINDINGS.md.
+
+## Decoder clock
+
+At attach the driver sets the decoder core clock (`wave511_vce`, a /1../7
+divider of PLL0) to the fastest rate at or below 750 MHz, the rate Linux
+mainline runs it at (PLL0 1.5 GHz / 2) and the limit RenkuOS uses. With
+Beacon's 1.5 GHz CPU boost that is divider 2 = 750 MHz (it was 3 = 500 MHz).
+PLL0 and the bus clocks (`vdec_axi`, `wave511_bpu`, 396 MHz, the
+datasheet's 400 MHz "Video Decoder" line) are not changed. On the JH7110S
+(VisionFive 2 Lite) the divider is left as found unless the settings ask.
+The datasheet draws the core clock at 625 MHz; see FINDINGS.md.
+
+Override in `~/config/settings/kernel/drivers/wave511_jh7110` (next boot):
+
+    vpu_clock_mhz 625    # limit in MHz, 100..750; 0 = leave as found
+
+Syslog: `VCE clock: PLL0 ... MHz, divider a -> b, x -> y MHz (limit ...)`
+at boot, and `stream timing (running|close): N decoded, DEC_PIC x.xx
+ms/frame avg, flush+copy y.yy ms/frame ..., VCE z MHz` every 600 decoded
+frames and when a stream closes. `DEC_PIC` is the time from issuing the
+picture to its result, an upper bound of the VPU time.
 
 ## Build
 

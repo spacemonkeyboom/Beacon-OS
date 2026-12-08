@@ -29,6 +29,8 @@ void wave511_stream_release(void);
 // Driver unload: frees the DMA areas parked between streams (a closed
 // stream's areas are kept for the next one; see dma_get() in decode.cpp).
 void wave511_stream_shutdown(void);
+// LOAD_FIRMWARE after a failed recovery: try again when the VPU is idle.
+status_t wave511_stream_recover_idle(void);
 // `buffer` is the caller's (user) ioctl buffer.
 status_t wave511_stream_control(uint32 op, void* buffer, size_t length);
 

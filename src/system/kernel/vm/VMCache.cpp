@@ -686,6 +686,22 @@ VMCache::Delete()
 	// free all of the pages in the cache
 	vm_page_reservation reservation = {};
 	while (vm_page* page = pages.Root()) {
+#ifdef BEACON_WIREDIAG
+		// Beacon diagnostic kernels only: report and release a leaked wire
+		// instead of panicking (see wirediag_check_pages() in vm.cpp)
+		if (page->mappings.IsEmpty() && page->WiredCount() != 0) {
+			dprintf("WIREDIAG LEAK VMCache::Delete: page %p (phys %#"
+				B_PRIxPHYSADDR ") cache %p (%s, size %#" B_PRIx64 ", source %p)"
+				" offset %#" B_PRIx64 " still wired %d; releasing\n", page,
+				(phys_addr_t)page->physical_page_number * B_PAGE_SIZE, this,
+				temporary ? "temporary" : "not temporary",
+				(uint64)(virtual_end - virtual_base), source,
+				(uint64)page->cache_offset * B_PAGE_SIZE, page->WiredCount());
+			while (page->WiredCount() > 0)
+				page->DecrementWiredCount();
+			atomic_add(&gMappedPagesCount, -1);
+		}
+#endif
 		if (!page->mappings.IsEmpty() || page->WiredCount() != 0) {
 			panic("remove page %p from cache %p: page still has mappings!\n"
 				"@!page %p; cache %p", page, this, page, this);

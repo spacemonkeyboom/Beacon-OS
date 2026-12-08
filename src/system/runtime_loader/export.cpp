@@ -82,7 +82,11 @@ struct rld_export gRuntimeLoader = {
 	// the following values will be set later
 	NULL,	// program_args
 	NULL,	// commpage_address
-	0		// ABI version
+	0,		// ABI version
+	0,		// API version
+
+	// Beacon (2026-12-07), appended so the layout above stays the same
+	get_image_name_at_address_nonblocking
 };
 
 rld_export* __gRuntimeLoader = &gRuntimeLoader;

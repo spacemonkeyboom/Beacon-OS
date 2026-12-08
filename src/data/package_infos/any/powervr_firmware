@@ -1,0 +1,18 @@
+name			powervr_firmware
+version			1.1-1
+architecture	any
+summary			"Firmware for the Imagination PowerVR BXE-4-32 GPU (JH7110)"
+description		"rogue_36.50.54.182_v1.fw (v1.1 build 6976702), the Imagination PowerVR Rogue MIPS firmware used by the powervr_jh7110 driver on StarFive JH7110 boards (Orange Pi RV, VisionFive 2). Proprietary binary, redistributed unmodified with its licence; see data/firmware/powervr/LICENSE.powervr and PROVENANCE."
+
+packager		"The Beacon build system"
+vendor			"Beacon"
+
+copyrights		"2023 Imagination Technologies Ltd."
+licenses		"Imagination PowerVR Firmware"
+
+provides {
+	powervr_firmware=1.1
+}
+
+requires {
+}

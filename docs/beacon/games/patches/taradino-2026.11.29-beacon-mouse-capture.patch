@@ -1,0 +1,67 @@
+--- a/rott/rt_in.c
++++ b/rott/rt_in.c
+@@ -36,6 +36,8 @@
+ #include "rt_com.h"
+ #include "rt_cfg.h"
+ #include "keyb.h"
++#include "rt_menu.h"
++#include "rt_actor.h"
+ 
+ #define MAXMESSAGELENGTH (COM_MAXTEXTSTRINGLENGTH - 1)
+ 
+@@ -94,6 +96,32 @@
+ static int sdl_total_sticks = 0;
+ static unsigned short sdl_stick_button_state[MaxJoys];
+ static int sdl_mouse_grabbed = 0;
++
++/* Beacon: in a window the mouse is captured (relative mode, no cursor)
++ * while a level is being played, and let go in menus, while paused and
++ * when the window loses the focus. Ctrl+G switches this off and on.
++ * Full screen keeps upstream's behaviour (always captured). */
++static int beacon_capture_in_window = 1;
++SDL_Window *VL_GetVideoWindow(void);
++extern boolean sdl_fullscreen;
++void SetShowCursor(int show);
++
++static void UpdateMouseCapture(void)
++{
++	SDL_Window *window = VL_GetVideoWindow();
++	int want;
++
++	if (window == NULL || sdl_fullscreen)
++		return;
++	want = beacon_capture_in_window && MousePresent && mouseenabled &&
++		   (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) && ingame &&
++		   !inmenu && !GamePaused && playstate == ex_stillplaying;
++	if (want != (SDL_GetRelativeMouseMode() == SDL_TRUE))
++	{
++		sdl_mouse_grabbed = want;
++		SetShowCursor(!want);
++	}
++}
+ extern boolean sdl_fullscreen;
+ 
+ //   'q','w','e','r','t','y','u','i','o','p','[',']','\\', 0 ,'a','s',
+@@ -386,10 +414,10 @@
+ 	{
+ 		if (!sdl_fullscreen)
+ 		{
+-			sdl_mouse_grabbed = ((sdl_mouse_grabbed) ? 0 : 1);
+-			if (sdl_mouse_grabbed)
+-				grab_mode = 1;
+-			SetShowCursor(!grab_mode);
++			/* Beacon: switch the capture in a window off and on */
++			beacon_capture_in_window = !beacon_capture_in_window;
++			(void)grab_mode;
++			UpdateMouseCapture();
+ 		}
+ 		return (0);
+ 	} /* if */
+@@ -576,6 +604,7 @@
+ void IN_PumpEvents(void)
+ {
+ 	sdl_handle_events();
++	UpdateMouseCapture(); /* Beacon */
+ }
+ 
+ //******************************************************************************

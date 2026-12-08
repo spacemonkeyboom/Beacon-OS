@@ -1,0 +1,47 @@
+--- a/src/tekgame.c
++++ b/src/tekgame.c
+@@ -11,6 +11,22 @@
+ #include "tekwar.h"
+ #include "tekver.c"
+ 
++#if defined(__HAIKU__)
++#include <FindDirectory.h>
++
++// Beacon: game data lives in <data>/tekwar of the system, the user's
++// packages or ~/config/non-packaged (in rising priority: the search path
++// list is a stack); settings and saves go to ~/config/settings/JFTekWar.
++static void haiku_addsearchpath(directory_which which, const char *sub)
++{
++     char dirpath[BMAX_PATH+1];
++     if (find_directory(which, -1, false, dirpath, sizeof(dirpath)) == B_OK) {
++          Bstrncat(dirpath, sub, sizeof(dirpath) - strlen(dirpath) - 1);
++          addsearchpath(dirpath);
++     }
++}
++#endif
++
+ #define   SECT_LOTAG_CLIMB                    5060
+ 
+ #ifdef    TEKWAR
+@@ -380,6 +396,12 @@
+           }
+      }
+ 
++#if defined(__HAIKU__)
++     haiku_addsearchpath(B_SYSTEM_DATA_DIRECTORY, "/tekwar");
++     haiku_addsearchpath(B_USER_DATA_DIRECTORY, "/tekwar");
++     haiku_addsearchpath(B_USER_NONPACKAGED_DATA_DIRECTORY, "/tekwar");
++#endif
++
+      tekargv(argc, argv);
+ 
+      // default behaviour is to write to the user profile directory, but
+@@ -399,6 +421,8 @@
+           if ((supportdir = Bgetsupportdir(0))) {
+ #if defined(_WIN32) || defined(__APPLE__)
+                const char *confdir = "JFTekWar";
++#elif defined(__HAIKU__)
++               const char *confdir = "config/settings/JFTekWar";
+ #else
+                const char *confdir = ".jftekwar";
+ #endif

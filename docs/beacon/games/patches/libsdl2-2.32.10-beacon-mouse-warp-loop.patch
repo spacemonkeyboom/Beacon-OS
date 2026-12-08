@@ -1,0 +1,21 @@
+diff -ru SDL2-2.32.10-vk/src/main/haiku/SDL_BApp.h SDL2-2.32.10-vk2/src/main/haiku/SDL_BApp.h
+--- SDL2-2.32.10-vk/src/main/haiku/SDL_BApp.h	2026-12-06 22:08:20.524483135 -0500
++++ SDL2-2.32.10-vk2/src/main/haiku/SDL_BApp.h	2026-12-07 00:46:51.101708203 -0500
+@@ -286,6 +286,17 @@
+             SDL_GetWindowPosition(win, &winPosX, &winPosY);
+             int dx = x - (winWidth / 2);
+             int dy = y - (winHeight / 2);
++            /* Beacon: the pointer is put back to the window's centre only
++             * when it moved away from it. set_mouse_position() makes
++             * app_server send a B_MOUSE_MOVED of its own, at the centre;
++             * warping (and asking app_server whether the cursor is hidden)
++             * on that one too made an endless event loop through
++             * input_server and app_server. Full-screen games, which grab
++             * the mouse, ran at a few frames per second (and for a full-
++             * screen window SDL_GetWindowPosition() asks app_server for the
++             * display bounds every time). */
++            if (dx == 0 && dy == 0)
++                return;
+             SDL_SendMouseMotion(win, 0, SDL_GetMouse()->relative_mode, dx, dy);
+             set_mouse_position((winPosX + winWidth / 2), (winPosY + winHeight / 2));
+             if (!be_app->IsCursorHidden())

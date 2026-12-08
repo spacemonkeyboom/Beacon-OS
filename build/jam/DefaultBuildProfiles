@@ -1,3 +1,22 @@
+# Beacon: wpa_supplicant for the image. On riscv64 it is Beacon's rebuild of
+# the HaikuPorts package (2.10.haiku.3-5: "Store this configuration" starts
+# ticked, so a joined Wi-Fi network is remembered; docs/beacon/FINDINGS.md,
+# data/beacon/packages/README.md). It replaces the HaikuPorts package (same
+# package name; both must never be in one image). openssl3 is what it links
+# against (libcrypto.so.3); package files get no dependency resolution, so it
+# is added explicitly.
+rule BeaconAddWpaSupplicant
+{
+	if $(TARGET_ARCH) = riscv64 {
+		local wpaPackage = <beacon-pkg>wpa_supplicant-2.10.haiku.3-5-riscv64.hpkg ;
+		SEARCH on $(wpaPackage) = [ FDirName $(HAIKU_TOP) data beacon packages ] ;
+		AddFilesToHaikuImage system packages : $(wpaPackage) ;
+		AddHaikuImageSystemPackages openssl3 ;
+	} else {
+		AddHaikuImageSystemPackages wpa_supplicant ;
+	}
+}
+
 # set HAIKU_BUILD_TYPE early
 switch $(HAIKU_BUILD_PROFILE) {
 	case "bootstrap-*" : {
@@ -105,13 +124,13 @@ rule DefineDefaultBuildProfiles
 				timgmsoundfont
 				vision
 				wonderbrush
-				wpa_supplicant
 				# Some packages can't be built with gcc2, so we install the gcc13
 				# secondary architecture package instead in this case
 				!gcc2 @{ nano p7zip python3.14 xz_utils }@
 				gcc2 @{ nano_x86@secondary_x86 p7zip_x86@secondary_x86
 					python3.14_x86@secondary_x86 xz_utils_x86@secondary_x86 }@
 				;
+			BeaconAddWpaSupplicant ;
 			AddHaikuImageSourcePackages
 				bepdf
 				nano
@@ -154,7 +173,7 @@ rule DefineDefaultBuildProfiles
 			AddUserToHaikuImage sshd : 1 : 101 : /var/empty : /bin/true
 				: "SSH privilege separation" ;
 			HAIKU_IMAGE_HOST_NAME ?= shredder ;
-			HAIKU_IMAGE_SIZE ?= 1400 ;	# Beacon: room for gcc + headers + WebKit
+			HAIKU_IMAGE_SIZE ?= 2048 ;	# Beacon: room for gcc + headers + WebKit + 0.7 media/Vulkan, and free space before the first-boot grow
 			# Beacon: the SD image fills the card on first boot; the block
 			# bitmap reserves room to grow the volume to 256 GiB (16 MiB).
 			if $(TARGET_ARCH) = riscv64 {
@@ -169,8 +188,10 @@ rule DefineDefaultBuildProfiles
 			# Beacon: libogg/libvorbis are not in riscv64 build-packages; libmidi needs
 			# libvorbisfile. Shipped as package files (data/beacon/packages).
 			if $(TARGET_ARCH) = riscv64 {
+				# Beacon 0.7: + QOI translator (HaikuPorts add-on, BSD-2)
 				local beaconPkgs = libogg-1.3.6-2-riscv64.hpkg
-					libvorbis-1.3.7-1-riscv64.hpkg ;
+					libvorbis-1.3.7-1-riscv64.hpkg
+					qoitranslator-1.0.0-1-riscv64.hpkg ;
 				SEARCH on $(beaconPkgs)
 					= [ FDirName $(HAIKU_TOP) data beacon packages ] ;
 				AddFilesToHaikuImage system packages : $(beaconPkgs) ;
@@ -191,7 +212,6 @@ rule DefineDefaultBuildProfiles
 				pe
 				sounds_community_default
 				vision
-				wpa_supplicant
 				# xz_utils can't be built with gcc2, so we install it for
 				# primary gcc 8 architectures or gcc 2 hybrids.
 				!gcc2 @{ nano p7zip xz_utils }@
@@ -201,6 +221,7 @@ rule DefineDefaultBuildProfiles
 					xz_utils_x86@secondary_x86
 				}@
 				;
+			BeaconAddWpaSupplicant ;
 			AddHaikuImageSourcePackages
 				nano
 				p7zip
@@ -235,9 +256,9 @@ rule DefineDefaultBuildProfiles
 
 			AddHaikuImageSystemPackages
 				openssl3
-				wpa_supplicant	# Beacon: WPA/WPA2 Wi-Fi (password dialog)
 				libpng16	# Beacon: PNG translator (screenshots)
 				;
+			BeaconAddWpaSupplicant ;	# Beacon: WPA/WPA2 Wi-Fi (password dialog)
 		}
 
 		case "test-*" : {

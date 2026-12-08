@@ -1,0 +1,899 @@
+diff
+--- a/CMakeLists.txt	2025-09-01 17:33:27.000000000 -0400
++++ b/CMakeLists.txt	2026-12-06 22:08:20.528483227 -0500
+@@ -484,7 +484,7 @@
+ set_option(SDL_RENDER_D3D          "Enable the Direct3D render driver" ${WINDOWS})
+ set_option(SDL_RENDER_METAL        "Enable the Metal render driver" ${APPLE})
+ set_option(SDL_VIVANTE             "Use Vivante EGL video driver" ${UNIX_SYS})
+-dep_option(SDL_VULKAN              "Enable Vulkan support" ON "ANDROID OR APPLE OR LINUX OR WINDOWS" OFF)
++dep_option(SDL_VULKAN              "Enable Vulkan support" ON "ANDROID OR APPLE OR LINUX OR WINDOWS OR HAIKU" OFF)
+ set_option(SDL_METAL               "Enable Metal support" ${APPLE})
+ set_option(SDL_KMSDRM              "Use KMS DRM video driver" ${UNIX_SYS})
+ dep_option(SDL_KMSDRM_SHARED       "Dynamically load KMS DRM support" ON "SDL_KMSDRM" OFF)
+@@ -2434,6 +2434,12 @@
+       list(APPEND EXTRA_LIBS GL)
+       set(HAVE_OPENGL TRUE)
+     endif()
++
++    if(SDL_VULKAN)
++      # the Vulkan loader is loaded at run time; surfaces through VK_EXT_headless_surface
++      set(SDL_VIDEO_VULKAN 1)
++      set(HAVE_VULKAN TRUE)
++    endif()
+   endif()
+ 
+   if(SDL_FILESYSTEM)
+diff
+--- a/src/main/haiku/SDL_BApp.h	2026-12-06 23:06:38.472964648 -0500
++++ b/src/main/haiku/SDL_BApp.h	2026-12-06 22:08:20.524483135 -0500
+@@ -24,6 +24,7 @@
+ #include <Path.h>
+ #include <InterfaceKit.h>
+ #include <LocaleRoster.h>
++#include <MessageQueue.h>
+ #ifdef SDL_VIDEO_OPENGL
+ #include <OpenGLKit.h>
+ #endif
+@@ -37,6 +38,7 @@
+ #include "../../SDL_internal.h"
+ 
+ #include "SDL_video.h"
++#include "SDL_thread.h"
+ 
+ /* Local includes */
+ #include "../../events/SDL_events_c.h"
+@@ -64,7 +66,7 @@
+     /* From BWindow */
+     BAPP_MAXIMIZE, /* from B_ZOOM */
+     BAPP_MINIMIZE,
+-    BAPP_RESTORE, /* TODO: IMPLEMENT! */
++    BAPP_RESTORE, /* from B_MINIMIZE (unminimized) and an un-zoom */
+     BAPP_SHOW,
+     BAPP_HIDE,
+     BAPP_MOUSE_FOCUS,    /* caused by MOUSE_MOVE */
+@@ -86,7 +88,7 @@
+     SDL_BHandler(const char* name) : BHandler(name)
+     {
+ #ifdef SDL_VIDEO_OPENGL
+-        _current_context = NULL;
++        _current_context = SDL_TLSCreate();
+ #endif
+     }
+ 
+@@ -97,7 +99,31 @@
+     /* Event-handling functions */
+     virtual void MessageReceived(BMessage *message)
+     {
+-        /* Sort out SDL-related messages */
++        /* SDL's window and display state is not thread-safe: the handlers
++           below update it (a shown fullscreen window, for one, sets the
++           display mode), so they run on the thread that pumps SDL's events,
++           not on this looper's thread */
++        if ((message->what >= BAPP_MOUSE_MOVED && message->what <= BAPP_SCREEN_CHANGED)
++            || message->what == B_LOCALE_CHANGED) {
++            _queue.AddMessage(Looper()->DetachCurrentMessage());
++            return;
++        }
++        BHandler::MessageReceived(message);
++    }
++
++    /* Called by HAIKU_PumpEvents() */
++    void DispatchQueuedMessages()
++    {
++        BMessage *message;
++        while ((message = _queue.NextMessage()) != NULL) {
++            _DispatchMessage(message);
++            delete message;
++        }
++    }
++
++  private:
++    void _DispatchMessage(BMessage *message)
++    {
+         switch (message->what) {
+         case BAPP_MOUSE_MOVED:
+             _HandleMouseMove(message);
+@@ -127,6 +153,10 @@
+             _HandleBasicWindowEvent(message, SDL_WINDOWEVENT_MINIMIZED);
+             break;
+ 
++        case BAPP_RESTORE:
++            _HandleBasicWindowEvent(message, SDL_WINDOWEVENT_RESTORED);
++            break;
++
+         case BAPP_SHOW:
+             _HandleBasicWindowEvent(message, SDL_WINDOWEVENT_SHOWN);
+             break;
+@@ -164,11 +194,11 @@
+             break;
+ 
+         default:
+-            BHandler::MessageReceived(message);
+             break;
+         }
+     }
+ 
++  public:
+     /* Window creation/destruction methods */
+     int32 GetID(SDL_Window *win)
+     {
+@@ -200,18 +230,24 @@
+     }
+ 
+ #ifdef SDL_VIDEO_OPENGL
++    /* The current context is per thread, as SDL_GL_GetCurrentContext() and
++       EGL have it: BGLView::LockGL() binds the view's context to the calling
++       thread and takes a lock that thread owns, so each thread unlocks only
++       the view it locked itself (a program may make contexts current on
++       several threads at once) */
+     BGLView *GetCurrentContext()
+     {
+-        return _current_context;
++        return (BGLView *)SDL_TLSGet(_current_context);
+     }
+ 
+     void SetCurrentContext(BGLView *newContext)
+     {
+-        if (_current_context)
+-            _current_context->UnlockGL();
+-        _current_context = newContext;
+-        if (_current_context)
+-            _current_context->LockGL();
++        BGLView *current = GetCurrentContext();
++        if (current)
++            current->UnlockGL();
++        SDL_TLSSet(_current_context, newContext, NULL);
++        if (newContext)
++            newContext->LockGL();
+     }
+ #endif
+ 
+@@ -418,9 +454,10 @@
+ 
+     /* Members */
+     std::vector<SDL_Window *> _window_map; /* Keeps track of SDL_Windows by index-id */
++    BMessageQueue _queue; /* SDL messages waiting for HAIKU_PumpEvents() */
+ 
+ #ifdef SDL_VIDEO_OPENGL
+-    BGLView *_current_context;
++    SDL_TLSID _current_context; /* the calling thread's current BGLView */
+ #endif
+ };
+ 
+diff
+--- a/src/video/haiku/SDL_bevents.cc	2025-01-01 10:47:53.000000000 -0500
++++ b/src/video/haiku/SDL_bevents.cc	2026-12-06 22:08:20.500482578 -0500
+@@ -23,13 +23,18 @@
+ #ifdef SDL_VIDEO_DRIVER_HAIKU
+ 
+ #include "SDL_bevents.h"
++#include "../../main/haiku/SDL_BApp.h"
+ 
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+ 
+ void HAIKU_PumpEvents(_THIS) {
+-    /* Since the event thread is its own thread, this isn't really necessary */
++    /* The window events the looper thread queued: SDL's handlers for them
++       must run on this thread */
++    if (SDL_Handler != NULL) {
++        SDL_Handler->DispatchQueuedMessages();
++    }
+ }
+ 
+ #ifdef __cplusplus
+diff
+--- a/src/video/haiku/SDL_bmodes.cc	2026-12-06 23:06:38.480964934 -0500
++++ b/src/video/haiku/SDL_bmodes.cc	2026-12-06 22:08:20.496482484 -0500
+@@ -45,6 +45,9 @@
+    the display_mode structure */
+ struct SDL_DisplayModeData {
+     display_mode *bmode;
++    display_mode storage;
++        /* the mode itself: the list BScreen::GetModeList() returns is freed
++           right after the modes are added, and SDL frees only driverdata */
+ };
+ #endif
+ 
+@@ -174,7 +177,8 @@
+ #if WRAP_BMODE
+     SDL_DisplayModeData *data = (SDL_DisplayModeData*)SDL_calloc(1,
+         sizeof(SDL_DisplayModeData));
+-    data->bmode = bmode;
++    data->storage = *bmode;
++    data->bmode = &data->storage;
+     
+     mode->driverdata = data;
+ 
+@@ -192,10 +196,10 @@
+     SDL_VideoDisplay display;
+     SDL_DisplayMode *mode = (SDL_DisplayMode*)SDL_calloc(1,
+         sizeof(SDL_DisplayMode));
+-    display_mode *bmode = (display_mode*)SDL_calloc(1, sizeof(display_mode));
+-    screen->GetMode(bmode);
++    display_mode bmode;
++    screen->GetMode(&bmode);
+ 
+-    _BDisplayModeToSdlDisplayMode(bmode, mode);
++    _BDisplayModeToSdlDisplayMode(&bmode, mode);
+     
+     SDL_zero(display);
+     display.desktop_mode = *mode;
+diff
+--- a/src/video/haiku/SDL_bopengl.cc	2026-12-06 23:06:38.476964791 -0500
++++ b/src/video/haiku/SDL_bopengl.cc	2026-12-06 22:08:20.512482856 -0500
+@@ -102,6 +102,21 @@
+ }
+ 
+ 
++#ifdef BGL_CONTEXT_CORE
++/* Whether the current context's OpenGL version is at least major.minor */
++static SDL_bool HAIKU_GL_VersionAtLeast(_THIS, int major, int minor) {
++    typedef const GLubyte *(APIENTRY *GetStringFunc)(GLenum);
++    GetStringFunc getString = (GetStringFunc)HAIKU_GL_GetProcAddress(_this, "glGetString");
++    const char *version = getString != NULL ? (const char *)getString(GL_VERSION) : NULL;
++    int haveMajor = 0, haveMinor = 0;
++    if (version == NULL || SDL_sscanf(version, "%d.%d", &haveMajor, &haveMinor) != 2) {
++        return SDL_FALSE;
++    }
++    return (haveMajor > major || (haveMajor == major && haveMinor >= minor))
++        ? SDL_TRUE : SDL_FALSE;
++}
++#endif
++
+ SDL_GLContext HAIKU_GL_CreateContext(_THIS, SDL_Window * window) {
+     /* FIXME: Not sure what flags should be included here; may want to have
+        most of them */
+@@ -137,8 +152,36 @@
+         gl_flags |= BGL_SHARE_CONTEXT;
+     }
+ #endif
++#ifdef BGL_CONTEXT_ES
++    // an OpenGL ES context (the GL kit picks the newest ES version it has)
++    if (_this->gl_config.profile_mask == SDL_GL_CONTEXT_PROFILE_ES) {
++        gl_flags |= BGL_CONTEXT_ES;
++    }
++#endif
++#ifdef BGL_CONTEXT_CORE
++    // a core-profile context (the GL kit picks the newest core version it has)
++    const SDL_bool core = (_this->gl_config.profile_mask == SDL_GL_CONTEXT_PROFILE_CORE)
++        ? SDL_TRUE : SDL_FALSE;
++    if (core) {
++        gl_flags |= BGL_CONTEXT_CORE;
++    }
++#endif
+     bwin->CreateGLView(gl_flags);
+     _GetBeLooper()->SetCurrentContext(bwin->GetGLView());
++#ifdef BGL_CONTEXT_CORE
++    if (core && !HAIKU_GL_VersionAtLeast(_this, _this->gl_config.major_version,
++            _this->gl_config.minor_version)) {
++        // as other platforms do, fail instead of handing out an older version
++        // (programs try the next version they can use)
++        BGLView *glView = bwin->GetGLView();
++        _GetBeLooper()->SetCurrentContext(NULL);
++        bwin->RemoveGLView();
++        delete glView;
++        SDL_SetError("OpenGL %d.%d core profile not available",
++            _this->gl_config.major_version, _this->gl_config.minor_version);
++        return NULL;
++    }
++#endif
+     return (SDL_GLContext)(bwin->GetGLView());
+ }
+ 
+@@ -155,13 +198,23 @@
+ 
+ 
+ int HAIKU_GL_SetSwapInterval(_THIS, int interval) {
+-    /* TODO: Implement this, if necessary? */
+-    return SDL_Unsupported();
++    /* BGLView::SwapBuffers(true) presents at most one frame per vertical
++       blank; a frame that comes late is not held back for the next one, so
++       late swap tearing (-1) is the same. Longer intervals are not offered. */
++    SDL_Window *window = SDL_GL_GetCurrentWindow();
++    if (!window) {
++        return SDL_SetError("No current OpenGL window");
++    }
++    if (interval < -1 || interval > 1) {
++        return SDL_Unsupported();
++    }
++    _ToBeWin(window)->SetSwapInterval(interval);
++    return 0;
+ }
+ 
+ int HAIKU_GL_GetSwapInterval(_THIS) {
+-    /* TODO: Implement this, if necessary? */
+-    return 0;
++    SDL_Window *window = SDL_GL_GetCurrentWindow();
++    return window ? _ToBeWin(window)->GetSwapInterval() : 0;
+ }
+ 
+ 
+diff
+--- a/src/video/haiku/SDL_bvideo.cc	2026-12-06 23:06:38.476964791 -0500
++++ b/src/video/haiku/SDL_bvideo.cc	2026-12-06 22:08:20.528483227 -0500
+@@ -40,6 +40,7 @@
+ #include "SDL_bframebuffer.h"
+ #include "SDL_bevents.h"
+ #include "SDL_bmessagebox.h"
++#include "SDL_bvulkan.h"
+ 
+ static SDL_INLINE SDL_BWin *_ToBeWin(SDL_Window *window) {
+     return (SDL_BWin *)(window->driverdata);
+@@ -117,6 +118,14 @@
+     device->GL_DeleteContext = HAIKU_GL_DeleteContext;
+ #endif
+ 
++#ifdef SDL_VIDEO_VULKAN
++    device->Vulkan_LoadLibrary = HAIKU_Vulkan_LoadLibrary;
++    device->Vulkan_UnloadLibrary = HAIKU_Vulkan_UnloadLibrary;
++    device->Vulkan_GetInstanceExtensions = HAIKU_Vulkan_GetInstanceExtensions;
++    device->Vulkan_CreateSurface = HAIKU_Vulkan_CreateSurface;
++    device->Vulkan_GetDrawableSize = HAIKU_Vulkan_GetDrawableSize;
++#endif
++
+     device->StartTextInput = HAIKU_StartTextInput;
+     device->StopTextInput = HAIKU_StopTextInput;
+     device->SetTextInputRect = HAIKU_SetTextInputRect;
+@@ -241,13 +250,16 @@
+     }
+ 
+ 	SDL_BWin *bewin = _ToBeWin(window);
+-	BGLView *_SDL_GLView = bewin->GetGLView();
+ 
++	/* the window's current view: the OpenGL, Vulkan or framebuffer one */
+ 	bewin->Lock();
+-	if (enabled)
+-		_SDL_GLView->SetEventMask(B_POINTER_EVENTS, B_NO_POINTER_HISTORY);
+-	else
+-		_SDL_GLView->SetEventMask(0, 0);
++	BView *view = bewin->GetCurView();
++	if (view != NULL) {
++		if (enabled)
++			view->SetEventMask(B_POINTER_EVENTS, B_NO_POINTER_HISTORY);
++		else
++			view->SetEventMask(0, 0);
++	}
+ 	bewin->Unlock();
+ 
+     return 0;
+diff
+--- a/src/video/haiku/SDL_bvulkan.cc	1969-12-31 19:00:00.000000000 -0500
++++ b/src/video/haiku/SDL_bvulkan.cc	2026-12-06 22:08:20.528483227 -0500
+@@ -0,0 +1,228 @@
++/*
++  Simple DirectMedia Layer
++  Copyright (C) 1997-2025 Sam Lantinga <slouken@libsdl.org>
++
++  This software is provided 'as-is', without any express or implied
++  warranty.  In no event will the authors be held liable for any damages
++  arising from the use of this software.
++
++  Permission is granted to anyone to use this software for any purpose,
++  including commercial applications, and to alter it and redistribute it
++  freely, subject to the following restrictions:
++
++  1. The origin of this software must not be misrepresented; you must not
++     claim that you wrote the original software. If you use this software
++     in a product, an acknowledgment in the product documentation would be
++     appreciated but is not required.
++  2. Altered source versions must be plainly marked as such, and must not be
++     misrepresented as being the original software.
++  3. This notice may not be removed or altered from any source distribution.
++*/
++
++/*
++ * Vulkan on Haiku: Vulkan has no registered Haiku surface extension, so
++ * Mesa's Haiku window system integration takes a BView through
++ * VK_EXT_headless_surface: a VkHaikuSurfaceCreateInfoMESA chained to
++ * VkHeadlessSurfaceCreateInfoEXT::pNext makes the surface that view (Mesa's
++ * <vulkan/vk_haiku_surface.h>). Without that driver the surface is an
++ * ordinary headless one, which presents nowhere.
++ */
++
++#include "../../SDL_internal.h"
++
++#if defined(SDL_VIDEO_DRIVER_HAIKU) && defined(SDL_VIDEO_VULKAN)
++
++#include "SDL_BWin.h"
++#include "SDL_loadso.h"
++#include "SDL_bvulkan.h"
++
++#define DEFAULT_VULKAN "libvulkan.so.1"
++
++/* from Mesa's <vulkan/vk_haiku_surface.h>, which SDL's bundled Vulkan
++   headers do not have */
++#ifndef VK_STRUCTURE_TYPE_HAIKU_SURFACE_CREATE_INFO_MESA
++#define VK_STRUCTURE_TYPE_HAIKU_SURFACE_CREATE_INFO_MESA \
++    ((VkStructureType)1000256900)
++
++typedef struct VkHaikuSurfaceCreateInfoMESA {
++    VkStructureType sType;
++    const void *pNext;
++    VkFlags flags; /* reserved: 0 */
++    void *view;    /* the BView to present into */
++} VkHaikuSurfaceCreateInfoMESA;
++#endif
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++static SDL_INLINE SDL_BWin *_ToBeWin(SDL_Window *window) {
++    return (SDL_BWin *)(window->driverdata);
++}
++
++int HAIKU_Vulkan_LoadLibrary(_THIS, const char *path)
++{
++    VkExtensionProperties *extensions = NULL;
++    Uint32 extensionCount = 0;
++    SDL_bool hasSurfaceExtension = SDL_FALSE;
++    SDL_bool hasHeadlessSurfaceExtension = SDL_FALSE;
++    PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr = NULL;
++    Uint32 i;
++
++    if (_this->vulkan_config.loader_handle) {
++        return SDL_SetError("Vulkan already loaded");
++    }
++
++    /* Load the Vulkan loader library */
++    if (!path) {
++        path = SDL_getenv("SDL_VULKAN_LIBRARY");
++    }
++    if (!path) {
++        path = DEFAULT_VULKAN;
++    }
++    _this->vulkan_config.loader_handle = SDL_LoadObject(path);
++    if (!_this->vulkan_config.loader_handle) {
++        return -1;
++    }
++    SDL_strlcpy(_this->vulkan_config.loader_path, path,
++                SDL_arraysize(_this->vulkan_config.loader_path));
++    vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)SDL_LoadFunction(
++        _this->vulkan_config.loader_handle, "vkGetInstanceProcAddr");
++    if (!vkGetInstanceProcAddr) {
++        goto fail;
++    }
++    _this->vulkan_config.vkGetInstanceProcAddr = vkGetInstanceProcAddr;
++    _this->vulkan_config.vkEnumerateInstanceExtensionProperties =
++        (PFN_vkEnumerateInstanceExtensionProperties)vkGetInstanceProcAddr(
++            VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties");
++    if (!_this->vulkan_config.vkEnumerateInstanceExtensionProperties) {
++        goto fail;
++    }
++    extensions = SDL_Vulkan_CreateInstanceExtensionsList(
++        _this->vulkan_config.vkEnumerateInstanceExtensionProperties, &extensionCount);
++    if (!extensions) {
++        goto fail;
++    }
++    for (i = 0; i < extensionCount; i++) {
++        if (SDL_strcmp(VK_KHR_SURFACE_EXTENSION_NAME, extensions[i].extensionName) == 0) {
++            hasSurfaceExtension = SDL_TRUE;
++        } else if (SDL_strcmp(VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME, extensions[i].extensionName) == 0) {
++            hasHeadlessSurfaceExtension = SDL_TRUE;
++        }
++    }
++    SDL_free(extensions);
++    if (!hasSurfaceExtension) {
++        SDL_SetError("Installed Vulkan doesn't implement the "
++                     VK_KHR_SURFACE_EXTENSION_NAME " extension");
++        goto fail;
++    }
++    if (!hasHeadlessSurfaceExtension) {
++        SDL_SetError("Installed Vulkan doesn't implement the "
++                     VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME " extension");
++        goto fail;
++    }
++    return 0;
++
++fail:
++    SDL_UnloadObject(_this->vulkan_config.loader_handle);
++    _this->vulkan_config.loader_handle = NULL;
++    return -1;
++}
++
++void HAIKU_Vulkan_UnloadLibrary(_THIS)
++{
++    if (_this->vulkan_config.loader_handle) {
++        SDL_UnloadObject(_this->vulkan_config.loader_handle);
++        _this->vulkan_config.loader_handle = NULL;
++    }
++}
++
++SDL_bool HAIKU_Vulkan_GetInstanceExtensions(_THIS, SDL_Window *window,
++                                            unsigned *count,
++                                            const char **names)
++{
++    static const char *const extensionsForHaiku[] = {
++        VK_KHR_SURFACE_EXTENSION_NAME,
++        VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME,
++    };
++
++    if (!_this->vulkan_config.loader_handle) {
++        SDL_SetError("Vulkan is not loaded");
++        return SDL_FALSE;
++    }
++    return SDL_Vulkan_GetInstanceExtensions_Helper(
++        count, names, SDL_arraysize(extensionsForHaiku), extensionsForHaiku);
++}
++
++SDL_bool HAIKU_Vulkan_CreateSurface(_THIS, SDL_Window *window,
++                                    VkInstance instance,
++                                    VkSurfaceKHR *surface)
++{
++    PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr;
++    PFN_vkCreateHeadlessSurfaceEXT vkCreateHeadlessSurfaceEXT;
++    VkHaikuSurfaceCreateInfoMESA haikuInfo;
++    VkHeadlessSurfaceCreateInfoEXT createInfo;
++    VkResult result;
++
++    if (!_this->vulkan_config.loader_handle) {
++        SDL_SetError("Vulkan is not loaded");
++        return SDL_FALSE;
++    }
++    vkGetInstanceProcAddr = _this->vulkan_config.vkGetInstanceProcAddr;
++    vkCreateHeadlessSurfaceEXT = (PFN_vkCreateHeadlessSurfaceEXT)
++        vkGetInstanceProcAddr(instance, "vkCreateHeadlessSurfaceEXT");
++    if (!vkCreateHeadlessSurfaceEXT) {
++        SDL_SetError(VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME
++                     " extension is not enabled in the Vulkan instance.");
++        return SDL_FALSE;
++    }
++
++    /* the window's view for Vulkan (made with the window when it has
++       SDL_WINDOW_VULKAN); it must stay attached until the surface is
++       destroyed */
++    SDL_zero(haikuInfo);
++    haikuInfo.sType = VK_STRUCTURE_TYPE_HAIKU_SURFACE_CREATE_INFO_MESA;
++    haikuInfo.view = _ToBeWin(window)->CreateVulkanView();
++    SDL_zero(createInfo);
++    createInfo.sType = VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT;
++    createInfo.pNext = &haikuInfo;
++    result = vkCreateHeadlessSurfaceEXT(instance, &createInfo, NULL, surface);
++    if (result != VK_SUCCESS) {
++        SDL_SetError("vkCreateHeadlessSurfaceEXT failed: %s",
++                     SDL_Vulkan_GetResultString(result));
++        return SDL_FALSE;
++    }
++    return SDL_TRUE;
++}
++
++void HAIKU_Vulkan_GetDrawableSize(_THIS, SDL_Window *window, int *w, int *h)
++{
++    SDL_BWin *bwin = _ToBeWin(window);
++    BView *view;
++
++    /* the surface's extent is its view's size */
++    if (bwin->Lock()) {
++        view = bwin->GetVulkanView();
++        if (view != NULL) {
++            BRect bounds = view->Bounds();
++            bwin->Unlock();
++            if (w) {
++                *w = (int)bounds.Width() + 1;
++            }
++            if (h) {
++                *h = (int)bounds.Height() + 1;
++            }
++            return;
++        }
++        bwin->Unlock();
++    }
++    SDL_GetWindowSize(window, w, h);
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* SDL_VIDEO_DRIVER_HAIKU && SDL_VIDEO_VULKAN */
++
++/* vi: set ts=4 sw=4 expandtab: */
+diff
+--- a/src/video/haiku/SDL_bvulkan.h	1969-12-31 19:00:00.000000000 -0500
++++ b/src/video/haiku/SDL_bvulkan.h	2026-12-06 22:08:20.528483227 -0500
+@@ -0,0 +1,54 @@
++/*
++  Simple DirectMedia Layer
++  Copyright (C) 1997-2025 Sam Lantinga <slouken@libsdl.org>
++
++  This software is provided 'as-is', without any express or implied
++  warranty.  In no event will the authors be held liable for any damages
++  arising from the use of this software.
++
++  Permission is granted to anyone to use this software for any purpose,
++  including commercial applications, and to alter it and redistribute it
++  freely, subject to the following restrictions:
++
++  1. The origin of this software must not be misrepresented; you must not
++     claim that you wrote the original software. If you use this software
++     in a product, an acknowledgment in the product documentation would be
++     appreciated but is not required.
++  2. Altered source versions must be plainly marked as such, and must not be
++     misrepresented as being the original software.
++  3. This notice may not be removed or altered from any source distribution.
++*/
++
++#ifndef SDL_BVULKAN_H
++#define SDL_BVULKAN_H
++
++#include "../../SDL_internal.h"
++#include "../SDL_vulkan_internal.h"
++
++#if defined(SDL_VIDEO_DRIVER_HAIKU) && defined(SDL_VIDEO_VULKAN)
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#include "../SDL_sysvideo.h"
++
++extern int HAIKU_Vulkan_LoadLibrary(_THIS, const char *path);
++extern void HAIKU_Vulkan_UnloadLibrary(_THIS);
++extern SDL_bool HAIKU_Vulkan_GetInstanceExtensions(_THIS, SDL_Window *window,
++                                                   unsigned *count,
++                                                   const char **names);
++extern SDL_bool HAIKU_Vulkan_CreateSurface(_THIS, SDL_Window *window,
++                                           VkInstance instance,
++                                           VkSurfaceKHR *surface);
++extern void HAIKU_Vulkan_GetDrawableSize(_THIS, SDL_Window *window, int *w, int *h);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* SDL_VIDEO_DRIVER_HAIKU && SDL_VIDEO_VULKAN */
++
++#endif /* SDL_BVULKAN_H */
++
++/* vi: set ts=4 sw=4 expandtab: */
+diff
+--- a/src/video/haiku/SDL_bwindow.cc	2026-12-06 23:06:38.476964791 -0500
++++ b/src/video/haiku/SDL_bwindow.cc	2026-12-06 22:08:35.620833842 -0500
+@@ -75,6 +75,25 @@
+     int32 winID = _GetBeLooper()->GetID(window);
+     bwin->SetID(winID);
+ 
++    /* Keep the window's tab on the screen (a fullscreen window has none yet:
++       SDL makes it fullscreen after this), and tell SDL where the window is
++       now, before SDL_CreateWindow() returns: the program may read it at once */
++    if (!(window->flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_BORDERLESS))) {
++        bwin->KeepTabOnScreen((window->flags & SDL_WINDOW_RESIZABLE) != 0);
++        BRect frame = bwin->Frame();
++        window->x = window->windowed.x = (int)frame.left;
++        window->y = window->windowed.y = (int)frame.top;
++        window->w = window->windowed.w = (int)frame.Width() + 1;
++        window->h = window->windowed.h = (int)frame.Height() + 1;
++    }
++
++#ifdef SDL_VIDEO_VULKAN
++    /* a Vulkan surface needs the view attached when it is created */
++    if (window->flags & SDL_WINDOW_VULKAN) {
++        bwin->CreateVulkanView();
++    }
++#endif
++
+     return 0;
+ }
+ 
+diff
+--- a/src/video/haiku/SDL_BWin.h	2026-12-06 23:06:38.476964791 -0500
++++ b/src/video/haiku/SDL_BWin.h	2026-12-06 22:08:20.528483227 -0500
+@@ -35,6 +35,7 @@
+ }
+ #endif
+ 
++#include <algorithm>
+ #include <stdio.h>
+ #include <AppKit.h>
+ #include <Cursor.h>
+@@ -98,10 +99,12 @@
+ 
+         _cur_view = NULL;
+         _SDL_View = NULL;
++        _SDL_VulkanView = NULL;
+ 
+ #ifdef SDL_VIDEO_OPENGL
+         _SDL_GLView = NULL;
+         _gl_type = 0;
++        _swap_interval = 0;
+ #endif
+         _shown = false;
+         _inhibit_resize = false;
+@@ -122,6 +125,10 @@
+             delete _SDL_View;
+             _SDL_View = NULL;
+         }
++        if (_SDL_VulkanView != NULL && _SDL_VulkanView != _cur_view) {
++            delete _SDL_VulkanView;
++            _SDL_VulkanView = NULL;
++        }
+ 
+ #ifdef SDL_VIDEO_OPENGL
+         if (_SDL_GLView) {
+@@ -158,6 +165,8 @@
+     {
+         if (_SDL_GLView != NULL) {
+             SetCurrentView(_SDL_GLView);
++        } else if (_SDL_VulkanView != NULL) {
++            SetCurrentView(_SDL_VulkanView);
+         } else if (_SDL_View != NULL) {
+             SetCurrentView(_SDL_View);
+         } else {
+@@ -188,6 +197,25 @@
+         Unlock();
+     }
+ 
++    /* * * * * Vulkan functionality * * * * */
++    /* The view a Vulkan surface presents into (Mesa's Haiku WSI draws each
++       presented image into it): it draws nothing itself, and a transparent
++       view color keeps app_server from erasing the frames. */
++    BView *CreateVulkanView()
++    {
++        Lock();
++        if (_SDL_VulkanView == NULL) {
++            _SDL_VulkanView = new BView(Bounds(), "SDL Vulkan View",
++                                        B_FOLLOW_ALL_SIDES, 0);
++            _SDL_VulkanView->SetViewColor(B_TRANSPARENT_COLOR);
++            UpdateCurrentView();
++        }
++        Unlock();
++        return _SDL_VulkanView;
++    }
++
++    BView *GetVulkanView() { return _SDL_VulkanView; }
++
+     /* * * * * OpenGL functionality * * * * */
+ #ifdef SDL_VIDEO_OPENGL
+     BGLView *CreateGLView(Uint32 gl_flags)
+@@ -220,7 +248,18 @@
+ 
+     void SwapBuffers(void)
+     {
+-        _SDL_GLView->SwapBuffers();
++        /* true: the frame waits for the display's vertical blank */
++        _SDL_GLView->SwapBuffers(_swap_interval != 0);
++    }
++
++    void SetSwapInterval(int interval)
++    {
++        _swap_interval = interval;
++    }
++
++    int GetSwapInterval(void)
++    {
++        return _swap_interval;
+     }
+ #endif
+ 
+@@ -271,17 +310,72 @@
+               float width,
+               float height)
+     {
+-        BMessage msg(BAPP_MAXIMIZE); /* Closest thing to maximization Haiku has */
++        /* BWindow::Zoom() calls this hook both to zoom and to zoom back to
++           the frame the window had before: only the first is a maximization */
++        bool unzoom = _prev_frame != NULL && origin == _prev_frame->LeftTop()
++            && width == _prev_frame->Width() && height == _prev_frame->Height();
++        BMessage msg(unzoom ? BAPP_RESTORE : BAPP_MAXIMIZE);
+         _PostWindowEvent(msg);
+ 
+-        /* Before the window zooms, record its size */
+-        if (!_prev_frame)
++        /* Before the window zooms, record its frame, as BWindow::Zoom() does */
++        if (unzoom) {
++            delete _prev_frame;
++            _prev_frame = NULL;
++        } else if (_prev_frame == NULL) {
+             _prev_frame = new BRect(Frame());
++        } else {
++            *_prev_frame = Frame();
++        }
+ 
+         /* Perform normal hook operations */
+         BWindow::Zoom(origin, width, height);
+     }
+ 
++    /* SDL places a window by its content area; its tab and border lie
++       outside it, and Haiku moves no window by itself. Keep the tab of a
++       window with a border on the screen: a window as large as the screen,
++       or one placed at the top edge, would have it above the screen, out of
++       the user's reach. A window that cannot fit is shrunk if resizeToFit,
++       and moved onto the screen. Other windows that overhang an edge are left
++       where they were placed. */
++    void KeepTabOnScreen(bool resizeToFit)
++    {
++        if (_fullscreen || Look() == B_NO_BORDER_WINDOW_LOOK)
++            return;
++
++        BRect screenFrame = BScreen(this).Frame();
++        BRect frame = Frame();
++        BRect decorator = DecoratorFrame();
++        /* the decorator's extent on each side of the content area */
++        float left = frame.left - decorator.left;
++        float top = frame.top - decorator.top;
++        float right = decorator.right - frame.right;
++        float bottom = decorator.bottom - frame.bottom;
++
++        bool shrunk = false;
++        if (resizeToFit && !(Flags() & B_NOT_RESIZABLE)) {
++            float width = std::min(frame.Width(), screenFrame.Width() - left - right);
++            float height = std::min(frame.Height(), screenFrame.Height() - top - bottom);
++            if (width != frame.Width() || height != frame.Height()) {
++                ResizeTo(width, height);
++                frame = Frame();
++                shrunk = true;
++            }
++        }
++
++        BPoint origin = frame.LeftTop();
++        if (shrunk && frame.right + right > screenFrame.right)
++            origin.x = screenFrame.right - right - frame.Width();
++        if (origin.x - left < screenFrame.left)
++            origin.x = screenFrame.left + left;
++        if (shrunk && frame.bottom + bottom > screenFrame.bottom)
++            origin.y = screenFrame.bottom - bottom - frame.Height();
++        if (origin.y - top < screenFrame.top)
++            origin.y = screenFrame.top + top;
++        if (origin != frame.LeftTop())
++            MoveTo(origin);
++    }
++
+     /* Member functions */
+     void Show()
+     {
+@@ -429,7 +523,9 @@
+             Hide();
+             break;
+         case BWIN_MAXIMIZE_WINDOW:
+-            BWindow::Zoom();
++            /* BWindow::Zoom() toggles: zoom only a window that is not zoomed */
++            if (_prev_frame == NULL)
++                BWindow::Zoom();
+             break;
+         case BWIN_MINIMIZE_WINDOW:
+             Minimize(true);
+@@ -608,8 +704,10 @@
+         }
+         if (_fullscreen)
+             _non_fullscreen_frame.OffsetTo(x, y);
+-        else
++        else {
+             MoveTo(x, y);
++            KeepTabOnScreen(false);
++        }
+     }
+ 
+     void _ResizeTo(BMessage *msg)
+@@ -678,6 +776,10 @@
+         } else if (_prev_frame != NULL) { /* Zoomed */
+             MoveTo(_prev_frame->left, _prev_frame->top);
+             ResizeTo(_prev_frame->Width(), _prev_frame->Height());
++            delete _prev_frame;
++            _prev_frame = NULL;
++            BMessage msg(BAPP_RESTORE);
++            _PostWindowEvent(msg);
+         }
+     }
+ 
+@@ -704,6 +806,7 @@
+                 ResizeTo(_non_fullscreen_frame.Width(), _non_fullscreen_frame.Height());
+                 _SetBordered(_bordered);
+                 _SetResizable(_resizable);
++                KeepTabOnScreen(true);
+             }
+         }
+     }
+@@ -712,9 +815,11 @@
+ 
+     BView *_cur_view;
+     SDL_BView *_SDL_View;
++    BView *_SDL_VulkanView;
+ #ifdef SDL_VIDEO_OPENGL
+     BGLView *_SDL_GLView;
+     Uint32 _gl_type;
++    int _swap_interval; /* SDL_GL_SetSwapInterval()'s: 0 (the default), 1 or -1 */
+ #endif
+ 
+     int32 _last_buttons;

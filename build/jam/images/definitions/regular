@@ -53,6 +53,7 @@ SYSTEM_APPS += [ FFilterByBuildFeatures
 	MediaConverter
 	MediaPlayer
 	MidiPlayer
+	VideoWallpaper@riscv64	# Beacon: DC8200 overlay video wallpaper
 	People
 	PoorMan
 	PowerStatus
@@ -204,6 +205,7 @@ SYSTEM_ADD_ONS_ACCELERANTS += [ FFilterByBuildFeatures
 SYSTEM_ADD_ONS_TRANSLATORS += [ FFilterByBuildFeatures
 	AVIFTranslator@libavif
 	BMPTranslator
+	FFmpegImageTranslator@ffmpeg	# Beacon: TIFF, JPEG 2000, DDS, EXR, XPM, ...
 	GIFTranslator
 	HVIFTranslator
 	ICOTranslator
@@ -216,6 +218,7 @@ SYSTEM_ADD_ONS_TRANSLATORS += [ FFilterByBuildFeatures
 	RAWTranslator
 	RTFTranslator
 	SGITranslator
+	SVGTranslator	# Beacon: nanosvg
 	TGATranslator
 	TIFFTranslator@tiff
 	WebPTranslator@libwebp

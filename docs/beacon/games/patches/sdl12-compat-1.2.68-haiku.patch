@@ -1,0 +1,12 @@
+diff
+--- a/src/SDL12_compat.c	2023-09-26 13:43:48.000000000 -0400
++++ b/src/SDL12_compat.c	2026-12-06 22:13:35.455860012 -0500
+@@ -1199,7 +1199,7 @@
+ 
+         return SDL_FALSE; /* didn't find it anywhere reasonable. :( */
+     }
+-#elif defined(__unix__)
++#elif defined(__unix__) || defined(__HAIKU__)
+     #include <dlfcn.h>
+     #define SDL20_LIBNAME "libSDL2-2.0.so.0"
+     #define SDL20_REQUIRED_VER SDL_VERSIONNUM(2,0,7)

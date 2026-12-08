@@ -69,6 +69,10 @@ also removes them.
 * Command line: `audio_output` (prints the current output and choices),
   `audio_output hdmi`, `audio_output jack` (or `headphones`). Works while
   the media server plays; `-d <device>` picks another device.
+* Deskbar: right-click the speaker icon > Output > Headphones / HDMI
+  (check mark = current; an unavailable output is greyed out). desklink
+  sets the same parameter as Media preferences (below), so the driver
+  applies and saves it. See docs/beacon/AUDIO.md.
 * Media preferences: the device's "Output" group has an "Output" pop-up
   (Headphones / HDMI): a `B_MULTI_MIX_MUX` control (id 1025, values 1026
   Headphones, 1027 HDMI), the same mechanism hda uses for its selectors.
@@ -256,5 +260,8 @@ the sound within a fraction of a second, no crackle (underruns 0).
   needing an Audio InfoFrame). CTS assumes 148.5 MHz TMDS (1080p60).
 * Jack: 10-bit mode untested.
 * One stream at a time; no hot-plug of HDMI or headphones; no suspend.
+  No board has a headphone-detect line (VF2 schematic: jack J4 switch pins
+  unconnected to any GPIO; no `hp-det-gpios` in any DT; Lite: no jack), so
+  there is no automatic switching on plug/unplug.
 * No hardware volume: use the media mixer.
 

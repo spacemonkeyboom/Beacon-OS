@@ -1,0 +1,28 @@
+# Beacon: powervr_firmware.hpkg, the Imagination PowerVR Rogue MIPS firmware
+# (rogue_36.50.54.182_v1.fw) for the JH7110 BXE-4-32 GPU driver
+# powervr_jh7110, in its own package, unmodified, with its licence beside
+# it. Its licence allows redistribution in binary form without modification,
+# with the copyright notice and disclaimer (data/beacon/powervr_firmware/
+# PROVENANCE).
+#
+# The firmware is NOT in the repository. Point the environment variable
+# BEACON_POWERVR_FIRMWARE_DIR at a folder holding rogue_36.50.54.182_v1.fw
+# and LICENSE.powervr (from gitlab.freedesktop.org/imagination/linux-firmware,
+# branch powervr); without it the package is not built and the image has no
+# PowerVR firmware (the driver then fails to start the GPU on open).
+
+local package = powervr_firmware.hpkg ;
+HaikuPackage $(package) ;
+
+local files = <powervr-firmware>rogue_36.50.54.182_v1.fw
+	<powervr-firmware>LICENSE.powervr ;
+SEARCH on $(files) = $(BEACON_POWERVR_FIRMWARE_DIR) ;
+AddFilesToPackage data firmware powervr : $(files) ;
+
+local notes = <powervr-firmware>PROVENANCE ;
+SEARCH on $(notes) = [ FDirName $(HAIKU_TOP) data beacon powervr_firmware ] ;
+AddFilesToPackage data firmware powervr : $(notes) ;
+AddFilesToPackage data licenses : <powervr-firmware>LICENSE.powervr
+	: "Imagination PowerVR Firmware" ;
+
+BuildHaikuPackage $(package) : powervr_firmware ;

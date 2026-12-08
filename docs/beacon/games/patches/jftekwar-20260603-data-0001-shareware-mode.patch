@@ -1,0 +1,347 @@
+diff --git a/src/tekgame.c b/src/tekgame.c
+index 2273b57..fa1a952 100644
+--- a/src/tekgame.c
++++ b/src/tekgame.c
+@@ -475,6 +475,7 @@ app_main(int argc, char const * const argv[])
+ 
+      lm("initgroupfile");
+      initgroupfile("stuff.dat");
++     tekdetectshareware();
+ 
+      if (initengine()) {
+           wm_msgbox("Build Engine Initialisation Error",
+diff --git a/src/tekgun.c b/src/tekgun.c
+index f866c9d..03ba88e 100644
+--- a/src/tekgun.c
++++ b/src/tekgun.c
+@@ -67,6 +67,16 @@ int  gunbobx[10]={0,2,4,6,8,8,8,6,4,2};
+ int  gunboby[10]={0,2,4,6,8,10,8,6,4,2};
+ int  gunbob,bobtics;
+ 
++// The shareware art keeps the third gun (Shrike DBK) in different tiles;
++// these frames are the ones TEKD1.EXE uses.
++void
++sharewareguns(void)
++{
++     guntype[2].pic=1290;
++     guntype[2].firepic=1297;
++     guntype[2].endfirepic=1298;
++}
++
+ short
+ maxdamage[NUMWEAPONS]={ 10, 100, 500, 500, 20, 500, 500, 1000 };
+ short
+diff --git a/src/tekmsc.c b/src/tekmsc.c
+index 98acb0d..4fc6d72 100644
+--- a/src/tekmsc.c
++++ b/src/tekmsc.c
+@@ -9,6 +9,7 @@
+ #include "pragmas.h"
+ #include "mmulti.h"
+ #include "baselayer.h"
++#include "cache1d.h"
+ 
+ #include "tekwar.h"
+ 
+@@ -182,6 +183,7 @@ int      civillianskilled=0;
+ char     generalplay;
+ char     novideoid;
+ char     singlemapmode;
++char     shareware=0;
+ int      newnetleader=0,oldnetleader=0;
+ int      netclock;
+ int      allsymsdeposited=0;
+@@ -2295,6 +2297,36 @@ tekargv(int argc, char const * const argv[])
+      }
+ }
+ 
++// The 1995 shareware release (TEKD1.EXE) ships a single level, city.map,
++// no Smacker videos and its own SOUNDS layout. Detect it from the data
++// present and go straight into that level.
++void
++tekdetectshareware(void)
++{
++     int  fh;
++
++     if( (fh=kopen4load("city1.map",0)) >= 0 ) {
++          kclose(fh);
++          return;
++     }
++     if( (fh=kopen4load("city.map",0)) < 0 ) {
++          return;
++     }
++     kclose(fh);
++
++     buildprintf("Shareware data detected: playing city.map\n");
++     shareware=1;
++     mapnames[8]="city.map";
++     sharewareguns();
++     generalplay=0;
++     if( !singlemapmode ) {
++          strcpy(boardfilename,"city.map");
++          singlemapmode=1;
++          nobriefflag=1;
++     }
++     mission=1;
++}
++
+ void
+ tekloadmoreoptions(void)
+ {
+@@ -2350,6 +2382,7 @@ tekendscreen()
+      if( demowon )
+          return;
+ 
++     clearview(0);
+      memset(keystatus, 0, sizeof(keystatus));
+      if( xdim == 640 ) {
+           setview(0L,0L,xdim-1,ydim-1);
+@@ -2359,7 +2392,7 @@ tekendscreen()
+           overwritesprite(0L,239L,ES1B_SVGA,0,0,0);
+           nextpage();
+           fadein(0,255,50);
+-          while( (keystatus[1] == 0) && (keystatus[57] == 0) && (keystatus[28] == 0) ) {
++          while( (keystatus[1] == 0) && (keystatus[57] == 0) && (keystatus[28] == 0) && !quitevent ) {
+               handleevents();
+           }
+           memset(keystatus, 0, sizeof(keystatus));
+@@ -2368,7 +2401,7 @@ tekendscreen()
+           loadtile(ES2B_SVGA);
+           overwritesprite(0L,239L,ES2B_SVGA,0,0,0);
+           nextpage();
+-          while( (keystatus[1] == 0) && (keystatus[57] == 0) && (keystatus[28] == 0) ) {
++          while( (keystatus[1] == 0) && (keystatus[57] == 0) && (keystatus[28] == 0) && !quitevent ) {
+               handleevents();
+           }
+      }
+@@ -2378,14 +2411,14 @@ tekendscreen()
+           overwritesprite(0L,0L,ES1_VGA,0,0,0);
+           nextpage();
+           fadein(0,255,50);
+-          while( (keystatus[1] == 0) && (keystatus[57] == 0) && (keystatus[28] == 0) ) {
++          while( (keystatus[1] == 0) && (keystatus[57] == 0) && (keystatus[28] == 0) && !quitevent ) {
+               handleevents();
+           }
+           memset(keystatus, 0, sizeof(keystatus));
+           loadtile(ES2_VGA);
+           overwritesprite(0L,0L,ES2_VGA,0,0,0);
+           nextpage();
+-          while( (keystatus[1] == 0) && (keystatus[57] == 0) && (keystatus[28] == 0) ) {
++          while( (keystatus[1] == 0) && (keystatus[57] == 0) && (keystatus[28] == 0) && !quitevent ) {
+               handleevents();
+           }
+      }
+@@ -2395,14 +2428,14 @@ tekendscreen()
+           overwritesprite(0,0,ES1_VGA,0,0x02,0);
+           nextpage();
+           fadein(0,255,50);
+-          while( (keystatus[1] == 0) && (keystatus[57] == 0) && (keystatus[28] == 0) ) {
++          while( (keystatus[1] == 0) && (keystatus[57] == 0) && (keystatus[28] == 0) && !quitevent ) {
+               handleevents();
+           }
+           memset(keystatus, 0, sizeof(keystatus));
+           loadtile(ES2_VGA);
+           overwritesprite(0,0,ES2_VGA,0,0x02,0);
+           nextpage();
+-          while( (keystatus[1] == 0) && (keystatus[57] == 0) && (keystatus[28] == 0) ) {
++          while( (keystatus[1] == 0) && (keystatus[57] == 0) && (keystatus[28] == 0) && !quitevent ) {
+               handleevents();
+           }
+      }
+@@ -2430,6 +2463,9 @@ choosemission()
+           }
+           else {
+                newgame(boardfilename);
++               if( shareware ) {
++                    startmusic(mission);
++               }
+                return(1);
+           }
+      }
+@@ -2899,6 +2935,10 @@ teknetmenu()
+ void
+ copyrightscreen()
+ {
++     if( shareware ) {
++          tekendscreen();
++          return;
++     }
+      clearview(0);
+      smkopenmenu("smkgm.smk");
+      smkmenuframe(81);
+diff --git a/src/teksnd.c b/src/teksnd.c
+index 013447d..310f676 100644
+--- a/src/teksnd.c
++++ b/src/teksnd.c
+@@ -36,7 +36,54 @@ struct    soundtype {
+      short     type;
+ };
+ 
+-static struct    soundbuffertype    sbuf[TOTALSOUNDS];
++// Slots past TOTALSOUNDS hold the shareware SOUNDS entries by their own
++// numbers, for the map sound effects in the shareware city.map.
++static struct    soundbuffertype    sbuf[TOTALSOUNDS+SW_TOTALSOUNDS];
++
++// The shareware SOUNDS file (TEKD1.EXE) has 143 entries in a different
++// order. Retail sound number -> shareware entry, worked out from TEKD1.EXE's
++// playsound() calls; -1 = not in the shareware data (stays silent).
++static short swsoundmap[TOTALSOUNDS];
++
++static void
++setupswsoundmap(void)
++{
++     static const short pairs[][2] = {
++          { S_STATUS1, 3 }, { S_STATUS2, 4 }, { S_HEALTHMONITOR, 5 },
++          { S_REARMONITOR, 8 }, { S_MENUSOUND1, 6 }, { S_MENUSOUND2, 7 },
++          { S_BEEP, 9 }, { S_BOOP, 10 },
++          { S_SIDEDOOR1, 14 }, { S_SIDEDOOR2, 15 },
++          { S_BAYDOOR_OPEN, 20 }, { S_BAYDOOR_CLOSE, 22 }, { S_BAYDOORLOOP, 52 },
++          { S_UPDOWNDR2_OP, 21 }, { S_UPDOWNDR2_CL, 23 }, { S_DOORKLUNK, 26 },
++          { S_TRUCKLOOP, 47 }, { S_TRUCKSTOP, 51 },
++          { S_RIC1, 24 }, { S_RIC2, 25 },
++          { S_WEAPON1, 27 }, { S_WEAPON2, 28 }, { S_WEAPON3, 29 },
++          { S_ENEMYGUN1, 30 }, { S_ENEMYGUN2, 31 }, { S_ENEMYGUN3, 32 }, { S_ENEMYGUN4, 33 },
++          { S_WITCH, 34 }, { S_PLATFORMSTART, 35 }, { S_PLATFORMSTOP, 36 },
++          { S_PLATFORMLOOP, 37 }, { S_FORCEFIELD2, 39 }, { S_AUTOGUN, 40 },
++          { S_AUTOGUNEXPLODE, 41 }, { S_BUSHIT, 42 }, { S_KEYCARDBLIP, 44 },
++          { S_PICKUP_BONUS, 45 },
++          { S_JUMP, 13 },     // retail plays it when a swinging door stops
++          { S_FLUSH, 141 },
++     };
++     int  i;
++
++     for( i=0; i<TOTALSOUNDS; i++ ) {
++          swsoundmap[i]=-1;
++     }
++     for( i=0; i<(int)(sizeof(pairs)/sizeof(pairs[0])); i++ ) {
++          swsoundmap[pairs[i][0]]=pairs[i][1];
++     }
++     for( i=S_GLASSBREAK1; i<=S_GORE3; i++ ) {     // glass, explosions, gore
++          swsoundmap[i]=i+20;
++     }
++     for( i=S_PAIN1; i<=S_GIRLDIE6; i++ ) {        // pain, screams, deaths
++          swsoundmap[i]=i-70;
++     }
++     for( i=S_MALE_COMEONYOU; i<=S_DIM_TEKRULES; i++ ) {   // speech
++          swsoundmap[i]=i-76;
++     }
++}
+ static struct    soundtype     dsound[MAXSOUNDS];
+ 
+ #define NULL_HANDLE (-1)
+@@ -79,10 +126,27 @@ setupdigi(void)
+      }
+ 
+      memset(&sbuf, 0, sizeof(sbuf));
+-     for( i=0; i<TOTALSOUNDS; i++ ) {
+-          sbuf[i].offset=(digilist[i*3]*4096L);
++     if( shareware ) {
++          setupswsoundmap();
++     }
++     for( i=0; i<TOTALSOUNDS+SW_TOTALSOUNDS; i++ ) {
++          int  j=i;
++
++          if( i >= TOTALSOUNDS ) {
++               if( !shareware ) {
++                    break;
++               }
++               j=i-TOTALSOUNDS;
++          }
++          else if( shareware ) {
++               j=swsoundmap[i];
++               if( j < 0 ) {
++                    continue;
++               }
++          }
++          sbuf[i].offset=(digilist[j*3]*4096L);
+           sbuf[i].cache_ptr=0L;
+-          sbuf[i].cache_length=digilist[i*3+1];
++          sbuf[i].cache_length=digilist[j*3+1];
+           sbuf[i].cache_lock=0x00;
+      }
+      for( i=0; i<MAXSOUNDS; i++ ) {
+@@ -226,8 +290,11 @@ playsound(int sn, int sndx, int sndy, int loop, short type)
+      int       i,nr=0;
+      int      dist=0L,pan=0L,dx,dy;
+ 
+-     if( (toggles[TOGGLE_SOUND] == 0) || !fxstarted || (sn < 0) || (sn >= TOTALSOUNDS) )
++     if( (toggles[TOGGLE_SOUND] == 0) || !fxstarted || (sn < 0) || (sn >= TOTALSOUNDS+SW_TOTALSOUNDS) )
+           return(-1);
++     if( sbuf[sn].cache_length <= 0 ) {
++          return(-1);
++     }
+ 
+      if( type&(ST_UNIQUE|ST_AMBUPDATE|ST_TOGGLE) ) {
+           for( i=0; i<MAXSOUNDS; i++ ) {
+diff --git a/src/tekspr.c b/src/tekspr.c
+index 1028bc3..08c31fa 100644
+--- a/src/tekspr.c
++++ b/src/tekspr.c
+@@ -526,6 +526,11 @@ checktouchsprite(short snum, short sectnum)
+                          dosound++;
+                     }
+                     break;
++               case GUN4ONGROUND:  // the shareware level's only gun pickup
++                    if( !shareware ) {
++                         break;
++                    }
++                    // fall through
+                case 3094:
+                     if( ((weapons[snum])&flags32[GUN3FLAG]) == 0 ) {
+                          weapons[snum]|=flags32[GUN3FLAG];
+diff --git a/src/tektag.c b/src/tektag.c
+index 63534d7..e746815 100644
+--- a/src/tektag.c
++++ b/src/tektag.c
+@@ -992,7 +992,11 @@ tekpreptags()
+                     mapsndfxptr[totalmapsndfx]->sector=sprite[i].sectnum;
+                     mapsndfxptr[totalmapsndfx]->snum=sprite[i].lotag;
+                     mapsndfxptr[totalmapsndfx]->id=-1;
+-                    if( mapsndfxptr[totalmapsndfx]->snum > TOTALSOUNDS ) {
++                    if( shareware && sprite[i].lotag >= 0 && sprite[i].lotag < SW_TOTALSOUNDS ) {
++                         // shareware maps name SOUNDS entries directly
++                         mapsndfxptr[totalmapsndfx]->snum=TOTALSOUNDS+sprite[i].lotag;
++                    }
++                    else if( mapsndfxptr[totalmapsndfx]->snum > TOTALSOUNDS ) {
+                          mapsndfxptr[totalmapsndfx]->snum=(TOTALSOUNDS-1);
+                     }
+                     mapsndfxptr[totalmapsndfx]->loops=sprite[i].hitag-1;
+@@ -2519,7 +2523,7 @@ movevehicles(int v)
+           switch( v ) {
+           //jsa vehicles
+           case 0:
+-               if( !(Bstrcasecmp(boardfilename,"CITY1.MAP")) || !(Bstrcasecmp(boardfilename,"WARE2.MAP")))
++               if( !(Bstrcasecmp(boardfilename,mapnames[8])) || !(Bstrcasecmp(boardfilename,"WARE2.MAP")))
+                     playsound(S_TRUCKSTOP,vptr->pivotx,vptr->pivoty,0,ST_AMBUPDATE);
+                break;
+           default:
+diff --git a/src/tekwar.h b/src/tekwar.h
+index 22df6a9..e7dd71e 100644
+--- a/src/tekwar.h
++++ b/src/tekwar.h
+@@ -328,6 +328,7 @@ extern    int      flags32[];
+ 
+ #define   MAXSOUNDS                     16
+ #define   TOTALSOUNDS                   208
++#define   SW_TOTALSOUNDS                143   // entries in the shareware SOUNDS file
+ 
+ #define   S_WATERFALL                   0
+ #define   S_ALARM                       1
+@@ -694,6 +695,7 @@ extern int       nostalkflag;
+ extern int       nostrollflag;
+ extern char      rearviewdraw;
+ extern char      singlemapmode;
++extern char      shareware;
+ 
+ int accessiblemap(int mn);
+ void bonusflash();
+@@ -724,6 +726,9 @@ void teksavemissioninfo(int fil);
+ void setup3dscreen();
+ void showmessage(char *fmt,...);
+ void tekargv(int argc,char const * const argv[]);
++void tekdetectshareware(void);
++void tekendscreen(void);
++void sharewareguns(void);
+ void tekgamestarted(void);
+ void tekloadmissioninfo(int fil);
+ void tekloadmoreoptions(void);

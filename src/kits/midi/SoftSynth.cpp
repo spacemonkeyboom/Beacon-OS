@@ -22,6 +22,7 @@
 #include <Path.h>
 #include <PathFinder.h>
 
+#include <pthread.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -32,6 +33,27 @@
 #include "SoftSynth.h"
 
 using namespace BPrivate;
+
+/*
+ * Beacon: fluidlite has no locking of its own. BSoftSynth used to call it
+ * from the caller's thread (NoteOn and friends) while the BSoundPlayer thread
+ * rendered with fluid_synth_write_float(); a voice that was freed or stolen
+ * meanwhile (all sound off, voice stealing) left the renderer with a NULL
+ * sample and crashed it (fluid_dsp_float_interpolate_4th_order). Every call
+ * into fSynth now holds sSynthLock; the render callback holds it only for the
+ * write. The lock is file-static, so the class layout does not change.
+ * It is never held while the sound player starts or stops: Stop() waits for
+ * the render callback, which takes the lock.
+ */
+static pthread_mutex_t sSynthLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t sInitLock = PTHREAD_MUTEX_INITIALIZER;
+
+namespace {
+struct SynthLocker {
+	SynthLocker() { pthread_mutex_lock(&sSynthLock); }
+	~SynthLocker() { pthread_mutex_unlock(&sSynthLock); }
+};
+}
 
 struct ReverbSettings {
 	double room, damp, width, level;
@@ -82,8 +104,13 @@ BSoftSynth::~BSoftSynth()
 bool 
 BSoftSynth::InitCheck()
 {
-	if (!fSynth)
-		_Init();
+	if (!fSynth) {
+		// Beacon: only one thread sets the synth up
+		pthread_mutex_lock(&sInitLock);
+		if (!fSynth)
+			_Init();
+		pthread_mutex_unlock(&sInitLock);
+	}
 	return fInitCheck;
 }
 
@@ -224,6 +251,7 @@ BSoftSynth::SetVolume(double volume)
 {
 	if (InitCheck())
 		if (volume >= 0.0) {
+			SynthLocker locker;
 			fluid_synth_set_gain(fSynth, volume);
 		}
 }
@@ -232,6 +260,9 @@ BSoftSynth::SetVolume(double volume)
 double 
 BSoftSynth::Volume(void) const
 {
+	if (!fSynth)
+		return 0.0;
+	SynthLocker locker;
 	return fluid_synth_get_gain(fSynth);
 }
 
@@ -275,7 +306,10 @@ status_t
 BSoftSynth::EnableReverb(bool enabled)
 {
 	fReverbEnabled = enabled;
-	fluid_synth_set_reverb_on(fSynth, enabled);
+	if (fSynth) {
+		SynthLocker locker;
+		fluid_synth_set_reverb_on(fSynth, enabled);
+	}
 	return B_OK;
 }
 
@@ -297,6 +331,7 @@ BSoftSynth::SetReverb(reverb_mode mode)
 	if (fSynth) {
 		// We access the table using "mode - 1" because B_REVERB_NONE == 1
 		ReverbSettings *rvb = &gReverbSettings[mode - 1];
+		SynthLocker locker;
 		fluid_synth_set_reverb(fSynth, rvb->room, rvb->damp, rvb->width,
 				rvb->level);
 	}
@@ -369,6 +404,7 @@ BSoftSynth::NoteOff(
 {
 	if (InitCheck()) {
 		snooze_until(MAKE_BIGTIME(time), B_SYSTEM_TIMEBASE);
+		SynthLocker locker;
 		fluid_synth_noteoff(fSynth, channel - 1, note);	// velocity isn't used in FS
 	}
 }
@@ -380,6 +416,7 @@ BSoftSynth::NoteOn(
 {
 	if (InitCheck()) {
 		snooze_until(MAKE_BIGTIME(time), B_SYSTEM_TIMEBASE);
+		SynthLocker locker;
 		fluid_synth_noteon(fSynth, channel - 1, note, velocity);
 	}
 }
@@ -402,6 +439,7 @@ BSoftSynth::ControlChange(
 {
 	if (InitCheck()) {
 		snooze_until(MAKE_BIGTIME(time), B_SYSTEM_TIMEBASE);
+		SynthLocker locker;
 		fluid_synth_cc(fSynth, channel - 1, controlNumber, controlValue);
 	}
 }
@@ -413,6 +451,7 @@ BSoftSynth::ProgramChange(
 {
 	if (InitCheck()) {
 		snooze_until(MAKE_BIGTIME(time), B_SYSTEM_TIMEBASE);
+		SynthLocker locker;
 		fluid_synth_program_change(fSynth, channel - 1, programNumber);
 	}
 }
@@ -434,6 +473,7 @@ BSoftSynth::PitchBend(uchar channel, uchar lsb, uchar msb, uint32 time)
 	if (InitCheck()) {
 		snooze_until(MAKE_BIGTIME(time), B_SYSTEM_TIMEBASE);
 		// fluid_synth only accepts an int
+		SynthLocker locker;
 		fluid_synth_pitch_bend(fSynth, channel - 1,
 			((uint32)(msb & 0x7f) << 7) | (lsb & 0x7f));
 	}
@@ -488,6 +528,7 @@ BSoftSynth::AllNotesOff(bool justChannel, uint32 time)
 		snooze_until(MAKE_BIGTIME(time), B_SYSTEM_TIMEBASE);
 
 		// from BMidi::AllNotesOff
+		SynthLocker locker;
 		for (uchar channel = 1; channel <= 16; ++channel) {
 			fluid_synth_cc(fSynth, channel - 1, B_ALL_NOTES_OFF, 0);
 	
@@ -554,6 +595,8 @@ BSoftSynth::_Done()
 		fSoundPlayer = NULL;
 	}
 	if (fSynth) {
+		// the sound player is stopped; other threads may still be in a call
+		SynthLocker locker;
 		delete_fluid_synth(fSynth);
 		fSynth = NULL;
 	}
@@ -577,6 +620,7 @@ BSoftSynth::PlayBuffer(void* cookie, void* data, size_t size,
 	}
 
 	// we use float samples
+	SynthLocker locker;
 	if (synth->fSynth) {
 		fluid_synth_write_float(
 			synth->fSynth, size / sizeof(float) / format.channel_count,

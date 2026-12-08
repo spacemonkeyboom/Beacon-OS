@@ -184,10 +184,13 @@ pthread_create(pthread_t* _thread, const pthread_attr_t* attr,
 	if (thread == NULL)
 		return EAGAIN;
 
+	// Beacon (2026-12-07): the thread is named after the image without
+	// waiting for the runtime loader's lock (see mmap() in mman.cpp: a
+	// caller holding its own lock could deadlock against dlopen()).
 	char threadName[B_OS_NAME_LENGTH];
-	char* imageName;
-	status_t status = __gRuntimeLoader->get_nearest_symbol_at_address(
-		(void*)startRoutine, NULL, NULL, &imageName, NULL, NULL, NULL, NULL);
+	char imageName[B_OS_NAME_LENGTH];
+	status_t status = __gRuntimeLoader->get_image_name_at_address_nonblocking(
+		(void*)startRoutine, imageName, sizeof(imageName));
 	if (status == B_OK)
 		snprintf(threadName, sizeof(threadName), "%s pthread", imageName);
 	else

@@ -1,0 +1,16 @@
+/*
+ * FFmpegImageTranslator.rdef
+ * Copyright 2026, The Beacon Project. MIT License.
+ */
+
+resource app_signature "application/x-vnd.Beacon-FFmpegImageTranslator";
+
+resource app_version {
+	major  = 1,
+	middle = 0,
+	minor  = 0,
+	variety = B_APPV_FINAL,
+	internal = 0,
+	short_info = "1.0.0",
+	long_info = "Beacon FFmpegImageTranslator."
+};

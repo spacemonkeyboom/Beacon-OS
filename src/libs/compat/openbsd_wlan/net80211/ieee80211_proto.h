@@ -64,6 +64,10 @@ struct ieee80211_node;
 struct ieee80211_rxinfo;
 struct ieee80211_rsnparams;
 extern	void ieee80211_rtm_80211info_task(void *);
+#ifdef __HAIKU__
+extern	void ieee80211_haiku_scan_done_task(void *);
+extern	void ieee80211_haiku_scan_done(struct ieee80211com *);
+#endif
 extern	void ieee80211_set_link_state(struct ieee80211com *, int);
 extern	u_int ieee80211_get_hdrlen(const struct ieee80211_frame *);
 extern	int ieee80211_classify(struct ieee80211com *, struct mbuf *);

@@ -51,6 +51,12 @@ if $(BEACON_WAVE511_FIRMWARE_DIR) && $(TARGET_ARCH) = riscv64 {
 		: nameFromMetaInfo ;
 }
 
+# Beacon: the PowerVR firmware package (see build/jam/packages/PowervrFirmware)
+if $(BEACON_POWERVR_FIRMWARE_DIR) && $(TARGET_ARCH) = riscv64 {
+	AddPackageFilesToHaikuImage system packages : powervr_firmware.hpkg
+		: nameFromMetaInfo ;
+}
+
 # Beacon: Webscape Netfarer (Firefox-based browser) as a prebuilt package from
 # github.com/spacemonkeyboom/Webscape-Netfarer releases. Set
 # BEACON_NETFARER_HPKG_DIR to the folder holding netfarer-<ver>-riscv64.hpkg and
@@ -60,6 +66,52 @@ if $(BEACON_NETFARER_HPKG_DIR) && $(BEACON_NETFARER_HPKG)
 	local netfarerPackage = <beacon-netfarer>$(BEACON_NETFARER_HPKG) ;
 	SEARCH on $(netfarerPackage) = $(BEACON_NETFARER_HPKG_DIR) ;
 	AddFilesToHaikuImage system packages : $(netfarerPackage) ;
+}
+
+# Beacon 0.7 media: FFmpeg 4.3 as built by Beacon (same name, sonames and
+# provides as HaikuPorts ffmpeg-4.3-2, plus Wave511 hardware decoding and AV1
+# through dav1d, no OpenSSL; docs/beacon/MEDIA-0.7-AUDIT.md). It serves the
+# ffmpeg media add-on and FFmpegImageTranslator. Set BEACON_FFMPEG_HPKG_DIR to
+# the folder holding ffmpeg-4.3-4-riscv64.hpkg. dav1d is the unmodified
+# HaikuPorts package in data/beacon/packages.
+if $(BEACON_FFMPEG_HPKG_DIR) && $(TARGET_ARCH) = riscv64 {
+	local ffmpegPackage = <beacon-ffmpeg>ffmpeg-4.3-4-riscv64.hpkg ;
+	SEARCH on $(ffmpegPackage) = $(BEACON_FFMPEG_HPKG_DIR) ;
+	local dav1dPackage = <beacon-pkg>dav1d-1.5.4-2-riscv64.hpkg ;
+	SEARCH on $(dav1dPackage) = [ FDirName $(HAIKU_TOP) data beacon packages ] ;
+	AddFilesToHaikuImage system packages : $(ffmpegPackage) $(dav1dPackage) ;
+}
+
+# Beacon 0.7: Vulkan and GL through Zink on the JH7110 PowerVR GPU (Mesa pvr,
+# Khronos loader, libglvnd; docs/beacon/POWERVR.md). Set BEACON_VULKAN_HPKG_DIR
+# to the folder holding the packages and BEACON_VULKAN_HPKGS to their file names.
+if $(BEACON_VULKAN_HPKG_DIR) && $(BEACON_VULKAN_HPKGS) && $(TARGET_ARCH) = riscv64 {
+	local vulkanPackages ;
+	local vulkanHpkg ;
+	for vulkanHpkg in $(BEACON_VULKAN_HPKGS) {
+		if $(vulkanHpkg) {
+			vulkanPackages += <beacon-vulkan>$(vulkanHpkg) ;
+		}
+	}
+	SEARCH on $(vulkanPackages) = $(BEACON_VULKAN_HPKG_DIR) ;
+	AddFilesToHaikuImage system packages : $(vulkanPackages) ;
+}
+
+# Beacon 0.7: games showing the GPU (Doom, Duke Nukem 3D shareware, Emilia
+# Pinball, OpenTTD) and their libraries (SDL2 stack, OpenAL, GLU, GLEW, plus
+# unmodified HaikuPorts runtime packages); docs/beacon/GAMES.md. Set
+# BEACON_GAMES_HPKG_DIR to the folder holding the packages (games/pkg_v1) and
+# BEACON_GAMES_HPKGS to their file names (IMAGE_PACKAGES.txt there).
+if $(BEACON_GAMES_HPKG_DIR) && $(BEACON_GAMES_HPKGS) && $(TARGET_ARCH) = riscv64 {
+	local gamesPackages ;
+	local gamesHpkg ;
+	for gamesHpkg in $(BEACON_GAMES_HPKGS) {
+		if $(gamesHpkg) {
+			gamesPackages += <beacon-games>$(gamesHpkg) ;
+		}
+	}
+	SEARCH on $(gamesPackages) = $(BEACON_GAMES_HPKG_DIR) ;
+	AddFilesToHaikuImage system packages : $(gamesPackages) ;
 }
 
 # import what is shared by all images

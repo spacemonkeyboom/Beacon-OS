@@ -10,6 +10,12 @@ SubDir HAIKU_TOP src system kernel ;
 	SubDirC++Flags $(defines) ;
 }
 
+# Beacon (2026-12-07): diagnostic kernels only (see vm/Jamfile); team.cpp
+# logs each team's name when its address space is freed.
+if $(BEACON_WIREDIAG) = 1 {
+	SubDirC++Flags -DBEACON_WIREDIAG ;
+}
+
 SEARCH_SOURCE += [ FDirName $(SUBDIR) events ] ;
 SEARCH_SOURCE += [ FDirName $(SUBDIR) locks ] ;
 SEARCH_SOURCE += [ FDirName $(SUBDIR) scheduler ] ;

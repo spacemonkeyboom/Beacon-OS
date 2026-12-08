@@ -3,6 +3,8 @@ SubDir HAIKU_TOP src add-ons kernel generic ;
 SubInclude HAIKU_TOP src add-ons kernel generic ata_adapter ;
 SubInclude HAIKU_TOP src add-ons kernel generic bios ;
 SubInclude HAIKU_TOP src add-ons kernel generic dpc ;
+# Beacon: StarFive JH7110 clocks and resets (from RenkuOS, MIT)
+SubInclude HAIKU_TOP src add-ons kernel generic jh7110_clock_reset ;
 SubInclude HAIKU_TOP src add-ons kernel generic scsi_periph ;
 SubInclude HAIKU_TOP src add-ons kernel generic smbios ;
 SubInclude HAIKU_TOP src add-ons kernel generic tty ;

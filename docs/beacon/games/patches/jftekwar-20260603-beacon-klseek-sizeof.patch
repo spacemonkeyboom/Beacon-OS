@@ -1,0 +1,20 @@
+--- a/src/teksnd.c
++++ b/src/teksnd.c
+@@ -72,7 +72,7 @@
+           crashgame("setupdigi: cant open sounds");
+      }
+      memset(digilist, 0, sizeof(digilist));
+-     klseek(fhsounds, -sizeof(digilist), SEEK_END);
++     klseek(fhsounds, -(int)sizeof(digilist), SEEK_END);
+      i = kread(fhsounds, digilist, sizeof(digilist));
+      if( i != sizeof(digilist) ) {
+           crashgame("setupdigi: bad read of digilist");
+@@ -106,7 +106,7 @@
+           crashgame("setupmidi: cant open songs");
+      }
+      memset(songlist, 0, sizeof(songlist));
+-     klseek(fhsongs, -sizeof(songlist), SEEK_END);
++     klseek(fhsongs, -(int)sizeof(songlist), SEEK_END);
+      i = kread(fhsongs, songlist, sizeof(songlist));
+      if( i != sizeof(songlist) ) {
+           crashgame("setupmidi: bad read of songlist");

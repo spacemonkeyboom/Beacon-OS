@@ -1,0 +1,466 @@
+--- a/jfaudiolib/Makefile
++++ b/jfaudiolib/Makefile
+@@ -54,12 +54,16 @@
+   JFAUDIOLIB_CPPFLAGS+= -DHAVE_FLUIDSYNTH $(shell $(PKGCONFIG) --cflags fluidsynth)
+   SOURCES+= src/driver_fluidsynth.c
+  endif
++ ifeq (1,$(JFAUDIOLIB_HAVE_HAIKUMIDI))
++  JFAUDIOLIB_CPPFLAGS+= -DHAVE_HAIKUMIDI
++  CXXSOURCES+= src/driver_haikumidi.cpp
++ endif
+  ifeq (1,$(JFAUDIOLIB_HAVE_VORBIS))
+   JFAUDIOLIB_CPPFLAGS+= -DHAVE_VORBIS $(shell $(PKGCONFIG) --cflags vorbisfile)
+  endif
+ endif
+ 
+-OBJECTS=$(SOURCES:%.c=%.o)
++OBJECTS=$(SOURCES:%.c=%.o) $(CXXSOURCES:%.cpp=%.o)
+ 
+ .PHONY: all
+ all: $(JFAUDIOLIB) test
+@@ -72,6 +76,9 @@
+ %.o: %.c
+ 	$(CC) -c $(JFAUDIOLIB_CPPFLAGS) $(CPPFLAGS) $(CFLAGS) $(JFAUDIOLIB_CFLAGS) $< -o $@
+ 
++%.o: %.cpp
++	$(CXX) -c $(JFAUDIOLIB_CPPFLAGS) $(CPPFLAGS) $(CFLAGS) -fno-exceptions -fno-rtti $< -o $@
++
+ test: src/test.o $(JFAUDIOLIB);
+ 	$(CC) $(JFAUDIOLIB_CPPFLAGS) $(CPPFLAGS) $(CFLAGS) $^ -o $@ $(LDFLAGS) $(JFAUDIOLIB_LDFLAGS) -lm
+ 
+--- a/jfaudiolib/Makefile.shared
++++ b/jfaudiolib/Makefile.shared
+@@ -1,5 +1,6 @@
+ JFAUDIOLIB_HAVE_SDL=0
+ JFAUDIOLIB_HAVE_ALSA=0
++JFAUDIOLIB_HAVE_HAIKUMIDI=0
+ JFAUDIOLIB_HAVE_FLUIDSYNTH=0
+ JFAUDIOLIB_HAVE_VORBIS=0
+ JFAUDIOLIB_HAVE_XAUDIO2=0
+@@ -40,6 +41,11 @@
+  endif
+ endif
+ 
++ifeq (-haiku,$(findstring -haiku,$(TARGETMACHINE)))
++ JFAUDIOLIB_HAVE_HAIKUMIDI=1
++ JFAUDIOLIB_LDFLAGS+= -lmidi -lbe
++endif
++
+ ifeq (-darwin,$(findstring -darwin,$(TARGETMACHINE)))
+  JFAUDIOLIB_LDFLAGS+= -framework AudioUnit -framework AudioToolbox
+ endif
+--- a/jfaudiolib/include/sndcards.h
++++ b/jfaudiolib/include/sndcards.h
+@@ -1,50 +1,51 @@
+-/*
+-Copyright (C) 1994-1995 Apogee Software, Ltd.
+-
+-This program is free software; you can redistribute it and/or
+-modify it under the terms of the GNU General Public License
+-as published by the Free Software Foundation; either version 2
+-of the License, or (at your option) any later version.
+-
+-This program is distributed in the hope that it will be useful,
+-but WITHOUT ANY WARRANTY; without even the implied warranty of
+-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+-
+-See the GNU General Public License for more details.
+-
+-You should have received a copy of the GNU General Public License
+-along with this program; if not, write to the Free Software
+-Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+-
+-*/
+-/**********************************************************************
+-   module: SNDCARDS.H
+-
+-   author: James R. Dose
+-   date:   March 31, 1994
+-
+-   Contains enumerated type definitions for sound cards.
+-
+-   (c) Copyright 1994 James R. Dose.  All Rights Reserved.
+-**********************************************************************/
+-
+-#ifndef __SNDCARDS_H
+-#define __SNDCARDS_H
+-
+-#define ASS_VERSION_STRING "JonoF 20210502"
+-
+-typedef enum
+-   {
+-   ASS_NoSound,
+-   ASS_CoreAudio,
+-   ASS_XAudio2,
+-   ASS_DirectSound,
+-   ASS_WinMM,
+-   ASS_FluidSynth,
+-   ASS_ALSA,
+-   ASS_SDL,
+-   ASS_NumSoundCards,
+-   ASS_AutoDetect = -2
+-   } soundcardnames;
+-
+-#endif
++/*
++Copyright (C) 1994-1995 Apogee Software, Ltd.
++
++This program is free software; you can redistribute it and/or
++modify it under the terms of the GNU General Public License
++as published by the Free Software Foundation; either version 2
++of the License, or (at your option) any later version.
++
++This program is distributed in the hope that it will be useful,
++but WITHOUT ANY WARRANTY; without even the implied warranty of
++MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++
++See the GNU General Public License for more details.
++
++You should have received a copy of the GNU General Public License
++along with this program; if not, write to the Free Software
++Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
++
++*/
++/**********************************************************************
++   module: SNDCARDS.H
++
++   author: James R. Dose
++   date:   March 31, 1994
++
++   Contains enumerated type definitions for sound cards.
++
++   (c) Copyright 1994 James R. Dose.  All Rights Reserved.
++**********************************************************************/
++
++#ifndef __SNDCARDS_H
++#define __SNDCARDS_H
++
++#define ASS_VERSION_STRING "JonoF 20210502"
++
++typedef enum
++   {
++   ASS_NoSound,
++   ASS_CoreAudio,
++   ASS_XAudio2,
++   ASS_DirectSound,
++   ASS_WinMM,
++   ASS_FluidSynth,
++   ASS_ALSA,
++   ASS_HaikuMidi,
++   ASS_SDL,
++   ASS_NumSoundCards,
++   ASS_AutoDetect = -2
++   } soundcardnames;
++
++#endif
+--- a/jfaudiolib/src/drivers.c
++++ b/jfaudiolib/src/drivers.c
+@@ -53,6 +53,10 @@
+ # include "driver_alsa.h"
+ #endif
+ 
++#ifdef HAVE_HAIKUMIDI
++# include "driver_haikumidi.h"
++#endif
++
+ int ASS_PCMSoundDriver = -1;
+ int ASS_CDSoundDriver = -1;
+ int ASS_MIDISoundDriver = -1;
+@@ -252,6 +256,28 @@
+     #else
+         UNSUPPORTED_COMPLETELY,
+     #endif
++    },
++
++    // Haiku Midi Kit synthesiser
++    {
++        "Haiku MIDI",
++    #ifdef HAVE_HAIKUMIDI
++        HaikuMidiDrv_GetError,
++        HaikuMidiDrv_ErrorString,
++
++        UNSUPPORTED_PCM,
++        UNSUPPORTED_CD,
++
++        HaikuMidiDrv_MIDI_Init,
++        HaikuMidiDrv_MIDI_Shutdown,
++        HaikuMidiDrv_MIDI_StartPlayback,
++        HaikuMidiDrv_MIDI_HaltPlayback,
++        HaikuMidiDrv_MIDI_SetTempo,
++        HaikuMidiDrv_MIDI_Lock,
++        HaikuMidiDrv_MIDI_Unlock,
++    #else
++        UNSUPPORTED_COMPLETELY,
++    #endif
+     },
+ 
+     // Simple DirectMedia Layer
+--- a/jfaudiolib/src/driver_haikumidi.h
++++ b/jfaudiolib/src/driver_haikumidi.h
+@@ -0,0 +1,33 @@
++/*
++ Copyright (C) 2026 Beacon contributors
++
++ This program is free software; you can redistribute it and/or
++ modify it under the terms of the GNU General Public License
++ as published by the Free Software Foundation; either version 2
++ of the License, or (at your option) any later version.
++
++ This program is distributed in the hope that it will be useful,
++ but WITHOUT ANY WARRANTY; without even the implied warranty of
++ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++
++ See the GNU General Public License for more details.
++ */
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++int HaikuMidiDrv_GetError(void);
++const char *HaikuMidiDrv_ErrorString( int ErrorNumber );
++
++int  HaikuMidiDrv_MIDI_Init(midifuncs *, const char *);
++void HaikuMidiDrv_MIDI_Shutdown(void);
++int  HaikuMidiDrv_MIDI_StartPlayback(void (*service)(void));
++void HaikuMidiDrv_MIDI_HaltPlayback(void);
++void HaikuMidiDrv_MIDI_SetTempo(int tempo, int division);
++void HaikuMidiDrv_MIDI_Lock(void);
++void HaikuMidiDrv_MIDI_Unlock(void);
++
++#ifdef __cplusplus
++}
++#endif
+--- a/jfaudiolib/src/driver_haikumidi.cpp
++++ b/jfaudiolib/src/driver_haikumidi.cpp
+@@ -0,0 +1,230 @@
++/*
++ Copyright (C) 2026 Beacon contributors
++
++ This program is free software; you can redistribute it and/or
++ modify it under the terms of the GNU General Public License
++ as published by the Free Software Foundation; either version 2
++ of the License, or (at your option) any later version.
++
++ This program is distributed in the hope that it will be useful,
++ but WITHOUT ANY WARRANTY; without even the implied warranty of
++ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++
++ See the GNU General Public License for more details.
++ */
++
++/**
++ * Haiku MIDI output through the Midi Kit software synthesiser (BMidiSynth,
++ * libmidi's built-in FluidSynth with the soundfont in data/synth).
++ * Events are sent at once; a thread runs the sequencer service routine at
++ * the song's tick rate.
++ */
++#include <MidiSynth.h>
++#include <OS.h>
++#include <pthread.h>
++#include <string.h>
++
++extern "C" {
++#include "midifuncs.h"
++#include "driver_haikumidi.h"
++}
++
++enum {
++	HMidiErr_Warning = -2,
++	HMidiErr_Error   = -1,
++	HMidiErr_Ok      = 0,
++	HMidiErr_Uninitialised,
++	HMidiErr_Synth,
++	HMidiErr_PlayThread
++};
++
++static int ErrorCode = HMidiErr_Ok;
++static BMidiSynth *synth = NULL;
++static pthread_mutex_t mutex;
++static bool mutexReady = false;
++static pthread_t thread;
++static bool threadRunning = false;
++static volatile bool threadQuit = false;
++static void (*threadService)(void) = NULL;
++static volatile bigtime_t tickLength = 1000000 / 192;	// microseconds per tick
++
++extern "C" int HaikuMidiDrv_GetError(void)
++{
++	return ErrorCode;
++}
++
++extern "C" const char *HaikuMidiDrv_ErrorString(int ErrorNumber)
++{
++	switch (ErrorNumber) {
++		case HMidiErr_Warning:
++		case HMidiErr_Error:
++			return HaikuMidiDrv_ErrorString(ErrorCode);
++		case HMidiErr_Ok:
++			return "Haiku MIDI ok.";
++		case HMidiErr_Uninitialised:
++			return "Haiku MIDI uninitialised.";
++		case HMidiErr_Synth:
++			return "Could not start the Midi Kit synthesiser.";
++		case HMidiErr_PlayThread:
++			return "Failed creating playback thread.";
++		default:
++			return "Unknown Haiku MIDI error.";
++	}
++}
++
++// jfaudiolib channels are 0-based, the Midi Kit's 1-based.
++static void Func_NoteOff(int channel, int key, int velocity)
++{
++	synth->NoteOff(channel + 1, key, velocity);
++}
++
++static void Func_NoteOn(int channel, int key, int velocity)
++{
++	synth->NoteOn(channel + 1, key, velocity);
++}
++
++static void Func_PolyAftertouch(int channel, int key, int pressure)
++{
++	synth->KeyPressure(channel + 1, key, pressure);
++}
++
++static void Func_ControlChange(int channel, int number, int value)
++{
++	synth->ControlChange(channel + 1, number, value);
++}
++
++static void Func_ProgramChange(int channel, int program)
++{
++	synth->ProgramChange(channel + 1, program);
++}
++
++static void Func_ChannelAftertouch(int channel, int pressure)
++{
++	synth->ChannelPressure(channel + 1, pressure);
++}
++
++static void Func_PitchBend(int channel, int lsb, int msb)
++{
++	synth->PitchBend(channel + 1, lsb, msb);
++}
++
++static void Func_SetVolume(int volume)
++{
++	synth->SetVolume(volume / 255.0);
++}
++
++static void *threadProc(void *)
++{
++	bigtime_t next = system_time();
++
++	while (!threadQuit) {
++		bigtime_t now = system_time();
++		int guard = 0;
++		// Catch up with every tick that is due (but not forever after a stall).
++		while (next <= now && guard++ < 256 && !threadQuit) {
++			pthread_mutex_lock(&mutex);
++			if (threadService)
++				threadService();
++			pthread_mutex_unlock(&mutex);
++			next += tickLength;
++		}
++		if (next < now)
++			next = now;
++		snooze_until(next, B_SYSTEM_TIMEBASE);
++	}
++	return NULL;
++}
++
++extern "C" int HaikuMidiDrv_MIDI_Init(midifuncs *funcs, const char *params)
++{
++	(void)params;
++	HaikuMidiDrv_MIDI_Shutdown();
++	memset(funcs, 0, sizeof(midifuncs));
++
++	if (!mutexReady) {
++		pthread_mutexattr_t attr;
++		pthread_mutexattr_init(&attr);
++		pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
++		pthread_mutex_init(&mutex, &attr);
++		pthread_mutexattr_destroy(&attr);
++		mutexReady = true;
++	}
++
++	synth = new BMidiSynth();
++	if (synth->EnableInput(true, true) != B_OK) {
++		delete synth;
++		synth = NULL;
++		ErrorCode = HMidiErr_Synth;
++		return HMidiErr_Error;
++	}
++
++	funcs->NoteOff = Func_NoteOff;
++	funcs->NoteOn = Func_NoteOn;
++	funcs->PolyAftertouch = Func_PolyAftertouch;
++	funcs->ControlChange = Func_ControlChange;
++	funcs->ProgramChange = Func_ProgramChange;
++	funcs->ChannelAftertouch = Func_ChannelAftertouch;
++	funcs->PitchBend = Func_PitchBend;
++	funcs->SetVolume = Func_SetVolume;
++
++	ErrorCode = HMidiErr_Ok;
++	return HMidiErr_Ok;
++}
++
++extern "C" void HaikuMidiDrv_MIDI_Shutdown(void)
++{
++	HaikuMidiDrv_MIDI_HaltPlayback();
++	if (synth) {
++		synth->AllNotesOff(false);
++		delete synth;
++		synth = NULL;
++	}
++}
++
++extern "C" int HaikuMidiDrv_MIDI_StartPlayback(void (*service)(void))
++{
++	HaikuMidiDrv_MIDI_HaltPlayback();
++
++	threadService = service;
++	threadQuit = false;
++	if (pthread_create(&thread, NULL, threadProc, NULL) != 0) {
++		ErrorCode = HMidiErr_PlayThread;
++		return HMidiErr_Error;
++	}
++	threadRunning = true;
++	return HMidiErr_Ok;
++}
++
++extern "C" void HaikuMidiDrv_MIDI_HaltPlayback(void)
++{
++	if (!threadRunning)
++		return;
++	threadQuit = true;
++	pthread_join(thread, NULL);
++	threadRunning = false;
++	if (synth)
++		synth->AllNotesOff(false);
++}
++
++extern "C" void HaikuMidiDrv_MIDI_SetTempo(int tempo, int division)
++{
++	// Called from the service routine too, so no locking here.
++	bigtime_t tps = (bigtime_t)tempo * division / 60;
++	if (tps < 1)
++		tps = 1;
++	tickLength = 1000000 / tps;
++	if (tickLength < 1)
++		tickLength = 1;
++}
++
++extern "C" void HaikuMidiDrv_MIDI_Lock(void)
++{
++	if (mutexReady)
++		pthread_mutex_lock(&mutex);
++}
++
++extern "C" void HaikuMidiDrv_MIDI_Unlock(void)
++{
++	if (mutexReady)
++		pthread_mutex_unlock(&mutex);
++}

@@ -1,0 +1,17 @@
+name			vulkan_loader
+version			1.4.367-100
+architecture	riscv64
+summary			"Khronos Vulkan ICD loader (riscv64 build by Beacon)"
+description		"Vulkan-Loader 1.4.367 with the HaikuPorts patches (drivers found in add-ons/vulkan/icd.d of every add-ons directory, ~/config/non-packaged included), cross-built for riscv64 by the Beacon project."
+packager		"Beacon <https://github.com/spacemonkeyboom/Beacon-OS>"
+vendor			"Beacon"
+copyrights		{ "2014-2026 The Khronos Group Inc." }
+licenses		{ "Apache v2" }
+urls			{ "https://github.com/KhronosGroup/Vulkan-Loader" "https://github.com/spacemonkeyboom/Beacon-OS" }
+provides {
+	vulkan_loader = 1.4.367
+	lib:libvulkan = 1.4.367 compat >= 1
+}
+requires {
+	haiku >= r1~beta6_hrev60441
+}

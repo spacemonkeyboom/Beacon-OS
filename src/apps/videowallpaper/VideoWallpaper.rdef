@@ -1,0 +1,18 @@
+/*
+ * VideoWallpaper.rdef
+ * Copyright 2026, The Beacon Project. MIT License.
+ */
+
+resource app_signature "application/x-vnd.Beacon-VideoWallpaper";
+
+resource app_flags B_SINGLE_LAUNCH | B_BACKGROUND_APP;
+
+resource app_version {
+	major  = 1,
+	middle = 0,
+	minor  = 0,
+	variety = B_APPV_FINAL,
+	internal = 0,
+	short_info = "1.0.0",
+	long_info = "Beacon VideoWallpaper: a video under the desktop."
+};

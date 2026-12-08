@@ -59,6 +59,11 @@ struct rld_export {
 	const void* commpage_address;
 	int abi_version;
 	int api_version;
+
+	// Beacon (2026-12-07): never waits for the loader lock (B_WOULD_BLOCK);
+	// for callers that may hold an allocator lock (mmap(), pthread_create())
+	status_t (*get_image_name_at_address_nonblocking)(void* address,
+		char* buffer, size_t bufferSize);
 };
 
 extern struct rld_export *__gRuntimeLoader;

@@ -50,6 +50,14 @@
 #define PAGES_FLUSH_DURATION_GLOBAL_QUOTA		(5 * 1000 * 1000)
 	// target maximum time needed to write out all modified pages, in one & all queues
 
+#define PAGES_DIRTY_EXPIRE_INTERVAL				(30 * 1000 * 1000)
+	// Beacon: modified pages that have been waiting this long are written back
+	// even when the queue is below kNumPages and nobody asked for it (compare
+	// Linux dirty_expire_centisecs). Without it, a small tail of modified file
+	// data could stay in RAM indefinitely (until sync or memory pressure), and
+	// was lost on a hard lockup / power cut while BFS had already journaled the
+	// metadata (stale contents behind a correct size).
+
 ConditionVariable ModifiedPageQueue::sUnderQuotaCondition;
 int64 ModifiedPageQueue::sGlobalModifiedCount = 0;
 bigtime_t ModifiedPageQueue::sGlobalEstimatedWriteDuration = -1;
@@ -563,15 +571,35 @@ ModifiedPageQueue::_PageWriter()
 
 	page_num_t pagesSinceLastSuccessfulWrite = 0;
 
+	// Beacon: time at which we first saw modified pages left in the queue
+	// after an idle wait (0 = none pending), and whether we're currently
+	// writing out the whole queue because they expired.
+	bigtime_t pendingSince = 0;
+	bool flushExpired = false;
+
 	while (fWriterThread >= 0) {
-		if (queue.Count() < kNumPages && sUnderQuotaCondition.EntriesCount() == 0) {
+		if (!flushExpired && queue.Count() < kNumPages
+			&& sUnderQuotaCondition.EntriesCount() == 0) {
 			// wait the full amount when nobody's waiting for us
-			if (!fPageWriterCondition.Wait(PAGES_FLUSH_DURATION_LOCAL_QUOTA, true))
-				continue;
+			if (!fPageWriterCondition.Wait(PAGES_FLUSH_DURATION_LOCAL_QUOTA, true)) {
+				if (queue.Count() == 0) {
+					pendingSince = 0;
+					continue;
+				}
+				bigtime_t now = system_time();
+				if (pendingSince == 0)
+					pendingSince = now;
+				if (now - pendingSince < PAGES_DIRTY_EXPIRE_INTERVAL)
+					continue;
+				// Beacon: they've waited long enough, write them all out.
+				flushExpired = true;
+			}
 		}
 
 		page_num_t modifiedPages = queue.Count();
 		if (modifiedPages == 0) {
+			pendingSince = 0;
+			flushExpired = false;
 			if (!IsOverQuota()) {
 				// If write_modified_page_range() wrote out pages, or if
 				// modified pages were discarded, there could be waiters.
@@ -703,8 +731,15 @@ ModifiedPageQueue::_PageWriter()
 #ifdef TRACE_VM_PAGE_WRITER
 		pageCollectionTime += system_time();
 #endif
-		if (numPages == 0)
+		if (numPages == 0) {
+			if (flushExpired) {
+				// Beacon: nothing writable right now (busy/wired pages);
+				// don't spin, wait for the next expiry period.
+				flushExpired = false;
+				pendingSince = system_time();
+			}
 			continue;
+		}
 
 		// write pages to disk and do all the cleanup
 		bigtime_t runStart = system_time();
@@ -738,6 +773,13 @@ ModifiedPageQueue::_PageWriter()
 
 		if (!IsOverQuota())
 			sUnderQuotaCondition.NotifyAll();
+
+		if (flushExpired && (queue.Count() == 0 || failedPages == numPages)) {
+			// Beacon: done (or nothing more we can write right now); start
+			// a new expiry period for whatever is left or comes in next.
+			flushExpired = false;
+			pendingSince = queue.Count() == 0 ? 0 : system_time();
+		}
 	}
 
 	return B_OK;

@@ -577,8 +577,15 @@ common_poll(struct pollfd *fds, nfds_t numFDs, bigtime_t timeout,
 		int fd = fds[i].fd;
 
 		// initialize events masks
-		fds[i].events |= POLLNVAL | POLLERR | POLLHUP;
-		sync->set[i].selected_events = fds[i].events;
+		// POLLNVAL, POLLERR and POLLHUP are always reported, but they must
+		// not be written into fds[i].events: POSIX makes "events" input
+		// only, and _user_poll() copies the whole array back. libevent's
+		// poll backend keeps its pollfd array across calls and drops an FD
+		// only once its "events" is 0; with these bits added it never did,
+		// so a closed FD stayed in the set and every poll() returned
+		// POLLNVAL at once (Netfarer's IPC I/O threads spun a whole core).
+		sync->set[i].selected_events
+			= fds[i].events | POLLNVAL | POLLERR | POLLHUP;
 		sync->set[i].events = 0;
 		fds[i].revents = 0;
 
@@ -631,7 +638,8 @@ common_poll(struct pollfd *fds, nfds_t numFDs, bigtime_t timeout,
 					continue;
 
 				// POLLxxx flags and B_SELECT_xxx flags are compatible
-				fds[i].revents = sync->set[i].events & fds[i].events;
+				fds[i].revents = sync->set[i].events
+					& sync->set[i].selected_events;
 				if (fds[i].revents != 0)
 					count++;
 			}

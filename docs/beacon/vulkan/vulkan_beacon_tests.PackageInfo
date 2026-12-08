@@ -1,0 +1,21 @@
+name			vulkan_beacon_tests
+version			1.4.367-100
+architecture	riscv64
+summary			"vulkaninfo, vkcube_beacon and GLTeapot for testing the PowerVR GPU (Beacon)"
+description		"vulkaninfo (Khronos Vulkan-Tools 1.4.367), vkcube_beacon (Beacon's minimal offscreen Vulkan cube shown in a BWindow; --headless N, --clear N) and Haiku's GLTeapot built against libglvnd."
+packager		"Beacon <https://github.com/spacemonkeyboom/Beacon-OS>"
+vendor			"Beacon"
+copyrights		{ "2015-2026 The Khronos Group Inc." "2026 Beacon" "Haiku, Inc." }
+licenses		{ "Apache v2" "MIT" }
+urls			{ "https://github.com/KhronosGroup/Vulkan-Tools" "https://github.com/spacemonkeyboom/Beacon-OS" }
+provides {
+	vulkan_beacon_tests = 1.4.367
+	cmd:vulkaninfo
+	cmd:vkcube_beacon
+}
+requires {
+	haiku >= r1~beta6_hrev60441
+	lib:libvulkan >= 1
+	lib:libGL >= 1
+	lib:libstdc++ >= 6
+}

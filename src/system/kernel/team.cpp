@@ -2204,6 +2204,16 @@ fork_team(void)
 			area_id area = vm_copy_area(team->address_space->ID(), info.name,
 				&address, B_CLONE_ADDRESS, info.area);
 			if (area < B_OK) {
+				// Beacon (2026-12-07): another thread of the team may have
+				// deleted the area since get_next_area_info() listed it; the
+				// child then simply doesn't get it, as if it had forked just
+				// after the deletion.
+				area_info stillThere;
+				if (get_area_info(info.area, &stillThere) != B_OK) {
+					dprintf("fork: area %" B_PRId32 " vanished, skipped\n",
+						info.area);
+					continue;
+				}
 				status = area;
 				break;
 			}
@@ -3344,6 +3354,10 @@ team_delete_team(Team* team, port_id debuggerPort)
 	delete_realtime_sem_context(team->realtime_sem_context);
 	xsi_sem_undo(team);
 	remove_images(team);
+#ifdef BEACON_WIREDIAG
+	dprintf("WIREDIAG team %" B_PRId32 " \"%s\": exit, freeing its address "
+		"space\n", team->id, team->Name());
+#endif
 	team->address_space->RemoveAndPut();
 
 	team->ReleaseReference();

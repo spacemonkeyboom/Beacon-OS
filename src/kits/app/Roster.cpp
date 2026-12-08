@@ -1936,7 +1936,23 @@ BRoster::_LaunchApp(const char* mimeType, const entry_ref* ref,
 
 		// pre-register the app (but ignore scipts)
 		app_info appInfo;
-		bool isScript = wasDocument && docRef != NULL && *docRef == appRef;
+		// Beacon: _TranslateRef() resolves a symlink in docRef but leaves
+		// appRef pointing at the link, so a script started through a symlink
+		// (e.g. a Deskbar menu entry) was not recognised as a script and its
+		// shell team got pre-registered. If the script then exec()s a
+		// BApplication, exec deletes the team's ports, including the looper
+		// port the registrar created with the queued B_ARGV_RECEIVED and
+		// B_READY_TO_RUN, and the app waits for B_READY_TO_RUN forever.
+		// Compare against the resolved appRef, as for a script started
+		// directly.
+		entry_ref resolvedAppRef = appRef;
+		if (wasDocument && docRef != NULL) {
+			BEntry appEntry(&appRef, true);
+			if (appEntry.GetRef(&resolvedAppRef) != B_OK)
+				resolvedAppRef = appRef;
+		}
+		bool isScript = wasDocument && docRef != NULL
+			&& (*docRef == appRef || *docRef == resolvedAppRef);
 		if (!isScript && !fNoRegistrar) {
 			error = _AddApplication(signature, &appRef, appFlags, -1, -1, -1,
 				false, &appToken, &team);

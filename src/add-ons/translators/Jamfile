@@ -2,6 +2,7 @@ SubDir HAIKU_TOP src add-ons translators ;
 
 SubInclude HAIKU_TOP src add-ons translators avif ;
 SubInclude HAIKU_TOP src add-ons translators bmp ;
+SubInclude HAIKU_TOP src add-ons translators ffmpeg_image ;	# Beacon
 SubInclude HAIKU_TOP src add-ons translators gif ;
 SubInclude HAIKU_TOP src add-ons translators hvif ;
 SubInclude HAIKU_TOP src add-ons translators ico ;
@@ -15,6 +16,7 @@ SubInclude HAIKU_TOP src add-ons translators rtf ;
 SubInclude HAIKU_TOP src add-ons translators sgi ;
 SubInclude HAIKU_TOP src add-ons translators shared ;
 SubInclude HAIKU_TOP src add-ons translators stxt ;
+SubInclude HAIKU_TOP src add-ons translators svg ;	# Beacon
 SubInclude HAIKU_TOP src add-ons translators tga ;
 SubInclude HAIKU_TOP src add-ons translators tiff ;
 SubInclude HAIKU_TOP src add-ons translators webp ;

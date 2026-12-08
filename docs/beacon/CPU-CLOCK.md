@@ -50,3 +50,15 @@ before restarting (`jh7110 restart:` lines on the serial console;
 
 Technical details: `docs/beacon/FINDINGS.md` ("JH7110: CPU ran at 1.0 GHz"),
 `src/system/boot/platform/efi/arch/riscv64/arch_jh7110_cpufreq.cpp`.
+
+## Thermal guard
+
+Beacon has no runtime cpufreq. Instead the `jh7110_thermal` driver watches
+the SoC temperature once a second: at or above 70 C it halves the CPU clock
+(the `cpu_core` divider only, e.g. 1.5 GHz -> 750 MHz; PLL0 and the
+peripheral clocks are not touched), and restores it below 65 C. Each change
+is logged as a `jh7110_thermal:` line (at most one a minute).
+`cat /dev/power/jh7110_thermal/0` shows the temperature, the guard and the
+current CPU clock. Settings in `~/config/settings/kernel/drivers/jh7110_thermal`:
+`cpu_guard false` (off), `throttle_c 75`, `resume_c 68`. Details:
+`src/add-ons/kernel/drivers/power/jh7110_thermal/README.md`.

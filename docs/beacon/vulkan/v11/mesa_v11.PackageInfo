@@ -1,0 +1,24 @@
+name			mesa
+version			26.2.8-108
+architecture	riscv64
+summary			"Mesa OpenGL/EGL driver for Haiku: Zink on the JH7110 GPU, softpipe elsewhere (riscv64 build by Beacon)"
+description		"Beacon 2026-12-07 (-107): fullscreen scan-out uses four dc8200_overlay buffers when the driver hands out four (one frame of slack for the GPU; ~52 -> 60 fps 1080p expected; HAIKU_EGL_SCANOUT_BUFFERS=3 asks for three; older drivers give three). Beacon -106: swaps of presented frames flush asynchronously (the game runs on while the GPU works; HAIKU_EGL_SYNC_FLUSH=1 turns it off), and in scan-out only a frame drawn into the buffer still on screen waits for the flip latch, just before its flush. Beacon -105: fullscreen scan-out: a BGLView covering the screen of the active window renders straight into dc8200_overlay scan-out buffers that the overlay plane flips to at vsync (needs dc8200_overlay 3, powervr_jh7110 alias imports and libglvnd 1.7.0-103; HAIKU_EGL_NO_SCANOUT=1 turns it off; every failure keeps shared frames). Mesa 26.2.8 with RenkuOS' Haiku patchsets (PR 730) and the Haiku Vulkan WSI, cross-built for riscv64 by the Beacon project: the EGL vendor driver for libglvnd (add-ons/opengl/egl_vendor.d) with Zink (OpenGL on Vulkan) and softpipe. When /dev/gpu/powervr_jh7110 exists GL runs on Zink over mesa_powervr, falling back to softpipe if no Vulkan device can be used; elsewhere softpipe. GALLIUM_DRIVER=softpipe or LIBGL_ALWAYS_SOFTWARE=1 force software for one program. No LLVM. Beacon 103: shared GL frames are presented by a thread (the next frame renders meanwhile; HAIKU_EGL_SYNC_PRESENT=1 turns it off) and the depth/stencil buffer is dropped at each swap."
+packager		"Beacon <https://github.com/spacemonkeyboom/Beacon-OS>"
+vendor			"Beacon"
+copyrights		{ "1999-2026 Brian Paul" "2026 The RenkuOS authors" "2026 Haiku, Inc. (haiku-pi WSI)" }
+licenses		{ "MIT" }
+urls			{ "https://www.mesa3d.org/" "https://github.com/RenkuOS/Source" "https://github.com/haiku-pi/mesa" "https://github.com/spacemonkeyboom/Beacon-OS" }
+provides {
+	mesa = 26.2.8
+	mesa_eglvnd = 26.2.8
+}
+requires {
+	haiku >= r1~beta6_hrev60441
+	libglvnd >= 1.7.0-102
+	lib:libGL >= 1
+	lib:libEGL >= 1
+	lib:libstdc++ >= 6
+	lib:libz >= 1
+	lib:libzstd >= 1
+	lib:libexpat >= 1
+}

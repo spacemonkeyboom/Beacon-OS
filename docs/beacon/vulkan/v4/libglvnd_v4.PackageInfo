@@ -1,0 +1,23 @@
+name			libglvnd
+version			1.7.0-102
+architecture	riscv64
+summary			"GL Vendor-Neutral Dispatch library with the Haiku OpenGL kit (riscv64 build by Beacon)"
+description		"libglvnd 1.7.0 with the HaikuPorts patch, RenkuOS revision 5 (BGLView draws without erasing to the view colour; dispatch without __thread, -Dtls=false) and Beacon's riscv64 fixes. Provides libGL (including BGLView), libEGL, libOpenGL, libGLESv1_CM, libGLESv2 and libGLdispatch. EGL vendor drivers are found in add-ons/opengl/egl_vendor.d of the system and home (non-)packaged folders."
+packager		"Beacon <https://github.com/spacemonkeyboom/Beacon-OS>"
+vendor			"Beacon"
+copyrights		{ "2013-2024 NVIDIA Corporation" "2019 Intel Corporation" "2021 Haiku, Inc." "2026 The RenkuOS authors" }
+licenses		{ "MIT" }
+urls			{ "https://gitlab.freedesktop.org/glvnd/libglvnd" "https://github.com/RenkuOS/Source" "https://github.com/spacemonkeyboom/Beacon-OS" }
+provides {
+	libglvnd = 1.7.0
+	lib:libGL = 1.0.0 compat >= 1
+	lib:libEGL = 1.1.0 compat >= 1
+	lib:libGLESv1_CM = 1.2.0 compat >= 1
+	lib:libGLESv2 = 2.1.0 compat >= 2
+	lib:libGLdispatch = 0.0.0 compat >= 0
+	lib:libOpenGL = 0.0.0 compat >= 0
+}
+requires {
+	haiku >= r1~beta6_hrev60441
+	lib:libstdc++ >= 6
+}

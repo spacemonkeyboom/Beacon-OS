@@ -60,6 +60,8 @@ enum {
 	// copies straight into caller planes with caller strides (e.g. the
 	// AVFrame from ff_get_buffer), so the caller needs no bounce buffer.
 	WAVE511_STREAM_GET_FRAME_PLANES,
+	WAVE511_STREAM_TEST_WEDGE,	// test only (2026-12-06): mark the stream
+								// hung; closing it resets the VPU
 };
 
 
@@ -97,6 +99,14 @@ struct wave511_info {
 // wave511_info::features (version 7)
 enum {
 	WAVE511_FEATURE_FRAME_PLANES	= 1u << 0,	// STREAM_GET_FRAME_PLANES
+	// 2026-12-06 (no struct changes, version stays 7):
+	WAVE511_FEATURE_SEEK_KEEPS_RING	= 1u << 1,	// STREAM_FLUSH is safe for
+												// seeks (ring kept at the
+												// firmware read pointer)
+	WAVE511_FEATURE_PTS_BACKPRESSURE = 1u << 2,	// FEED takes 0 bytes when the
+												// PTS FIFO is full
+	WAVE511_FEATURE_RECOVER			= 1u << 3,	// a hung VPU is reset at
+												// close, no reboot needed
 };
 
 
@@ -231,6 +241,9 @@ enum {
 
 enum {
 	WAVE511_CODEC_H264	= 1,
+	// Beacon 0.7: H.265/HEVC Main (8-bit 4:2:0), same streaming calls.
+	// Drivers before 0.7 refuse it with B_BAD_VALUE.
+	WAVE511_CODEC_HEVC	= 2,
 };
 
 // wave511_stream_frame::format. Both are 8-bit 4:2:0, tightly packed

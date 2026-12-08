@@ -1,0 +1,53 @@
+--- a/base/Keyboard.cpp	2026-12-07 05:35:53.934310853 -0500
++++ b/base/Keyboard.cpp	2026-12-07 05:35:53.938310751 -0500
+@@ -33,8 +33,14 @@
+ #if EM_USE_SDL
+   SDL_Event event;
+   bool pressed;
++  // Beacon: remember a quit request (window close, Deskbar Quit, SIGTERM)
++  // and leave it in the queue, so Pinball::loop() sees SDL_QuitRequested().
++  bool quit = false;
+   while(SDL_PollEvent(&event)) {
+     switch(event.type) {
++    case SDL_QUIT:
++      quit = true;
++      break;
+     case SDL_KEYDOWN:
+       m_abKey[event.key.keysym.sym] = true;
+       break;
+@@ -106,6 +112,13 @@
+       break;
+     }
+   }
++  if (quit) {
++    SDL_Event q;
++    SDL_zero(q);
++    q.type = SDL_QUIT;
++    SDL_PushEvent(&q);
++  }
++
+ #endif
+ #if EM_USE_ALLEGRO
+   poll_keyboard();
+@@ -129,6 +142,11 @@
+     if (event.type == SDL_KEYDOWN && event.key.state == SDL_PRESSED) {
+       break;
+     }
++    // Beacon: a quit request in a menu acts like the menu's exit key
++    // (left Alt), so the game saves its config and high scores and ends.
++    if (event.type == SDL_QUIT) {
++      return SDLK_LALT;
++    }
+   }
+   while (true) {
+     SDL_Event event;
+@@ -136,6 +154,9 @@
+     if (event.type == SDL_KEYUP && event.key.state == SDL_RELEASED) {
+       return event.key.keysym.sym;
+     }
++    if (event.type == SDL_QUIT) {
++      return SDLK_LALT;
++    }
+   }
+ #endif
+ #if EM_USE_ALLEGRO

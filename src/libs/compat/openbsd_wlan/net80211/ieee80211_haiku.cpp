@@ -507,6 +507,32 @@ ieee80211_rtm_80211info_task(void* arg)
 }
 
 
+/* Beacon: called by ieee80211_end_scan() (see there). */
+void
+ieee80211_haiku_scan_done(struct ieee80211com* ic)
+{
+	task_add(systq, &ic->ic_haiku_scan_task);
+}
+
+
+void
+ieee80211_haiku_scan_done_task(void* arg)
+{
+	struct ieee80211com *ic = (struct ieee80211com*)arg;
+	struct ifnet *ifp = &ic->ic_if;
+
+	if (sNotificationModule != NULL) {
+		char messageBuffer[512];
+		KMessage message;
+		message.SetTo(messageBuffer, sizeof(messageBuffer), B_NETWORK_MONITOR);
+		message.AddInt32("opcode", B_NETWORK_WLAN_SCANNED);
+		message.AddString("interface", ifp->device_name);
+
+		sNotificationModule->send_notification(&message);
+	}
+}
+
+
 #if 0
 void
 ieee80211_notify_scan_done(struct ieee80211vap* vap)

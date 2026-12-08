@@ -35,6 +35,7 @@
 #include <OS.h>
 #include <SupportDefs.h>
 
+#include <beacon_dma_pool.h>
 #include <boot_item.h>
 #include <kernel.h>
 #include <frame_buffer_console.h>
@@ -106,6 +107,7 @@ struct overlay_state {
 	uint32		savedFbConfigEx;
 	uint32		savedFbColorKey;
 	uint32		savedFbColorKeyHigh;
+	bool		pooled;			// picture is a Beacon DMA pool block
 };
 
 static overlay_state sState = { false, false, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
@@ -114,11 +116,119 @@ static overlay_state sState = { false, false, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 // (a client's clone of the alias area may outlive its file descriptor;
 // the pages must never go back to the system while it can write them).
 static const size_t kPoolSize = 4 * (1920 * 1088 * 3 / 2);	// 4 x NV12 1080p
-static area_id sPoolArea = -1;			// contiguous, cached kernel map
-static phys_addr_t sPoolPhysical = 0;
-static area_id sPoolAlias = -1;			// uncached alias, B_CLONEABLE_AREA
-static volatile uint64* sPoolAliasVirt = NULL;
-static bool sPoolHandedOut = false;
+// Version 3 (2026-12-07): the scan-out pool, four XRGB 1920x1088 frames a
+// fullscreen GL app renders into with the GPU (DC8200_ALLOC_SCANOUT).
+// Allocated at the first such ALLOC only, from the Beacon DMA pool only
+// (31.9 MiB; no create_area() fallback, that would eat contiguous memory
+// below 4 GiB the system needs), and kept like the video pool. Four, not
+// three: without a usable line counter WAIT_FLIP waits a whole frame period
+// after a flip, and with three buffers that held a 1080p GL game near
+// 52 fps (the buffer replaced by flip N could not be drawn into until 17.7 ms
+// after flip N); the fourth gives the GPU a frame of slack.
+static const size_t kScanoutPoolSize = 4 * (1920 * 4 * 1088);
+
+struct buffer_pool {
+	const char*	name;
+	size_t		size;
+	area_id		area;			// contiguous, cached kernel map
+	phys_addr_t	physical;
+	area_id		alias;			// uncached alias, B_CLONEABLE_AREA
+	volatile uint64* aliasVirt;
+	bool		handedOut;
+	bool		pooled;			// area is a Beacon DMA pool block
+	bool		poolOnly;		// never a create_area() fallback
+};
+
+static buffer_pool sVideoPool = { "dc8200 overlay pool", kPoolSize, -1, 0,
+	-1, NULL, false, false, false };
+static buffer_pool sScanoutPool = { "dc8200 scan-out pool", kScanoutPoolSize,
+	-1, 0, -1, NULL, false, false, true };
+static buffer_pool* sPool = &sVideoPool;	// the one the stream uses
+
+// Beacon DMA pool (2026-12-05): contiguous memory below 4 GiB the kernel
+// reserves at boot (src/system/kernel/vm/beacon_dma_pool.cpp,
+// docs/beacon/DMA-POOL.md). Seen on the Orange Pi RV after hours of
+// Netfarer: "vm_page_allocate_page_run(): Failed to allocate run of length
+// 3060" and "pool: create_area failed: Out of memory": a fresh 12 MiB run
+// below 4 GiB no longer existed. Buffers now come from the pool first;
+// without a pool (or when it is full) create_area() as before.
+static const area_id kPooledArea = 0x7fffffff;	// not a real area id
+static beacon_dma_pool_module_info* sDmaPool = NULL;
+static bool sDmaPoolTried = false;
+
+
+// Caller holds sLock.
+static beacon_dma_pool_module_info*
+dma_pool()
+{
+	if (!sDmaPoolTried) {
+		sDmaPoolTried = true;
+		if (get_module(BEACON_DMA_POOL_MODULE_NAME,
+				(module_info**)&sDmaPool) != B_OK) {
+			sDmaPool = NULL;
+			INFO("no Beacon DMA pool; using contiguous areas\n");
+		}
+	}
+	return sDmaPool;
+}
+
+
+/*!	One physically contiguous buffer below 4 GiB: a pool block, else a
+	B_32_BIT_CONTIGUOUS area. On success `area` is a real area id, or
+	kPooledArea with `pooled` set. Caller holds sLock.
+*/
+static status_t
+contiguous_alloc(const char* name, size_t size, uint32 poolFlags,
+	area_id& area, void*& virt, phys_addr_t& physical, bool& pooled)
+{
+	size = (size + B_PAGE_SIZE - 1) & ~(size_t)(B_PAGE_SIZE - 1);
+	pooled = false;
+	beacon_dma_pool_module_info* pool = dma_pool();
+	if (pool != NULL) {
+		beacon_dma_block block;
+		if (pool->alloc(size, poolFlags, name, &block) == B_OK) {
+			if (block.phys + block.size <= kFourGiB) {
+				area = kPooledArea;
+				virt = block.virt;
+				physical = block.phys;
+				pooled = true;
+				return B_OK;
+			}
+			pool->free(&block);
+		}
+		INFO("%s: %zu KiB not in the DMA pool, trying a contiguous area\n",
+			name, size / 1024);
+	}
+
+	area = create_area(name, &virt, B_ANY_KERNEL_ADDRESS, size,
+		B_32_BIT_CONTIGUOUS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
+	if (area < 0)
+		return area;
+	physical_entry entry;
+	status_t status = get_memory_map(virt, size, &entry, 1);
+	if (status != B_OK || entry.size < size
+		|| entry.address + size > kFourGiB) {
+		delete_area(area);
+		area = -1;
+		return status != B_OK ? status : B_BAD_ADDRESS;
+	}
+	physical = entry.address;
+	return B_OK;
+}
+
+
+// Caller holds sLock.
+static void
+contiguous_free(area_id area, phys_addr_t physical, size_t size, bool pooled)
+{
+	if (pooled) {
+		size = (size + B_PAGE_SIZE - 1) & ~(size_t)(B_PAGE_SIZE - 1);
+		beacon_dma_block block = { physical, NULL, size };
+		if (sDmaPool != NULL)
+			sDmaPool->free(&block);
+	} else if (area >= 0)
+		delete_area(area);
+}
 
 struct stream_state {
 	bool		allocated;
@@ -135,7 +245,24 @@ struct stream_state {
 	bool		configured;
 	dc8200_overlay_config config;
 	bigtime_t	lastFlip;
+	// version 3
+	bool		watchdog;		// DC8200_CONFIG_WATCHDOG
+	bool		watchdogHidden;	// hidden by it; the next FLIP shows again
+	bigtime_t	lastActivity;	// last FLIP or CONFIGURE
+	uint32		flipLine;		// display line at the last FLIP
 };
+
+// Version 3: the display's line counter (DC_DISPLAY_CURRENT_LOCATION in
+// the VeriSilicon register list; the layout is checked at run time, see
+// probe_scanline()) tells when a FLIP has been latched.
+static const uint32 kDcDisplayCurrentLocation = 0x1450;
+static int32 sLineShift = -2;			// -2 not probed, -1 unusable, 0/16
+static bigtime_t sFramePeriod = 16667;	// measured by probe_scanline()
+static thread_id sWatchdogThread = -1;
+static volatile bool sWatchdogQuit = false;
+
+static uint32 current_line();
+static void start_watchdog();
 
 static stream_state sStream;
 
@@ -277,11 +404,14 @@ scale_factor(uint32 src, uint32 dst)
 static void
 release_buffer()
 {
-	if (sState.area >= 0)
-		delete_area(sState.area);
+	if (sState.area >= 0) {
+		contiguous_free(sState.area, sState.physical, sState.size,
+			sState.pooled);
+	}
 	sState.area = -1;
 	sState.physical = 0;
 	sState.size = 0;
+	sState.pooled = false;
 }
 
 
@@ -399,31 +529,26 @@ show_overlay(dc8200_overlay_show& s)
 
 	size_t areaSize = (size + B_PAGE_SIZE - 1) & ~(size_t)(B_PAGE_SIZE - 1);
 	void* virt = NULL;
-	area_id area = create_area("dc8200 overlay picture", &virt,
-		B_ANY_KERNEL_ADDRESS, areaSize, B_32_BIT_CONTIGUOUS,
-		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
-	if (area < 0)
-		return area;
-
-	physical_entry entry;
-	status = get_memory_map(virt, areaSize, &entry, 1);
-	if (status != B_OK || entry.size < areaSize
-		|| entry.address + areaSize > kFourGiB) {
-		delete_area(area);
-		return status != B_OK ? status : B_BAD_ADDRESS;
-	}
+	area_id area = -1;
+	phys_addr_t physical = 0;
+	bool pooled = false;
+	status = contiguous_alloc("dc8200 overlay picture", areaSize, 0, area,
+		virt, physical, pooled);
+	if (status != B_OK)
+		return status;
 
 	status = user_memcpy(virt, s.data, size);
 	if (status != B_OK) {
-		delete_area(area);
+		contiguous_free(area, physical, areaSize, pooled);
 		return status;
 	}
 	// Push the picture (and the kernel's page clearing) out of the L2.
-	flush_phys(entry.address, areaSize);
+	flush_phys(physical, areaSize);
 
 	sState.area = area;
-	sState.physical = entry.address;
+	sState.physical = physical;
 	sState.size = areaSize;
+	sState.pooled = pooled;
 
 	bool keyed = (s.flags & DC8200_SHOW_KEYED) != 0;
 	sState.savedOvConfig = rd(kDcOvConfig);
@@ -434,7 +559,7 @@ show_overlay(dc8200_overlay_show& s)
 	sState.savedFbColorKeyHigh = rd(kDcFbColorKeyHigh);
 	sState.savedFbBgColor = rd(kDcFbBgColor);
 
-	uint32 y = (uint32)entry.address;
+	uint32 y = (uint32)physical;
 	uint32 bpr = s.bytes_per_row;
 	uint32 format = 0;
 	uint32 u = 0, v = 0, uStride = 0, vStride = 0;
@@ -537,13 +662,13 @@ show_overlay(dc8200_overlay_show& s)
 
 	sState.visible = true;
 	sState.keyed = keyed;
-	s.buffer_physical = entry.address;
+	s.buffer_physical = physical;
 
 	INFO("overlay shown: fmt %" B_PRIu32 " %ux%u bpr %" B_PRIu32
 		" at %" B_PRId32 ",%" B_PRId32 " size %ux%u%s%s buffer %#"
 		B_PRIxPHYSADDR " config %#" B_PRIx32 "\n", s.format, s.width,
 		s.height, bpr, s.dst_x, s.dst_y, s.dst_width, s.dst_height,
-		scaling ? " scaled" : "", keyed ? " keyed" : "", entry.address,
+		scaling ? " scaled" : "", keyed ? " keyed" : "", physical,
 		rd(kDcOvConfig));
 	return B_OK;
 }
@@ -588,47 +713,59 @@ format_geometry(uint32 format, uint32 width, uint32 height, uint32& bpr,
 
 // Caller holds sLock.
 static status_t
-ensure_pool()
+ensure_pool(buffer_pool& pool)
 {
-	if (sPoolArea >= 0)
+	if (pool.area >= 0)
 		return B_OK;
+	if (pool.poolOnly && dma_pool() == NULL) {
+		ERROR("%s: no Beacon DMA pool\n", pool.name);
+		return B_NO_MEMORY;
+	}
 
 	void* virt = NULL;
-	area_id area = create_area("dc8200 overlay pool", &virt,
-		B_ANY_KERNEL_ADDRESS, kPoolSize, B_32_BIT_CONTIGUOUS,
-		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
-	if (area < 0) {
-		ERROR("pool: create_area failed: %s\n", strerror(area));
-		return area;
-	}
+	area_id area = -1;
 	physical_entry entry;
-	status_t status = get_memory_map(virt, kPoolSize, &entry, 1);
-	if (status != B_OK || entry.size < kPoolSize
-		|| entry.address + kPoolSize > kFourGiB) {
-		delete_area(area);
-		return status != B_OK ? status : B_BAD_ADDRESS;
+	bool pooled = false;
+	// Long-lived: kept until the driver unloads (or for good, see
+	// uninit_driver()), so it goes to the top of the DMA pool.
+	// Cleared: a userland clone of the alias must not see what an earlier
+	// user of these pages (e.g. a Wave511 stream) left there.
+	status_t status = contiguous_alloc(pool.name, pool.size,
+		BEACON_DMA_LONG_LIVED | BEACON_DMA_CLEAR, area, virt, entry.address,
+		pooled);
+	if (status == B_OK && pool.poolOnly && !pooled) {
+		// not out of the DMA pool: give it back, fail (the client falls back)
+		contiguous_free(area, entry.address, pool.size, pooled);
+		status = B_NO_MEMORY;
+	}
+	if (status != B_OK) {
+		ERROR("%s: allocation failed: %s\n", pool.name, strerror(status));
+		return status;
 	}
 	// No dirty line of the pool may be left in the L2: from now on the
 	// pages are only written through the uncached alias, and a later
 	// write-back would overwrite those writes.
-	flush_phys(entry.address, kPoolSize);
+	flush_phys(entry.address, pool.size);
 
 	void* aliasVirt = NULL;
-	area_id alias = map_physical_memory("dc8200 overlay buffers",
-		entry.address + kUncachedAlias, kPoolSize, B_ANY_KERNEL_ADDRESS,
+	area_id alias = map_physical_memory(&pool == &sScanoutPool
+			? "dc8200 scan-out buffers" : "dc8200 overlay buffers",
+		entry.address + kUncachedAlias, pool.size, B_ANY_KERNEL_ADDRESS,
 		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA | B_CLONEABLE_AREA,
 		&aliasVirt);
 	if (alias < 0) {
-		ERROR("pool: alias map failed: %s\n", strerror(alias));
-		delete_area(area);
+		ERROR("%s: alias map failed: %s\n", pool.name, strerror(alias));
+		contiguous_free(area, entry.address, pool.size, pooled);
 		return alias;
 	}
-	sPoolArea = area;
-	sPoolPhysical = entry.address;
-	sPoolAlias = alias;
-	sPoolAliasVirt = (volatile uint64*)aliasVirt;
-	INFO("pool: %zu bytes at %#" B_PRIxPHYSADDR "\n", kPoolSize,
-		entry.address);
+	pool.area = area;
+	pool.pooled = pooled;
+	pool.physical = entry.address;
+	pool.alias = alias;
+	pool.aliasVirt = (volatile uint64*)aliasVirt;
+	INFO("%s: %zu bytes at %#" B_PRIxPHYSADDR " (%s)\n", pool.name,
+		pool.size, entry.address,
+		pooled ? "Beacon DMA pool" : "contiguous area");
 	return B_OK;
 }
 
@@ -637,7 +774,8 @@ ensure_pool()
 static void
 fill_black(uint32 index)
 {
-	uint8* base = (uint8*)sPoolAliasVirt + (size_t)index * sStream.bufferSize;
+	uint8* base = (uint8*)sPool->aliasVirt
+		+ (size_t)index * sStream.bufferSize;
 	volatile uint64* p = (volatile uint64*)base;
 	size_t lumaWords;
 	uint64 luma, chroma = 0x8080808080808080ULL;
@@ -676,16 +814,24 @@ stream_alloc(dc8200_overlay_alloc& a)
 		return B_BAD_VALUE;
 	size_t bufferSize = (size + B_PAGE_SIZE - 1) & ~(size_t)(B_PAGE_SIZE - 1);
 	uint32 count = a.count < 1 ? 1 : (a.count > 4 ? 4 : a.count);
-	if (bufferSize > kPoolSize)
+	if ((a.flags & ~(uint32)DC8200_ALLOC_SCANOUT) != 0)
 		return B_BAD_VALUE;
-	while ((size_t)count * bufferSize > kPoolSize)
+	// version 3: the scan-out pool, XRGB only
+	buffer_pool& pool = (a.flags & DC8200_ALLOC_SCANOUT) != 0
+		? sScanoutPool : sVideoPool;
+	if (&pool == &sScanoutPool && a.format != DC8200_FMT_XRGB)
+		return B_BAD_VALUE;
+	if (bufferSize > pool.size)
+		return B_BAD_VALUE;
+	while ((size_t)count * bufferSize > pool.size)
 		count--;
 
 	// A new geometry while shown: hide first, the old layout is gone.
 	hide_overlay();
-	status_t status = ensure_pool();
+	status_t status = ensure_pool(pool);
 	if (status != B_OK)
 		return status;
+	sPool = &pool;
 
 	memset(&sStream, 0, sizeof(sStream));
 	sStream.allocated = true;
@@ -700,11 +846,11 @@ stream_alloc(dc8200_overlay_alloc& a)
 	sStream.crOffset = crOffset;
 	for (uint32 i = 0; i < count; i++)
 		fill_black(i);
-	sPoolHandedOut = true;
+	pool.handedOut = true;
 
 	a.count = count;
-	a.area = sPoolAlias;
-	a.area_size = kPoolSize;
+	a.area = pool.alias;
+	a.area_size = (uint32)pool.size;
 	a.buffer_size = (uint32)bufferSize;
 	a.bytes_per_row = bpr;
 	a.chroma_offset = chromaOffset;
@@ -722,7 +868,7 @@ static void
 stream_addresses(uint32 index, const dc8200_overlay_config& c, uint32& y,
 	uint32& u, uint32& v)
 {
-	uint32 base = (uint32)(sPoolPhysical + (phys_addr_t)index
+	uint32 base = (uint32)(sPool->physical + (phys_addr_t)index
 		* sStream.bufferSize);
 	uint32 sx = c.src_x, sy = c.src_y;
 	u = v = 0;
@@ -756,6 +902,7 @@ stream_configure(dc8200_overlay_config c)
 	if ((c.flags & DC8200_CONFIG_VISIBLE) == 0) {
 		hide_overlay();
 		sStream.configured = false;
+		sStream.watchdogHidden = false;
 		return B_OK;
 	}
 	if (c.buffer >= sStream.count)
@@ -892,6 +1039,12 @@ stream_configure(dc8200_overlay_config c)
 	sState.keyed = keyed;
 	sStream.configured = true;
 	sStream.config = c;
+	// version 3
+	sStream.watchdog = (c.flags & DC8200_CONFIG_WATCHDOG) != 0;
+	sStream.watchdogHidden = false;
+	sStream.lastActivity = system_time();
+	if (sStream.watchdog)
+		start_watchdog();
 	if (first) {
 		INFO("stream shown: fmt %" B_PRIu32 " src %u,%u %ux%u -> %" B_PRId32
 			",%" B_PRId32 " %ux%u%s%s\n", sStream.format, c.src_x, c.src_y,
@@ -912,7 +1065,16 @@ stream_flip(dc8200_overlay_flip& f)
 		return B_BAD_VALUE;
 	f.last_flip = sStream.lastFlip;
 	sStream.lastFlip = system_time();
+	sStream.lastActivity = sStream.lastFlip;
 	sStream.config.buffer = f.buffer;
+	if (sStream.watchdogHidden && sStream.configured) {
+		// version 3: hidden by the watchdog; the client is back
+		sStream.watchdogHidden = false;
+		dc8200_overlay_config c = sStream.config;
+		status_t status = stream_configure(c);
+		sStream.flipLine = current_line();
+		return status;
+	}
 	if (!sState.visible || !sStream.configured)
 		return B_OK;
 
@@ -926,7 +1088,173 @@ stream_flip(dc8200_overlay_flip& f)
 	wr(kDcOvVAddress, v);
 	wr(kDcOvConfig, rd(kDcOvConfig) | kOvCfgShadow);
 	wr(kDcPanelConfigEx, rd(kDcPanelConfigEx) & ~kPanelCfgExHold);
+	sStream.flipLine = current_line();
 	return B_OK;
+}
+
+
+// #pragma mark - version 3: flip latch, watchdog
+
+
+static inline uint32
+line_field(uint32 location, int32 shift)
+{
+	return (location >> shift) & 0xffff;
+}
+
+
+/*!	Finds which half of DC_DISPLAY_CURRENT_LOCATION counts display lines:
+	it must stay below the vertical total, take many values and wrap
+	around, about once per frame. Measures the frame period on the way.
+	Caller holds sLock (~50 ms, once).
+*/
+static void
+probe_scanline()
+{
+	if (sLineShift != -2)
+		return;
+	sLineShift = -1;
+	uint32 vTotal = (rd(kDcDisplayV) >> 16) & 0xffff;
+	if (vTotal < 100)
+		return;
+	const int32 shifts[] = { 16, 0 };
+	for (int32 shift : shifts) {
+		uint32 last = line_field(rd(kDcDisplayCurrentLocation), shift);
+		uint32 distinct = 0, wraps = 0;
+		bigtime_t firstWrap = 0, lastWrap = 0;
+		bool bad = false;
+		bigtime_t end = system_time() + 50000;
+		while (system_time() < end) {
+			spin(100);
+			uint32 line = line_field(rd(kDcDisplayCurrentLocation), shift);
+			if (line > vTotal) {
+				bad = true;
+				break;
+			}
+			if (line != last)
+				distinct++;
+			if (line + vTotal / 2 < last) {
+				bigtime_t now = system_time();
+				if (wraps++ == 0)
+					firstWrap = now;
+				lastWrap = now;
+			}
+			last = line;
+		}
+		// 50 ms at 24..75 Hz: 1..4 wraps
+		if (!bad && distinct > 100 && wraps >= 2 && wraps <= 5) {
+			sLineShift = shift;
+			bigtime_t period = (lastWrap - firstWrap) / (wraps - 1);
+			if (period > 12000 && period < 45000)
+				sFramePeriod = period;
+			INFO("line counter: bits %" B_PRId32 "..%" B_PRId32 ", frame "
+				"period %" B_PRIdBIGTIME " us\n", shift, shift + 15,
+				sFramePeriod);
+			return;
+		}
+	}
+	INFO("no usable line counter; flips latch after one frame period\n");
+}
+
+
+static uint32
+current_line()
+{
+	if (sLineShift < 0)
+		return 0;
+	return line_field(rd(kDcDisplayCurrentLocation), sLineShift);
+}
+
+
+/*!	Waits until the last FLIP has been latched: the line counter wrapped
+	and the new frame's active lines started (so the buffer shown before
+	is no longer read), or, without a usable counter, one frame period
+	(plus 1 ms) after the FLIP. Caller holds sLock; released while waiting.
+*/
+static status_t
+stream_wait_flip(dc8200_overlay_wait_flip& w)
+{
+	if (!sStream.allocated)
+		return B_NO_INIT;
+	probe_scanline();
+	w.frame_period = sFramePeriod;
+	bigtime_t flipTime = sStream.lastFlip;
+	uint32 line = sStream.flipLine;
+	int32 shift = sLineShift;
+	uint32 vTotal = (rd(kDcDisplayV) >> 16) & 0xffff;
+	uint32 vActive = rd(kDcDisplayV) & 0xffff;
+	uint32 activeStart = vTotal > vActive ? vTotal - vActive : 0;
+	bigtime_t deadline = system_time() + (w.timeout > 0 ? w.timeout : 0);
+	bigtime_t fallback = flipTime + sFramePeriod + 1000;
+	bool visible = sState.visible;
+
+	mutex_unlock(&sLock);
+	status_t status = B_OK;
+	if (shift < 0 || !visible) {
+		w.method = DC8200_LATCH_TIMED;
+		bigtime_t until = fallback;
+		if (until > deadline) {
+			until = deadline;
+			status = B_TIMED_OUT;
+		}
+		if (until > system_time())
+			snooze_until(until, B_SYSTEM_TIMEBASE);
+	} else {
+		w.method = DC8200_LATCH_SCANLINE;
+		bool wrapped = false;
+		while (true) {
+			uint32 now = line_field(rd(kDcDisplayCurrentLocation), shift);
+			if (now < line)
+				wrapped = true;
+			line = now;
+			if (wrapped && now >= activeStart)
+				break;
+			// a counter that stopped (display off): never wait past this
+			if (system_time() > flipTime + 3 * sFramePeriod)
+				break;
+			if (system_time() >= deadline) {
+				status = B_TIMED_OUT;
+				break;
+			}
+			snooze(250);
+		}
+	}
+	w.latched = system_time();
+	mutex_lock(&sLock);
+	return status;
+}
+
+
+static status_t
+watchdog_thread(void*)
+{
+	while (!sWatchdogQuit) {
+		snooze(250000);
+		MutexLocker _(sLock);
+		if (sStream.allocated && sStream.watchdog && sState.visible
+			&& system_time() - sStream.lastActivity
+				> DC8200_WATCHDOG_TIMEOUT) {
+			hide_overlay();
+			sStream.watchdogHidden = true;
+			INFO("watchdog: no flip for %d ms, overlay hidden\n",
+				DC8200_WATCHDOG_TIMEOUT / 1000);
+		}
+	}
+	return B_OK;
+}
+
+
+// Caller holds sLock.
+static void
+start_watchdog()
+{
+	if (sWatchdogThread >= 0)
+		return;
+	sWatchdogQuit = false;
+	sWatchdogThread = spawn_kernel_thread(watchdog_thread,
+		"dc8200 overlay watchdog", B_LOW_PRIORITY, NULL);
+	if (sWatchdogThread >= 0)
+		resume_thread(sWatchdogThread);
 }
 
 
@@ -1052,6 +1380,8 @@ dc_close(void* cookie)
 	hide_overlay();
 	sStream.allocated = false;
 	sStream.configured = false;
+	sStream.watchdog = false;
+	sStream.watchdogHidden = false;
 	return B_OK;
 }
 
@@ -1171,6 +1501,20 @@ dc_control(void* cookie, uint32 op, void* buffer, size_t length)
 			return user_memcpy(buffer, &flip, sizeof(flip));
 		}
 
+		case DC8200_OVERLAY_WAIT_FLIP:
+		{
+			if (length < sizeof(dc8200_overlay_wait_flip))
+				return B_BAD_VALUE;
+			dc8200_overlay_wait_flip wait;
+			if (user_memcpy(&wait, buffer, sizeof(wait)) != B_OK)
+				return B_BAD_ADDRESS;
+			status_t status = stream_wait_flip(wait);
+			if (status != B_OK && status != B_TIMED_OUT)
+				return status;
+			status_t copied = user_memcpy(buffer, &wait, sizeof(wait));
+			return copied != B_OK ? copied : status;
+		}
+
 		case DC8200_OVERLAY_BENCH:
 		{
 			if (length < sizeof(dc8200_overlay_bench))
@@ -1283,20 +1627,37 @@ init_driver(void)
 extern "C" void
 uninit_driver(void)
 {
+	if (sWatchdogThread >= 0) {
+		sWatchdogQuit = true;
+		status_t result;
+		wait_for_thread(sWatchdogThread, &result);
+		sWatchdogThread = -1;
+	}
 	{
 		MutexLocker _(sLock);
 		hide_overlay();
-		if (sPoolHandedOut) {
-			// A client may still hold a clone of the alias: keep the pages
-			// out of the allocator for good (leak) rather than let it
-			// write into memory someone else gets next.
-			INFO("pool kept allocated at unload (%zu bytes)\n", kPoolSize);
-		} else if (sPoolArea >= 0) {
-			delete_area(sPoolAlias);
-			delete_area(sPoolArea);
+		buffer_pool* pools[] = { &sVideoPool, &sScanoutPool };
+		for (buffer_pool* pool : pools) {
+			if (pool->handedOut) {
+				// A client may still hold a clone of the alias: keep the
+				// pages out of the allocator for good (leak) rather than
+				// let it write into memory someone else gets next.
+				INFO("%s kept allocated at unload (%zu bytes)\n",
+					pool->name, pool->size);
+			} else if (pool->area >= 0) {
+				delete_area(pool->alias);
+				contiguous_free(pool->area, pool->physical, pool->size,
+					pool->pooled);
+			}
+			pool->area = pool->alias = -1;
+			pool->pooled = false;
+			pool->aliasVirt = NULL;
 		}
-		sPoolArea = sPoolAlias = -1;
-		sPoolAliasVirt = NULL;
+		sPool = &sVideoPool;
+		if (sDmaPool != NULL)
+			put_module(BEACON_DMA_POOL_MODULE_NAME);
+		sDmaPool = NULL;
+		sDmaPoolTried = false;
 	}
 	unmap_all();
 }

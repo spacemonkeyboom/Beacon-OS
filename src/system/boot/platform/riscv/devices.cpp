@@ -154,6 +154,8 @@ platform_get_boot_partitions(struct stage2_args* args, Node* bootDevice,
 	boot::Partition *partition = NULL;
 	while ((partition = (boot::Partition *)iterator.Next()) != NULL) {
 		// ToDo: just take the first partition for now
+		// Beacon: move it, a Node has one list link (GitHub issue #1).
+		list->Remove(partition);
 		partitionList->Insert(partition);
 		return B_OK;
 	}

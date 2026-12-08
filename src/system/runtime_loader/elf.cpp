@@ -23,6 +23,7 @@
 #include <util/kernel_cpp.h>
 
 #include <locks.h>
+#include <user_mutex_defs.h>
 
 #include "add_ons.h"
 #include "commpage.h"
@@ -865,6 +866,44 @@ out:
 		*_location = location;
 
 	return B_OK;
+}
+
+
+/*!	Beacon (2026-12-07): the name of the image containing \a address, copied
+	into \a buffer, without ever waiting for the loader lock: returns
+	B_WOULD_BLOCK when another thread holds it. For libroot's mmap() and
+	pthread_create(), which only want a name for the area or thread. With
+	the blocking lookup, mmap() deadlocked against dlopen(): dlopen() runs
+	library initialisers with the loader lock held; when one of them calls
+	malloc() while an application allocator (mozjemalloc) holds its own
+	lock and is inside mmap(), each thread waits for the other.
+*/
+status_t
+get_image_name_at_address_nonblocking(void* address, char* buffer,
+	size_t bufferSize)
+{
+	if (buffer == NULL || bufferSize == 0)
+		return B_BAD_VALUE;
+
+	thread_id thread = find_thread(NULL);
+	if (sLock.holder != thread) {
+		int32 oldValue = atomic_test_and_set(&sLock.lock.lock,
+			B_USER_MUTEX_LOCKED, 0);
+		if (oldValue != 0 && (oldValue & B_USER_MUTEX_DISABLED) == 0)
+			return B_WOULD_BLOCK;
+		sLock.holder = thread;
+	}
+	sLock.recursion++;
+
+	status_t status = B_BAD_VALUE;
+	image_t* image = find_loaded_image_by_address((addr_t)address);
+	if (image != NULL) {
+		strlcpy(buffer, image->name, bufferSize);
+		status = B_OK;
+	}
+
+	recursive_lock_unlock(&sLock);
+	return status;
 }
 
 

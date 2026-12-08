@@ -1,0 +1,450 @@
+diff -ru mesa-26.2.8-wsi_v2/src/egl/drivers/haiku/egl_haiku.cpp mesa-26.2.8-wsi_v3/src/egl/drivers/haiku/egl_haiku.cpp
+--- mesa-26.2.8-wsi_v2/src/egl/drivers/haiku/egl_haiku.cpp	2026-12-05 01:30:01.515639617 -0500
++++ mesa-26.2.8-wsi_v3/src/egl/drivers/haiku/egl_haiku.cpp	2026-12-06 23:04:31.008273400 -0500
+@@ -55,6 +55,12 @@
+ #include "hgl_context.h"
+ 
+ #include <Bitmap.h>
++#include <OS.h>
++#include <fcntl.h>
++#include <unistd.h>
++
++/* Beacon: the PowerVR driver's interface (POWERVR_SYNC_MEMORY) */
++#include "../../../imagination/vulkan/winsys/haiku/powervr_jh7110.h"
+ #include <string.h>
+ 
+ extern "C" {
+@@ -125,6 +131,54 @@
+ 
+ #define HAIKU_SHARED_FRAMES 4
+ 
++/* Beacon: shared frames are invalidated by us after each frame instead of
++ * by the PowerVR kernel driver around every GPU job (8 MiB each at 1080p,
++ * a Flush64 walk per submit and per wait, which made GL at 1080p slow).
++ * The area name mark tells the pvr winsys (PVR_HAIKU_CLIENT_SYNC_MARK);
++ * it is only set while we can sync, through a file of the device with
++ * interface version 3. HAIKU_EGL_KERNEL_SYNC=1 leaves syncing to the
++ * kernel as before. */
++#define HAIKU_FRAME_SYNC_MARK "[pvr-csync]"
++
++static int
++haiku_frame_sync_fd()
++{
++   static int sFD = -2;
++   if (sFD != -2)
++      return sFD;
++   sFD = -1;
++   if (getenv("HAIKU_EGL_KERNEL_SYNC") != NULL)
++      return sFD;
++   int fd = open(POWERVR_JH7110_DEVICE, O_RDWR | O_CLOEXEC);
++   if (fd < 0)
++      return sFD;
++   struct powervr_info info;
++   memset(&info, 0, sizeof(info));
++   if (ioctl(fd, POWERVR_GET_INFO, &info, sizeof(info)) != 0
++      || info.api_version < 3) {
++      close(fd);
++      return sFD;
++   }
++   sFD = fd;
++   return sFD;
++}
++
++/*!	Drops the CPU's cache lines of a shared frame the GPU wrote, before
++	app_server reads it. */
++static void
++haiku_sync_frame(BBitmap *bitmap)
++{
++   int fd = haiku_frame_sync_fd();
++   if (fd < 0 || bitmap == NULL)
++      return;
++   struct powervr_sync_memory request;
++   memset(&request, 0, sizeof(request));
++   request.handle = -1;
++   request.address = bitmap->Bits();
++   request.size = bitmap->BitsLength();
++   ioctl(fd, POWERVR_SYNC_MEMORY, &request, sizeof(request));
++}
++
+ struct haiku_shared_frame {
+    struct pipe_resource *texture; /* a reference */
+    area_id area;
+@@ -236,7 +290,11 @@
+    const size_t size = (stride * height + B_PAGE_SIZE - 1)
+       & ~(size_t)(B_PAGE_SIZE - 1);
+    void *address;
+-   area_id area = create_area("GL frame", &address, B_ANY_ADDRESS, size,
++   // Beacon: the mark only while we can sync the frame (zink may still
++   // run on another driver: then the mark is meaningless and harmless)
++   area_id area = create_area(haiku_frame_sync_fd() >= 0
++         ? "GL frame " HAIKU_FRAME_SYNC_MARK : "GL frame",
++      &address, B_ANY_ADDRESS, size,
+       B_FULL_LOCK, B_READ_AREA | B_WRITE_AREA | B_CLONEABLE_AREA);
+    if (area < 0)
+       return NULL;
+@@ -488,9 +546,48 @@
+       0, &box);
+ }
+ 
++/*!	Beacon: HAIKU_EGL_FPS=1 prints the swap rate and the time spent in
++	swaps (CPU waits for the GPU, frame sync) every 5 seconds. */
++static void
++haiku_count_swap(bigtime_t start)
++{
++   static int sEnabled = -1;
++   static bigtime_t sPeriodStart, sInSwap;
++   static uint32_t sSwaps;
++   if (sEnabled < 0)
++      sEnabled = getenv("HAIKU_EGL_FPS") != NULL;
++   if (!sEnabled)
++      return;
++   const bigtime_t now = system_time();
++   if (sPeriodStart == 0)
++      sPeriodStart = now;
++   sSwaps++;
++   sInSwap += now - start;
++   if (now - sPeriodStart >= 5000000) {
++      fprintf(stderr, "egl_haiku: %.1f swaps/s, %.2f ms per swap\n",
++              sSwaps * 1e6 / (now - sPeriodStart),
++              sInSwap / 1000.0 / sSwaps);
++      sSwaps = 0;
++      sInSwap = 0;
++      sPeriodStart = now;
++   }
++}
++
++static EGLBoolean
++haiku_swap_buffers_impl(_EGLDisplay *disp, _EGLSurface *surf);
++
+ static EGLBoolean
+ haiku_swap_buffers(_EGLDisplay *disp, _EGLSurface *surf)
+ {
++   const bigtime_t start = system_time();
++   EGLBoolean result = haiku_swap_buffers_impl(disp, surf);
++   haiku_count_swap(start);
++   return result;
++}
++
++static EGLBoolean
++haiku_swap_buffers_impl(_EGLDisplay *disp, _EGLSurface *surf)
++{
+    struct haiku_egl_display *hgl_dpy = haiku_egl_display(disp);
+    struct haiku_egl_surface *hgl_surf = haiku_egl_surface(surf);
+    struct haiku_egl_context *hgl_ctx = haiku_egl_context(surf->CurrentContext);
+@@ -534,6 +631,8 @@
+          if (frame != NULL) {
+             // the view shows what the GPU rendered, where it rendered it
+             BitmapHook *bitmapHook = (BitmapHook *)buffer->winsysContext;
++            // Beacon: the GPU wrote it; stale lines out before it is shown
++            haiku_sync_frame(frame->bitmap);
+             if (bitmapHook != NULL) {
+                bitmapHook->SetBitmap(frame->bitmap);
+                hgl_surf->shown = frame->bitmap;
+diff -ru mesa-26.2.8-wsi_v2/src/imagination/vulkan/pvr_device.c mesa-26.2.8-wsi_v3/src/imagination/vulkan/pvr_device.c
+--- mesa-26.2.8-wsi_v2/src/imagination/vulkan/pvr_device.c	2026-12-04 23:15:50.077750141 -0500
++++ mesa-26.2.8-wsi_v3/src/imagination/vulkan/pvr_device.c	2026-12-06 23:01:08.008131885 -0500
+@@ -564,11 +564,39 @@
+    return VK_SUCCESS;
+ }
+ 
++/* Beacon: on Haiku, imported memory the kernel driver leaves to the client
++ * (presented frames, POWERVR_IMPORT_CLIENT_SYNC) is written back and
++ * invalidated here; everything else is kept in step by the kernel. */
++static VkResult pvr_sync_memory_ranges(VkDevice _device,
++                                       uint32_t memoryRangeCount,
++                                       const VkMappedMemoryRange *pMemoryRanges)
++{
++   VK_FROM_HANDLE(pvr_device, device, _device);
++
++   if (!device->ws->ops->buffer_sync)
++      return VK_SUCCESS;
++
++   for (uint32_t i = 0; i < memoryRangeCount; i++) {
++      VK_FROM_HANDLE(pvr_device_memory, mem, pMemoryRanges[i].memory);
++      const uint64_t offset = pMemoryRanges[i].offset;
++      if (!mem || !mem->bo || offset >= mem->bo->size)
++         continue;
++      const uint64_t size = pMemoryRanges[i].size == VK_WHOLE_SIZE
++                               ? mem->bo->size - offset
++                               : MIN2(pMemoryRanges[i].size,
++                                      mem->bo->size - offset);
++      VkResult result = device->ws->ops->buffer_sync(mem->bo, offset, size);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++   return VK_SUCCESS;
++}
++
+ VkResult pvr_FlushMappedMemoryRanges(VkDevice _device,
+                                      uint32_t memoryRangeCount,
+                                      const VkMappedMemoryRange *pMemoryRanges)
+ {
+-   return VK_SUCCESS;
++   return pvr_sync_memory_ranges(_device, memoryRangeCount, pMemoryRanges);
+ }
+ 
+ VkResult
+@@ -576,7 +604,7 @@
+                                  uint32_t memoryRangeCount,
+                                  const VkMappedMemoryRange *pMemoryRanges)
+ {
+-   return VK_SUCCESS;
++   return pvr_sync_memory_ranges(_device, memoryRangeCount, pMemoryRanges);
+ }
+ 
+ void pvr_GetImageSparseMemoryRequirements2(
+diff -ru mesa-26.2.8-wsi_v2/src/imagination/vulkan/winsys/haiku/powervr_jh7110.h mesa-26.2.8-wsi_v3/src/imagination/vulkan/winsys/haiku/powervr_jh7110.h
+--- mesa-26.2.8-wsi_v2/src/imagination/vulkan/winsys/haiku/powervr_jh7110.h	2026-12-04 23:15:50.081750238 -0500
++++ mesa-26.2.8-wsi_v3/src/imagination/vulkan/winsys/haiku/powervr_jh7110.h	2026-12-06 23:01:24.196818044 -0500
+@@ -1,6 +1,6 @@
+ /*
+  * Copyright 2026, The RenkuOS authors.
+- * Distributed under the terms of the MIT License.
++ * SPDX-License-Identifier: MIT
+  *
+  * Interface of the driver of the Imagination PowerVR BXE-4-32 GPU of the
+  * StarFive JH7110 (Milk-V Mars, VisionFive 2): /dev/gpu/powervr_jh7110.
+@@ -21,9 +21,13 @@
+ 
+ 
+ #define POWERVR_JH7110_DEVICE		"/dev/gpu/powervr_jh7110"
+-#define POWERVR_JH7110_API_VERSION	2
++#define POWERVR_JH7110_API_VERSION	3
+ 	// 2: render and transfer contexts, free lists, HWRT data sets and
+ 	// POWERVR_SUBMIT_JOBS; version 1 clients keep working
++	// 3 (Beacon): POWERVR_IMPORT_CLIENT_SYNC, POWERVR_SYNC_MEMORY and more
++	// statistics; version 1 and 2 clients keep working
++#define POWERVR_JH7110_API_VERSION_MIN	2
++	// Mesa copy (Beacon): the oldest interface the winsys runs on
+ 
+ // general heap of the GPU address space (pvr_rogue_heap_config.h)
+ #define POWERVR_GENERAL_HEAP_BASE	0x8000000000ULL
+@@ -49,6 +53,7 @@
+ 	POWERVR_SET_BUFFER_CPU_ACCESS,
+ 	POWERVR_GET_PERF_COUNTERS,
+ 	POWERVR_IMPORT_AREA,
++	POWERVR_SYNC_MEMORY,			// version 3 (Beacon)
+ };
+ 
+ 
+@@ -85,12 +90,13 @@
+ 
+ // Makes [offset, offset + size) of an area of the caller's team a buffer, as
+ // VK_EXT_external_memory_host imports: the driver clones the area, so its
+-// pages stay with the GPU after the team deletes it. The area must keep its
+-// pages in place (B_FULL_LOCK, B_CONTIGUOUS); the CPU caches are kept in
+-// step as for the buffers the driver creates.
++// pages stay with the GPU after the team deletes it. The area must be a
++// B_FULL_LOCK one the team can write; the CPU caches are kept in step as
++// for the buffers the driver creates, unless flags has
++// POWERVR_IMPORT_CLIENT_SYNC.
+ struct powervr_import_area {
+ 	area_id		area;
+-	uint32		reserved;
++	uint32		flags;				// version 3: POWERVR_IMPORT_*, else 0
+ 	uint64		offset;				// page aligned
+ 	uint64		size;				// rounded up to pages
+ 	int32		handle;				// out
+@@ -108,6 +114,26 @@
+ 									// fragment, vis test
+ };
+ 
++// Beacon, version 3: the buffer is not synced around every job (its CPU
++// caches are written back and invalidated once, at the import); the client
++// syncs it with POWERVR_SYNC_MEMORY after the GPU wrote it and before the
++// CPU reads it, and after the CPU wrote it and before the GPU reads it.
++// For frames the GPU writes and app_server only reads.
++#define POWERVR_IMPORT_CLIENT_SYNC	0x01
++
++// Beacon, version 3: writes back and invalidates the CPU cache lines of a
++// range: of a buffer of the client (handle >= 0, offset into it), or of
++// wired (B_FULL_LOCK, B_CONTIGUOUS) memory of the caller's team at address
++// (handle < 0), as the memory a client imported with
++// POWERVR_IMPORT_CLIENT_SYNC; this works on any open file of the device.
++struct powervr_sync_memory {
++	int32		handle;
++	uint32		flags;				// 0
++	uint64		offset;
++	uint64		size;
++	const void*	address;
++};
++
+ #define POWERVR_MAP_READ_ONLY		0x01
+ 
+ // The client starts (access != 0) or stops using a buffer created with
+@@ -308,7 +334,12 @@
+ 	uint32		cache_sync_megabytes;	// written back around the jobs
+ 	uint32		cache_sync_milliseconds;
+ 	uint32		wait_milliseconds;		// clients blocked in POWERVR_WAIT
+-	uint32		reserved[5];
++	// version 3 (Beacon), all clients:
++	uint32		submits;				// POWERVR_SUBMIT_* calls
++	uint32		waits;					// POWERVR_WAIT calls
++	uint32		client_sync_megabytes;	// POWERVR_SYNC_MEMORY
++	uint32		client_sync_milliseconds;
++	uint32		reserved[1];
+ };
+ 
+ 
+diff -ru mesa-26.2.8-wsi_v2/src/imagination/vulkan/winsys/haiku/pvr_haiku_bo.c mesa-26.2.8-wsi_v3/src/imagination/vulkan/winsys/haiku/pvr_haiku_bo.c
+--- mesa-26.2.8-wsi_v2/src/imagination/vulkan/winsys/haiku/pvr_haiku_bo.c	2026-12-04 23:15:50.081750238 -0500
++++ mesa-26.2.8-wsi_v3/src/imagination/vulkan/winsys/haiku/pvr_haiku_bo.c	2026-12-06 23:01:24.200818213 -0500
+@@ -105,6 +105,15 @@
+    request.area = area;
+    request.offset = (uint8_t *)pointer - (uint8_t *)info.address;
+    request.size = size;
++   /* Beacon: frames the WSI and EGL present carry PVR_HAIKU_CLIENT_SYNC_MARK
++    * in their area's name: their owner invalidates them after each GPU
++    * write (vkInvalidateMappedMemoryRanges, POWERVR_SYNC_MEMORY), so the
++    * kernel need not sync them around every job (8 MiB each at 1080p). */
++   const bool client_sync =
++      to_pvr_haiku_winsys(ws)->api_version >= 3 &&
++      strstr(info.name, PVR_HAIKU_CLIENT_SYNC_MARK) != NULL;
++   if (client_sync)
++      request.flags = POWERVR_IMPORT_CLIENT_SYNC;
+    result = pvr_haiku_ioctl(ws->render_fd, POWERVR_IMPORT_AREA, &request,
+                             sizeof(request), VK_ERROR_INVALID_EXTERNAL_HANDLE);
+    if (result != VK_SUCCESS) {
+@@ -120,11 +129,33 @@
+    bo->address = pointer;
+    bo->ref_count = 1;
+    bo->host_pointer = true;
++   bo->client_sync = client_sync;
+ 
+    *bo_out = &bo->base;
+    return VK_SUCCESS;
+ }
+ 
++/* Beacon: vkFlush/InvalidateMappedMemoryRanges; the kernel keeps every
++ * other buffer in step by itself. */
++VkResult pvr_haiku_winsys_buffer_sync(struct pvr_winsys_bo *bo,
++                                      uint64_t offset,
++                                      uint64_t size)
++{
++   struct pvr_haiku_winsys_bo *haiku_bo = to_pvr_haiku_winsys_bo(bo);
++   struct powervr_sync_memory request;
++
++   if (!haiku_bo->client_sync || size == 0)
++      return VK_SUCCESS;
++
++   memset(&request, 0, sizeof(request));
++   request.handle = haiku_bo->handle;
++   request.offset = offset & ~(uint64_t)(bo->ws->page_size - 1);
++   request.size = MIN2(ALIGN_POT(offset + size, bo->ws->page_size),
++                       bo->size) - request.offset;
++   return pvr_haiku_ioctl(bo->ws->render_fd, POWERVR_SYNC_MEMORY, &request,
++                          sizeof(request), VK_ERROR_MEMORY_MAP_FAILED);
++}
++
+ static void pvr_haiku_buffer_acquire(struct pvr_haiku_winsys_bo *bo)
+ {
+    p_atomic_inc(&bo->ref_count);
+diff -ru mesa-26.2.8-wsi_v2/src/imagination/vulkan/winsys/haiku/pvr_haiku.c mesa-26.2.8-wsi_v3/src/imagination/vulkan/winsys/haiku/pvr_haiku.c
+--- mesa-26.2.8-wsi_v2/src/imagination/vulkan/winsys/haiku/pvr_haiku.c	2026-12-04 23:15:50.081750238 -0500
++++ mesa-26.2.8-wsi_v3/src/imagination/vulkan/winsys/haiku/pvr_haiku.c	2026-12-06 23:01:24.200818213 -0500
+@@ -356,6 +356,7 @@
+    .buffer_create_from_fd = pvr_haiku_winsys_buffer_create_from_fd,
+    .buffer_create_from_host_ptr = pvr_haiku_winsys_buffer_create_from_host_ptr,
+    .buffer_destroy = pvr_haiku_winsys_buffer_destroy,
++   .buffer_sync = pvr_haiku_winsys_buffer_sync,
+    .buffer_get_fd = pvr_haiku_winsys_buffer_get_fd,
+    .buffer_map = pvr_haiku_winsys_buffer_map,
+    .buffer_unmap = pvr_haiku_winsys_buffer_unmap,
+@@ -393,10 +394,11 @@
+                             VK_ERROR_INITIALIZATION_FAILED);
+    if (result != VK_SUCCESS)
+       return result;
+-   if (info.api_version < POWERVR_JH7110_API_VERSION) {
++   /* Beacon: version 3 only adds client-synced imports, used when there */
++   if (info.api_version < POWERVR_JH7110_API_VERSION_MIN) {
+       return vk_errorf(NULL, VK_ERROR_INCOMPATIBLE_DRIVER,
+                        "powervr_jh7110 interface %u, expected %u",
+-                       info.api_version, POWERVR_JH7110_API_VERSION);
++                       info.api_version, POWERVR_JH7110_API_VERSION_MIN);
+    }
+ 
+    struct pvr_haiku_winsys_full *full =
+@@ -413,6 +415,7 @@
+    haiku_ws->base.log2_page_size = util_logbase2(info.page_size);
+    haiku_ws->base.features.supports_threaded_submit = false;
+    haiku_ws->bvnc = info.bvnc;
++   haiku_ws->api_version = info.api_version;
+ 
+    /* jobs are synchronous: a CPU sync object, and timelines on top; the
+     * queue creates its job syncs from syncobj_type */
+diff -ru mesa-26.2.8-wsi_v2/src/imagination/vulkan/winsys/haiku/pvr_haiku.h mesa-26.2.8-wsi_v3/src/imagination/vulkan/winsys/haiku/pvr_haiku.h
+--- mesa-26.2.8-wsi_v2/src/imagination/vulkan/winsys/haiku/pvr_haiku.h	2026-12-04 23:15:50.081750238 -0500
++++ mesa-26.2.8-wsi_v3/src/imagination/vulkan/winsys/haiku/pvr_haiku.h	2026-12-06 23:01:31.941143758 -0500
+@@ -30,10 +30,18 @@
+ 
+ #include "powervr_jh7110.h"
+ 
++/* Beacon: in the name of an area imported through
++ * VK_EXT_external_memory_host, the promise of its owner to invalidate it
++ * after each GPU write itself (wsi_common_haiku.cpp, egl_haiku.cpp use the
++ * same string) */
++#define PVR_HAIKU_CLIENT_SYNC_MARK "[pvr-csync]"
++
+ struct pvr_haiku_winsys {
+    struct pvr_winsys base;
+ 
+    uint64_t bvnc;
++   /* Beacon: the kernel's interface version (3: client-synced imports) */
++   uint32_t api_version;
+ 
+    struct pvr_winsys_heap general_heap;
+    struct pvr_winsys_heap pds_heap;
+@@ -52,6 +60,9 @@
+    uint32_t ref_count;
+    /* imported application memory: always kept in step with the GPU */
+    bool host_pointer;
++   /* Beacon: imported with POWERVR_IMPORT_CLIENT_SYNC: synced only by
++    * vkFlush/InvalidateMappedMemoryRanges */
++   bool client_sync;
+ };
+ 
+ struct pvr_haiku_winsys_vma {
+@@ -94,6 +105,9 @@
+    struct pvr_winsys *ws,
+    int fd,
+    struct pvr_winsys_bo **const bo_out);
++VkResult pvr_haiku_winsys_buffer_sync(struct pvr_winsys_bo *bo,
++                                      uint64_t offset,
++                                      uint64_t size);
+ VkResult pvr_haiku_winsys_buffer_create_from_host_ptr(
+    struct pvr_winsys *ws,
+    void *pointer,
+diff -ru mesa-26.2.8-wsi_v2/src/imagination/vulkan/winsys/pvr_winsys.h mesa-26.2.8-wsi_v3/src/imagination/vulkan/winsys/pvr_winsys.h
+--- mesa-26.2.8-wsi_v2/src/imagination/vulkan/winsys/pvr_winsys.h	2026-12-04 23:15:50.081750238 -0500
++++ mesa-26.2.8-wsi_v3/src/imagination/vulkan/winsys/pvr_winsys.h	2026-12-06 23:01:08.008131885 -0500
+@@ -386,6 +386,12 @@
+                                            uint64_t size,
+                                            struct pvr_winsys_bo **const bo_out);
+    void (*buffer_destroy)(struct pvr_winsys_bo *bo);
++   /* Beacon (Haiku): writes back and invalidates the CPU caches of a range
++    * of a buffer the kernel does not keep in step by itself
++    * (vkFlush/InvalidateMappedMemoryRanges); NULL: nothing to do */
++   VkResult (*buffer_sync)(struct pvr_winsys_bo *bo,
++                           uint64_t offset,
++                           uint64_t size);
+ 
+    VkResult (*buffer_get_fd)(struct pvr_winsys_bo *bo, int *const fd_out);
+ 
+diff -ru mesa-26.2.8-wsi_v2/src/vulkan/wsi/wsi_common_haiku.cpp mesa-26.2.8-wsi_v3/src/vulkan/wsi/wsi_common_haiku.cpp
+--- mesa-26.2.8-wsi_v2/src/vulkan/wsi/wsi_common_haiku.cpp	2026-12-04 23:53:03.141573556 -0500
++++ mesa-26.2.8-wsi_v3/src/vulkan/wsi/wsi_common_haiku.cpp	2026-12-06 23:01:53.394037727 -0500
+@@ -481,9 +481,12 @@
+    struct wsi_haiku_swapchain *chain = image->chain;
+ 
+    /* Beacon: B_FULL_LOCK, as the PowerVR driver (POWERVR_IMPORT_AREA) only
+-    * imports areas whose pages stay where they are. */
++    * imports areas whose pages stay where they are. "[pvr-csync]" in the
++    * name tells the PowerVR winsys that finish_copy() invalidates the
++    * memory after each copy, so the kernel need not sync it around every
++    * GPU job (pvr_haiku.h, PVR_HAIKU_CLIENT_SYNC_MARK). */
+    void *address;
+-   const area_id area = create_area("vulkan swapchain image", &address,
++   const area_id area = create_area("vulkan frame [pvr-csync]", &address,
+       B_ANY_ADDRESS, align(size, B_PAGE_SIZE), B_FULL_LOCK,
+       B_READ_AREA | B_WRITE_AREA | B_CLONEABLE_AREA);
+    if (area < 0)

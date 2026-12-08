@@ -1,0 +1,334 @@
+diff --git a/base/CMakeLists.txt b/base/CMakeLists.txt
+index b0537a1..7815a26 100644
+--- a/base/CMakeLists.txt
++++ b/base/CMakeLists.txt
+@@ -31,4 +31,8 @@ if(WIN32)
+     target_link_libraries(base ${Vulkan_LIBRARY} ${WINLIBS})
+  else(WIN32)
+     target_link_libraries(base ${Vulkan_LIBRARY} ${XCB_LIBRARIES} ${WAYLAND_CLIENT_LIBRARIES} ${CMAKE_THREAD_LIBS_INIT})
++    if(HAIKU)
++        # Beacon: the Haiku window (haiku_window.cpp)
++        target_link_libraries(base be)
++    endif()
+ endif(WIN32)
+\ No newline at end of file
+diff --git a/base/VulkanSwapChain.cpp b/base/VulkanSwapChain.cpp
+index dac1993..3732768 100644
+--- a/base/VulkanSwapChain.cpp
++++ b/base/VulkanSwapChain.cpp
+@@ -9,6 +9,9 @@
+ */
+ 
+ #include "VulkanSwapChain.h"
++#if defined(__HAIKU__)
++#include <vulkan/vk_haiku_surface.h>
++#endif
+ 
+ /** @brief Creates the platform specific surface abstraction of the native platform window used for presentation */	
+ #if defined(VK_USE_PLATFORM_WIN32_KHR)
+@@ -98,6 +101,14 @@ void VulkanSwapChain::initSurface(screen_context_t screen_context, screen_window
+ #elif defined(VK_USE_PLATFORM_HEADLESS_EXT)
+ 	VkHeadlessSurfaceCreateInfoEXT surfaceCreateInfo = {};
+ 	surfaceCreateInfo.sType = VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT;
++#if defined(__HAIKU__)
++	// Beacon: a Haiku window (Mesa's Haiku view surface)
++	VkHaikuSurfaceCreateInfoMESA haikuCreateInfo = {};
++	haikuCreateInfo.sType = VK_STRUCTURE_TYPE_HAIKU_SURFACE_CREATE_INFO_MESA;
++	haikuCreateInfo.view = haikuView;
++	if (haikuView != nullptr)
++		surfaceCreateInfo.pNext = &haikuCreateInfo;
++#endif
+ 	PFN_vkCreateHeadlessSurfaceEXT fpCreateHeadlessSurfaceEXT = (PFN_vkCreateHeadlessSurfaceEXT)vkGetInstanceProcAddr(instance, "vkCreateHeadlessSurfaceEXT");
+ 	if (!fpCreateHeadlessSurfaceEXT){
+ 		vks::tools::exitFatal("Could not fetch function pointer for the headless extension!", -1);
+diff --git a/base/VulkanSwapChain.h b/base/VulkanSwapChain.h
+index c54e2d3..ccf84a8 100644
+--- a/base/VulkanSwapChain.h
++++ b/base/VulkanSwapChain.h
+@@ -61,6 +61,10 @@ public:
+ 	void initSurface(CAMetalLayer* metalLayer);
+ #elif (defined(_DIRECT2DISPLAY) || defined(VK_USE_PLATFORM_HEADLESS_EXT))
+ 	void initSurface(uint32_t width, uint32_t height);
++#if defined(__HAIKU__)
++	// Beacon: the BView a Haiku view surface presents into (Mesa's vk_haiku_surface.h)
++	void* haikuView{ nullptr };
++#endif
+ #if defined(_DIRECT2DISPLAY)
+ 	void createDirect2DisplaySurface(uint32_t width, uint32_t height);
+ #endif
+diff --git a/base/haiku_window.cpp b/base/haiku_window.cpp
+new file mode 100644
+index 0000000..95f627b
+--- /dev/null
++++ b/base/haiku_window.cpp
+@@ -0,0 +1,153 @@
++/*
++ * SPDX-License-Identifier: MIT
++ * Beacon: a Haiku window for the Sascha Willems samples. The sample renders on the main
++ * thread; a BApplication runs in its own thread, and the window's view is
++ * handed to Vulkan as a Mesa Haiku view surface (vk_haiku_surface.h).
++ */
++#include "haiku_window.h"
++
++#include <Application.h>
++#include <OS.h>
++#include <View.h>
++#include <Window.h>
++
++static int32 sQuit = 0;
++static int32 sPaused = 0;
++static sem_id sUnpause = -1;
++static BWindow *sWindow = NULL;
++static thread_id sAppThread = -1;
++
++class SampleView : public BView {
++public:
++	SampleView(BRect frame)
++		: BView(frame, "vulkan", B_FOLLOW_ALL, B_WILL_DRAW | B_FRAME_EVENTS)
++	{
++		// app_server must not erase what Vulkan draws
++		SetViewColor(B_TRANSPARENT_COLOR);
++	}
++
++	void AttachedToWindow()
++	{
++		MakeFocus(true);
++	}
++
++	void KeyDown(const char *bytes, int32 numBytes)
++	{
++		switch (bytes[0]) {
++			case B_ESCAPE:
++			case 'q':
++			case 'Q':
++				atomic_set(&sQuit, 1);
++				release_sem(sUnpause);
++				break;
++			case B_SPACE:
++				if (atomic_get_and_set(&sPaused, !atomic_get(&sPaused)) != 0)
++					release_sem(sUnpause);
++				break;
++			default:
++				BView::KeyDown(bytes, numBytes);
++		}
++	}
++};
++
++class SampleWindow : public BWindow {
++public:
++	SampleWindow(BRect frame, const char *title, bool resizable)
++		: BWindow(frame, title, B_TITLED_WINDOW, B_QUIT_ON_WINDOW_CLOSE | (resizable ? 0 : B_NOT_RESIZABLE | B_NOT_ZOOMABLE))
++	{
++	}
++
++	bool QuitRequested()
++	{
++		// the render thread notices and cleans up; the window goes with it
++		atomic_set(&sQuit, 1);
++		release_sem(sUnpause);
++		return false;
++	}
++};
++
++class SampleApp : public BApplication {
++public:
++	SampleApp() : BApplication("application/x-vnd.Beacon-vulkan-sample") {}
++
++	bool QuitRequested()
++	{
++		// "hey <sample> quit" and the Deskbar's Quit
++		atomic_set(&sQuit, 1);
++		release_sem(sUnpause);
++		return false;
++	}
++};
++
++static sem_id sAppReady = -1;
++
++// The BApplication lives in its own thread (as SDL does on Haiku): the
++// render loop keeps the main thread.
++static status_t
++app_thread(void *)
++{
++	SampleApp *app = new SampleApp();
++	release_sem(sAppReady);
++	app->Run();
++	delete app;
++	return B_OK;
++}
++
++void *
++haiku_window_create_window(int width, int height, const char *title, bool resizable)
++{
++	sUnpause = create_sem(0, "vk unpause");
++	sAppReady = create_sem(0, "vk app ready");
++	sAppThread = spawn_thread(app_thread, "vk app", B_NORMAL_PRIORITY, NULL);
++	if (sAppThread < 0 || resume_thread(sAppThread) != B_OK)
++		return NULL;
++	acquire_sem(sAppReady);
++	delete_sem(sAppReady);
++
++	BRect frame(100, 100, 100 + width - 1, 100 + height - 1);
++	sWindow = new SampleWindow(frame, title, resizable);
++	SampleView *view = new SampleView(sWindow->Bounds());
++	sWindow->AddChild(view);
++	sWindow->Show();
++	// wait until the window runs, so its view has its size
++	if (sWindow->Lock())
++		sWindow->Unlock();
++	return view;
++}
++
++bool
++haiku_window_quit_requested(void)
++{
++	return atomic_get(&sQuit) != 0;
++}
++
++bool
++haiku_window_paused(void)
++{
++	return atomic_get(&sPaused) != 0;
++}
++
++void
++haiku_window_wait_unpause(void)
++{
++	acquire_sem_etc(sUnpause, 1, B_RELATIVE_TIMEOUT, 100000);
++}
++
++void
++haiku_window_destroy_window(void)
++{
++	if (sWindow != NULL && sWindow->Lock())
++		sWindow->Quit();
++	sWindow = NULL;
++	if (sAppThread >= 0) {
++		// SampleApp::QuitRequested() refuses; quit the looper directly
++		if (be_app != NULL && be_app->Lock()) {
++			be_app->Quit();
++			be_app->Unlock();
++		}
++		status_t status;
++		wait_for_thread(sAppThread, &status);
++		sAppThread = -1;
++	}
++	delete_sem(sUnpause);
++}
+diff --git a/base/haiku_window.h b/base/haiku_window.h
+new file mode 100644
+index 0000000..7aba50c
+--- /dev/null
++++ b/base/haiku_window.h
+@@ -0,0 +1,27 @@
++/*
++ * SPDX-License-Identifier: MIT
++ * Beacon: a Haiku window for the samples (Mesa's Haiku view surfaces).
++ */
++#ifndef HAIKU_WINDOW_H
++#define HAIKU_WINDOW_H
++
++#include <stdbool.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Opens a titled window of the given client size; returns its BView, or NULL. */
++void *haiku_window_create_window(int width, int height, const char *title, bool resizable);
++/* The window was closed, or Esc / Q was pressed. */
++bool haiku_window_quit_requested(void);
++/* Space toggles a pause. */
++bool haiku_window_paused(void);
++void haiku_window_wait_unpause(void);
++void haiku_window_destroy_window(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/base/vulkanexamplebase.cpp b/base/vulkanexamplebase.cpp
+index d172f88..be0f474 100644
+--- a/base/vulkanexamplebase.cpp
++++ b/base/vulkanexamplebase.cpp
+@@ -7,6 +7,9 @@
+ */
+ 
+ #include "vulkanexamplebase.h"
++#if defined(__HAIKU__)
++#include "haiku_window.h"
++#endif
+ 
+ #if defined(VK_EXAMPLE_XCODE_GENERATED)
+ #if (defined(VK_USE_PLATFORM_MACOS_MVK) || defined(VK_USE_PLATFORM_METAL_EXT))
+@@ -677,6 +680,10 @@ void VulkanExampleBase::renderLoop()
+ #elif defined(VK_USE_PLATFORM_HEADLESS_EXT)
+ 	while (!quit)
+ 	{
++#if defined(__HAIKU__)
++		if (haiku_window_quit_requested())
++			break;
++#endif
+ 		auto tStart = std::chrono::high_resolution_clock::now();
+ 		render();
+ 		frameCounter++;
+@@ -1031,6 +1038,10 @@ VulkanExampleBase::~VulkanExampleBase()
+ 		vks::debug::freeDebugCallback(instance);
+ 	}
+ 	vkDestroyInstance(instance, nullptr);
++#if defined(__HAIKU__) && defined(VK_USE_PLATFORM_HEADLESS_EXT)
++	if (swapChain.haikuView != nullptr)
++		haiku_window_destroy_window();
++#endif
+ #if defined(_DIRECT2DISPLAY)
+ 
+ #elif defined(VK_USE_PLATFORM_DIRECTFB_EXT)
+@@ -3460,6 +3471,12 @@ void VulkanExampleBase::createSurface()
+ #elif defined(VK_USE_PLATFORM_XCB_KHR)
+ 	swapChain.initSurface(connection, window);
+ #elif (defined(_DIRECT2DISPLAY) || defined(VK_USE_PLATFORM_HEADLESS_EXT))
++#if defined(__HAIKU__)
++	// Beacon: open the window the swapchain presents into
++	if (swapChain.haikuView == nullptr && getenv("BEACON_VK_HEADLESS") == nullptr) {
++		swapChain.haikuView = haiku_window_create_window(width, height, getWindowTitle().c_str(), false);
++	}
++#endif
+ 	swapChain.initSurface(width, height);
+ #elif defined(VK_USE_PLATFORM_SCREEN_QNX)
+ 	swapChain.initSurface(screen_context, screen_window);
+diff --git a/examples/triangle/triangle.cpp b/examples/triangle/triangle.cpp
+index 76593d4..f5afa20 100644
+--- a/examples/triangle/triangle.cpp
++++ b/examples/triangle/triangle.cpp
+@@ -1242,7 +1242,7 @@ int main(const int argc, const char *argv[])
+ 	delete(vulkanExample);
+ 	return 0;
+ }
+-#elif defined(__linux__) || defined(__FreeBSD__)
++#elif defined(__linux__) || defined(__FreeBSD__) || defined(__HAIKU__)
+ 
+ // Linux entry point
+ VulkanExample *vulkanExample;
+diff --git a/external/tinygltf/tiny_gltf.h b/external/tinygltf/tiny_gltf.h
+index dc2c48c..ac2d583 100644
+--- a/external/tinygltf/tiny_gltf.h
++++ b/external/tinygltf/tiny_gltf.h
+@@ -1575,7 +1575,7 @@ class TinyGLTF {
+ 
+ #endif
+ 
+-#elif !defined(__ANDROID__) && !defined(__OHOS__)
++#elif !defined(__ANDROID__) && !defined(__OHOS__) && !defined(__HAIKU__)
+ #include <wordexp.h>
+ #endif
+ 
+@@ -2565,7 +2565,7 @@ std::string ExpandFilePath(const std::string &filepath, void *) {
+ #else
+ 
+ #if defined(TARGET_OS_IPHONE) || defined(TARGET_IPHONE_SIMULATOR) || \
+-    defined(__ANDROID__) || defined(__EMSCRIPTEN__) || defined(__OHOS__)
++    defined(__ANDROID__) || defined(__EMSCRIPTEN__) || defined(__OHOS__) || defined(__HAIKU__)
+   // no expansion
+   std::string s = filepath;
+ #else

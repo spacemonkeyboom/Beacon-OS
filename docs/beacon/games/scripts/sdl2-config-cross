@@ -1,0 +1,8 @@
+#!/bin/sh
+# Beacon games: sdl2-config for the cross sysroot (answers from pkg-config).
+case "$1" in
+--version) exec pkg-config --modversion sdl2 ;;
+--cflags) exec pkg-config --cflags sdl2 ;;
+--libs) exec pkg-config --libs sdl2 ;;
+--prefix) echo /boot/system ;;
+esac

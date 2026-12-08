@@ -1,0 +1,18 @@
+--- ../Vulkan-Loader-1.4.367/loader/wsi.c	2026-10-30 10:54:36.000000000 -0400
++++ loader/wsi.c	2026-12-04 23:54:03.230946245 -0500
+@@ -1472,6 +1472,15 @@
+ 
+     const struct loader_struct_type_info ci_types[] = {
+         {VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT, sizeof(VkHeadlessSurfaceCreateInfoEXT)},
++#if defined(__HAIKU__)
++        // Beacon: Mesa's Haiku view surfaces chain a VkHaikuSurfaceCreateInfoMESA
++        // (Mesa's <vulkan/vk_haiku_surface.h>: sType, pNext, VkFlags flags, void *view)
++        // to VkHeadlessSurfaceCreateInfoEXT. It has to be copied along, or surface
++        // creation fails with VK_ERROR_EXTENSION_NOT_PRESENT. Same layout as
++        // VkHeadlessSurfaceCreateInfoEXT plus one pointer (the haiku-pi project's
++        // loader patch does the same).
++        {(VkStructureType)1000256900, sizeof(VkHeadlessSurfaceCreateInfoEXT) + sizeof(void *)},
++#endif
+     };
+     result = copy_surface_create_info(loader_inst, icd_surface, pCreateInfo, sizeof(ci_types) / sizeof(ci_types[0]), ci_types,
+                                       "VkHeadlessSurfaceCreateInfoEXT", pAllocator);

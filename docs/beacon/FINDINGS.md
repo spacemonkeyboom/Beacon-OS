@@ -40,6 +40,21 @@ Left out for now: EFI loader memory-map changes (our loader boots fine),
 PCI/xHCI MSI rework, UR-DP1000-only changes, the PLIC IRQ limit (we reserve
 1024 vectors).
 
+### poll() wrote POLLNVAL/POLLERR/POLLHUP into `pollfd.events`: libevent spun on closed FDs (Netfarer "IPC I/O" threads at a whole core each) (2026-12-04) — cause and userland fix confirmed on the board (Orange Pi RV); kernel fix pending (image test-ipcspin-2026-12-04)
+* **Seen:** during YouTube plus opening and closing windows, Netfarer's "IPC I/O Parent" thread and one content process's "IPC I/O Child" each used a whole core, nearly all of it kernel time (top: 188 ms user / 4641 ms kernel per 5 s). Video stuttered and the board reached 74 C, so the thermal guard throttled the CPU to 750 MHz. Repro: kill any one content process of a test copy (`kill -9`). Within a second the parent's IPC I/O thread goes from ~2 % to ~80 % of a core (6.5 s kernel per 8 s) and stays there. `stsample`: 84 % of samples in `_kern_poll` <- libevent `event_base_loop`. `strace` of the thread: 1252 `poll()` calls in 2 s, each returning at once with `{fd=85, revents=POLLNVAL}`. `fdinfo` showed that fd 85 no longer existed. Killing a second process added a second stale fd (127). Its history in the trace: `recvmsg(127)` = 0 (peer gone), then `ChannelPosix::CloseLocked()` → `StopWatchingFileDescriptor()` (`event_del`) → `close(127)`. Yet 127 stayed in every later `poll()`. Any channel close does this, not just a crash (a tab, window or preallocated process going away). That is why it shows up "when opening windows". The spin lasts until the fd number gets reused.
+* **Why:** `common_poll()` (`src/system/kernel/events/wait_for_objects.cpp`) did `fds[i].events |= POLLNVAL | POLLERR | POLLHUP`, and `_user_poll()` copies the whole array back to userland. POSIX makes `events` input only. libevent's poll backend (`poll.c`; Netfarer uses the system libevent 2.1.12, built without kqueue, so it uses poll) keeps one pollfd array across calls. `poll_del()` clears POLLIN/POLLOUT and drops the fd only `if (!pfd->events)`. With the kernel's extra bits `events` never became 0, so libevent assumed another event still wanted the fd and kept it. After `close()` the fd reported POLLNVAL on every call, libevent dispatched to no one, and the loop spun. Upstream Haiku has the same code (since the 2008 change "common_poll() always selects POLLERR and POLLHUP"). Any program that reuses its pollfd array and tests `events` (libevent, and others) hits this. Not related to AF_UNIX: the unix socket code noted earlier (`UnixStreamEndpoint::Send` notifyWrite tests the wrong variable) is a separate, harmless oddity.
+* **Fix (kernel):** keep the always-reported bits in `select_info.selected_events` only and compute `revents` from that, leaving `fds[i].events` untouched (`common_poll()`, 2 hunks; patch `local-build/ipcspin_v1/0001-kernel-poll-keep-events-input-only.patch`).
+* **Userland proof:** `local-build/ipcspin_v1/c/pollfix.c`, an LD_PRELOAD shim that restores `events` after `poll()` (same effect as the kernel fix). On the board, killing two content processes with the shim loaded left the parent's IPC I/O thread at 61 ms user / 121 ms kernel per 8 s (1.5 % of a core, vs 81 % before), with 83 polls in 3 s and no POLLNVAL. (Haiku's LD_PRELOAD separates libraries with a space, not a colon.)
+* **Test (image):** flash test-ipcspin-2026-12-04, play YouTube, open and close windows, `kill -9` one content process. Each IPC I/O thread should stay at a few % of a core (`ps -a` UTime/KTime).
+
+### Boot loader crash when the first candidate boot partition does not mount (GitHub issue #1, 2026-12-06) — fix compiled, pending board test
+
+* **Seen:** VisionFive 2 booting Beacon 0.5.1 from a USB stick through U-Boot EFI + GRUB chainload: the EFI loader faulted ("Store/AMO access fault", address 8) while trying file systems on the stick's first partition, and the board reset.
+* **Why:** `platform_get_boot_partitions()` (EFI, and the same pattern on every other platform; upstream Haiku code from 2021) inserted candidate partitions into `bootPartitions` while they stayed in `gPartitions`. A boot `Node` has one list link, so both lists were corrupted. When the first candidate failed `Partition::Mount()`, `get_boot_file_system()` called `gPartitions.Remove()` on a node that was really in `bootPartitions` (previous == NULL but not `gPartitions`' head) and wrote through a NULL link. Normal boots never hit it because the ESP (first candidate) mounts as FAT and the loop moves on without removing it.
+* **Trigger here:** the stick still held a valid GPT from earlier use in sectors Beacon's image leaves zero (LBA 1-3), so the image had most likely been written by a tool that skips zero blocks, leaving stale data in the FAT; the ESP no longer mounted. Also note `device_contains_partition()` accepts any non-GPT partition that fits in the device size, so candidates can come from other disks (follow-up).
+* **Fix:** platforms now move candidates (`Remove` from the source list, then `Insert`); `get_boot_file_system()` removes a failed candidate from `bootPartitions` and returns the remaining candidates (including the mounted one) to `gPartitions`. Files: `src/system/boot/loader/vfs.cpp`, `src/system/boot/platform/*/devices.cpp`.
+* **Workaround for users:** write images with plain `dd` (no sparse/zero skipping) or wipe the stick first (`wipefs -a` or `sgdisk --zap-all`).
+
 ## USB
 
 ### VIA VL805 xHCI (on PCIe) — confirmed
@@ -102,6 +117,108 @@ request but leaves it on `sc_bcdc_rxctlq`; the waiter times out and the
 entry is used after free. We accept and truncate like Linux
 (`brcmf_proto_bcdc_cmplt()`). `dev/ic/bwfm.c`. (Not triggered on our board
 so far; worth fixing upstream.)
+
+### Every firmware command times out after ~36 h: BCDC request id overflow — confirmed
+*Cause found in the board log (test-07, 2026-12-06); fix confirmed on the
+Orange Pi RV with test-w511fix-2026-12-06 (built from the fixed tree):
+75000 firmware commands in 13 min (past the 65536 wrap), 0 slow calls,
+0 txctl errors, Wi-Fi still pinging afterwards. Test tool:
+~/beacon/local-build/wifi-txctl_2026-12-06/tool/scanpoll.cpp (asks for the
+scan results in a loop; each call is one "sta_info" command).*
+* **Seen:** Orange Pi RV, uptime 1 day 17 h, Wi-Fi associated and passing
+  data, but the syslog had a `bwfm: timeout waiting for txctl response` +
+  `bwfm: tx failed` pair **exactly every 2 s** (29-31 per minute in all 264
+  one-minute stats windows, 7936 pairs in 4.4 h), idle or not. The frames
+  did go out (the driver's "sent" counter rose by 30 a minute) and data
+  frames kept arriving, so SDIO, interrupts and credits were fine.
+* **Why:** the BCDC command header carries a 16-bit request id
+  (`BWFM_BCDC_DCMD_ID_SET()` masks with 0xffff), but OpenBSD keeps
+  `sc_bcdc_reqid` in an `int` and matches replies with
+  `ctl->reqid != BWFM_BCDC_DCMD_ID_GET(flags)`. From command 65536 on, the
+  firmware echoes only the low 16 bits and no reply ever matches again; each
+  command waits 1 s and fails until the driver is reloaded. The Deskbar
+  polls the link (SIOCGIFMEDIA) every 2 s and each poll sends a `sta_info`
+  query (`bwfm_update_nodes()`), so 65536 commands take about 36.4 h. While
+  wrapped, key installs (group rekey), the link watchdog's rejoin, scans and
+  every ioctl also fail or stall for 1 s each.
+* **Fix:** wrap the id at 16 bits like Linux brcmfmac (`u16 reqid` in
+  `bcdc.c`), `bwfm_proto_bcdc_next_reqid()`. The failure log now names the
+  command and request id and is limited to the first 20 failures, then one in
+  100 with the total; the duplicate "tx failed"/"txctl failed" lines are
+  gone. `dev/ic/bwfm.c`. The same overflow is in OpenBSD's `bwfm.c`.
+
+### Wi-Fi round trips never under 10 ms: the SDIO card interrupt never fires — pending
+*Measured on test-07 (2026-12-06); adaptive poll in test-wifi-2026-12-06b, not yet flashed.*
+* **Seen:** Wi-Fi only, fresh boot: `ping -i 0.2 -c 3000` to the gateway
+  0 % loss but median 10.5 ms (min 2.1, p99 111, max 221 ms); a 64 MB HTTP
+  download from a LAN host 87 s = 0.77 MB/s (~6 Mbit/s), SHA-256 correct;
+  ping during the download stayed at 10.3 ms.
+* **Why:** the in-band SDIO card interrupt never reaches the host: dw_mmc
+  logs `host SDIO interrupt on (... 0 seen so far)` and its counter stays 0,
+  and the bus manager logs `card interrupt found by polling INT_PENDING
+  (0x02); the host SDIO interrupt did not fire`. RX is served only by the
+  bwfm bus thread's 10 ms poll, hence the 10 ms floor. The Linux DT for this
+  board has no `cap-sdio-irq` on mmc0 and a TODO for the out-of-band IRQ on
+  GPIO21, so Linux polls here too. Why DAT1 never latches (SEPINT, pin mux,
+  controller) is still open.
+* **Fix (workaround):** as Linux's polled `sdio_irq_thread()`: poll again
+  after 1 ms while frames move, back off by doubling to 10 ms when idle
+  (`bwfm_sdio_poller()`, `dev/sdmmc/if_bwfm_sdio.c`). Idle cost unchanged.
+  The real fix is the OOB host-wake interrupt on GPIO21 (needs the GPIO
+  interrupt support) or a working in-band interrupt.
+
+### A Wi-Fi network joined from the Deskbar is not joined again after a restart — pending
+*Causes found by reading the code and on the board (2026-12-06/07); fixes
+built, the last one not yet on a board.* The maintainer joined from the
+Deskbar menu; after a software restart there was no
+`/boot/system/settings/network/wireless_networks` and no rejoin. Three
+causes, all upstream behaviour:
+1. **The password dialog does not store the network unless asked.** In
+   wpa_supplicant's `_SuccessfullyJoined()` (Haiku fork,
+   `wpa_gui-haiku/main_haiku.cpp`) the keystore entry and
+   `BNetworkRoster::AddPersistentNetwork()` (-> net_server -> the
+   `wireless_networks` file) depend on `persistent` = true, i.e. "Store this
+   configuration" ticked, and the box (`WirelessConfigDialog.cpp`) starts
+   unticked. Beacon's rebuild ticks it by default.
+2. **With OpenBSD wlan drivers the network was never stored even when
+   ticked.** These drivers join through `IEEE80211_IOC_HAIKU_JOIN` (the
+   kernel's net80211 does the WPA handshake), so wpa_supplicant has no
+   interface of its own and `_SuccessfullyJoined()` runs with
+   `interface == NULL`. At e952d309 (the source of HaikuPorts
+   2.10.haiku.3-3) that path saved the password to the keystore and
+   **returned before `AddPersistentNetwork()`**. Seen on the board
+   (test-gpupresent-2026-12-07, 3-4 installed): joined with the box ticked,
+   `keystore_database` was updated, no `wireless_networks`, and net_server
+   reported 0 stored networks (`BNetworkRoster::GetNextPersistentNetwork()`,
+   tool `~/beacon/local-build/wpa-persist_v2/tool/netlist.cpp`). The later
+   upstream fork calls `AddPersistentNetwork()` there too; Beacon's
+   rebuild 2.10.haiku.3-5 has the same change (checked: two call sites in
+   `main_haiku.o` at -O0, one before).
+3. **net_server never auto-joins with OpenBSD wlan drivers.** Stored
+   networks are joined by `NetServer::_AutoJoinNetwork()`, which
+   `AutoconfigLooper` starts only on a `B_NETWORK_WLAN_SCANNED`
+   notification. The FreeBSD wlan glue sends it; the OpenBSD glue
+   (`ieee80211_haiku.cpp`) had it under `#if 0`, so with broadcomfullmac,
+   iwx/iwm (idualwifi7260), iaxwifi200, iprowifi3945 and aic8800 a stored
+   network was never joined at boot (and `BNetworkDevice::Scan(true)` only
+   returned on its timeout). Fix: `ieee80211_end_scan()` queues a task
+   (`ic_haiku_scan_task`) that sends `B_NETWORK_WLAN_SCANNED`
+   (`ieee80211_node.c`, `ieee80211.c`, `ieee80211_var.h`,
+   `ieee80211_proto.h`, `ieee80211_haiku.cpp` in
+   `src/libs/compat/openbsd_wlan/net80211/`). In test-gpupresent-2026-12-07.
+
+The package (`data/beacon/packages/wpa_supplicant-2.10.haiku.3-5-riscv64.hpkg`,
+patch and source tarball beside it) replaces the HaikuPorts package on
+riscv64 (`BeaconAddWpaSupplicant` in `build/jam/DefaultBuildProfiles`).
+**Pitfall:** packed on Linux from a plainly extracted tree, the package had
+no Haiku file attributes and the Deskbar said "Application could not be
+found"; the packing recipe that keeps them is in
+`data/beacon/packages/README.md`.
+Saving also needs `B_NETWORK_WLAN_JOINED` within wpa_supplicant's 15 s join
+timeout (sent when net80211 sets the link up). Beacon's Disconnect, rejoin
+watchdog and wrong-password changes never remove stored networks.
+**To test:** join from the Deskbar with the box ticked, check that
+`wireless_networks` exists, restart, and see the board rejoin by itself.
 
 ### Firmware roaming off
 net80211 selects the BSS and runs the handshake; firmware roaming can change
@@ -213,6 +330,40 @@ be a statement (`do { } while (0)`) or an `if/else` breaks.
   `src/add-ons/media/plugins/Jamfile`; docs/beacon/WAVE511-DECODE.md
   "Media Kit add-on".
 
+### Wave511 decoder core ran at 500 MHz: the CPU boost raised its divider; now 750 MHz like Linux (2026-12-04) — pending (compile-tested, not yet on a board)
+* **Seen:** the Wave511 core clock (`wave511_vce`, SYS clock 72) is a /1../7
+  divider of PLL0 (reset value 2). The firmware leaves PLL0 at 1.0 GHz, so
+  the core runs at 500 MHz. Beacon's loader raises PLL0 to 1.5 GHz and keeps
+  every PLL0 child at or below its old rate, so it moves this divider 2 -> 3:
+  still 500 MHz. Linux mainline sets PLL0 to 1.5 GHz in jh7110-common.dtsi
+  (`assigned-clock-rates`) and never touches the divider, so JH7110 boards
+  on Linux decode at 750 MHz. RenkuOS PR #689 (ee02e81df5) caps the VPU at
+  750 MHz "as in Linux" and measured 1080p H.264 at 5.40 ms/frame at
+  687 MHz vs 6.55 at 458 and 7.77 at 344 MHz.
+* **Rating:** the JH7110 datasheet (v1.61) clock-structure figure draws
+  `clk_vdec_cclk` at 625 MHz and `clk_vdec_axi` / `bclk` at 409.6 MHz, and
+  table 5-6 gives "Video Decoder 400 MHz" max. The 400 MHz line matches the
+  bus clocks; Beacon has those at bus_root / 3 = 396 MHz and does not change
+  them. The core clock limit follows what Linux and RenkuOS run (750 MHz),
+  which is above the datasheet's drawn 625 MHz: if the board shows decode
+  errors or hangs, set `vpu_clock_mhz 625` (it gives 500 MHz at PLL0
+  1.5 GHz, the old rate) and report it.
+* **Fix:** at attach, with the vpu_dec resets still held, the driver sets the
+  divider to ceil(PLL0 / limit) (limit 750 MHz; PLL0 from the
+  jh7110_clock_reset module, or read from the SYS syscon), gate off while
+  writing. PLL0 and every other clock are not written. JH7110S (VisionFive 2
+  Lite): unchanged unless the settings ask. Override:
+  `~/config/settings/kernel/drivers/wave511_jh7110` with `vpu_clock_mhz <n>`
+  (100..750, or 0 = leave as found). Syslog: `VCE clock: PLL0 1500 MHz
+  (clock_reset), divider 3 -> 2, 500 -> 750 MHz`; every 600 decoded frames
+  and at close: `stream timing (...): ... DEC_PIC x.xx ms/frame avg`.
+* **Files:** `src/add-ons/kernel/drivers/video/wave511_jh7110/syscrg.cpp`
+  (`set_vce_divider()`), `decode.cpp` (`stream_log_timing()`), `Jamfile`
+  (libfdt for the JH7110S check).
+* **Test:** compare `DEC_PIC` ms/frame on the same 1080p clip with
+  `vpu_clock_mhz 500` and the default; check decode output (checksums) and
+  the SoC temperature during a long 1080p playback.
+
 ### Wave511 streams fail with B_NO_MEMORY after a day of use: one ~94 MiB contiguous area (2026-12-04) — pending (compile-tested)
 * **Seen:** after many Netfarer/YouTube sessions (some processes killed with
   a stream open) every stream failed: `stream: sequence failed: Out of
@@ -287,11 +438,94 @@ be a statement (`do { } while (0)`) or an `if/else` breaks.
   buffers per session (camera, video, display overlay): keep them across
   sessions instead of asking the VM for a long run every time.
 
+### Overlay and Wave511 lose their contiguous memory after hours of use: boot-reserved DMA pool (CMA-like) (2026-12-05) — pending (compile-tested)
+* **Seen:** Orange Pi RV (8 GiB, 3 GiB below 4 GiB), image
+  test-renku-2026-12-04, after hours of Netfarer:
+  `vm_page_allocate_page_run(): Failed to allocate run of length 3060 (0
+  785920) in second iteration`, then `dc8200_overlay: ERROR: pool:
+  create_area failed: Out of memory` (repeated). 3060 pages = the overlay's
+  12 MiB pool; Wave511 needs a 23 MiB task buffer and ~100 MiB per 1080p
+  stream, also contiguous below 4 GiB.
+* **Why:** Haiku never moves pages. Wired slab areas and user pages spread
+  over low memory, so after long uptime no free run of 12-23 MiB exists
+  below 4 GiB until reboot. Wave511's parking (entry above) only helps once
+  a first stream got its memory, and the overlay and Wave511 could not share
+  it. Linux uses CMA for this.
+* **Fix:** the kernel reserves one contiguous region below 4 GiB at the
+  start of `main2()`, before drivers and userland run (256 MiB with >= 3.5
+  GiB RAM, 160 MiB >= 1.5 GiB, 96 MiB >= 768 MiB, only on FDT root
+  `starfive,jh7110*`; driver settings file `beacon_dma_pool`, `size_mib N`,
+  0 = off; max a quarter of low RAM). Dedicated pages, handed out by a
+  private built-in module `generic/beacon_dma_pool/v1` (alloc/free/stats;
+  best fit from the bottom, long-lived blocks at the top; `CLEAR` flag; KDL
+  `dmapool`). `dc8200_overlay` takes its streaming pool (long-lived,
+  cleared before userland can clone it) and stage-1 picture from it;
+  `wave511_jh7110` takes every DMA buffer from it and returns pool blocks
+  straight to the pool at stream close (only fallback areas are still
+  parked). No pool or pool full: `create_area(B_32_BIT_CONTIGUOUS)` as
+  before. No public header or ABI change.
+* **Files:** `src/system/kernel/vm/beacon_dma_pool.cpp` (new),
+  `headers/private/kernel/vm/beacon_dma_pool.h` (new),
+  `headers/private/drivers/beacon_dma_pool.h` (new),
+  `src/system/kernel/main.cpp`, `src/system/kernel/module.cpp`,
+  `src/system/kernel/vm/Jamfile`,
+  `src/add-ons/kernel/drivers/graphics/dc8200_overlay/dc8200_overlay.cpp`
+  (`contiguous_alloc()`, `contiguous_free()`, `ensure_pool()`,
+  `show_overlay()`, `uninit_driver()`) and its `Jamfile`,
+  `src/add-ons/kernel/drivers/video/wave511_jh7110/decode.cpp`
+  (`dma_pool()`, `dma_create()`, `dma_delete()`, `dma_put()`,
+  `wave511_stream_shutdown()`). Design and test: `docs/beacon/DMA-POOL.md`.
+* **Test:** boot log `beacon_dma_pool: 256 MiB at ...`; overlay log
+  `pool: ... (Beacon DMA pool)`; hours of Netfarer with repeated hardware
+  video open/close (and `kill -9` with a stream open) and
+  `dc8200_overlay_test stream`: no pool failure or fallback lines, and
+  `stream: closed; driver DMA` returns to the same value each time.
+* **Reusable:** any Haiku-family kernel on SoCs without an IOMMU (camera,
+  video, display, JPEG): reserve early, sub-allocate, fall back to
+  `create_area`.
+
 ## Translators
 
-### JPEGTranslator crashes on riscv64 — open
-`JPEGTranslator::Decompress` segfaults (Tracker dies when the desktop
-background is a JPEG). We ship BMP wallpapers until it is fixed.
+### riscv64 `__swap_float()` ignored its argument: JPEG/GIF decodes crashed (2026-12-05) — cause confirmed on the board (Orange Pi RV); libroot fix built, pending in an image
+* **Seen:** Tracker died with a JPEG wallpaper (rv27, "JPEGTranslator crashes on riscv64"). On the board, `BTranslationUtils::GetBitmap()` crashes for every JPEG (baseline, progressive, gray, CMYK, the rv27 EXIF wallpaper) and every GIF, in `memcpy` called from `BBitmapStream::WriteAt()`, fault address 0x68020000. `translate in.jpg out bits` works, PNG/TGA/PSD/WebP work.
+* **Why:** `src/system/libroot/os/arch/riscv64/byteorder.S` swapped the integer register `a0` and returned. riscv64 Haiku uses the LP64D ABI: a `float`/`double` argument and result are in `fa0`, so `__swap_float()`/`__swap_double()` returned their argument unchanged and `B_HOST_TO_BENDIAN_FLOAT()` was a no-op. JPEG/GIF/BMP translators write the `TranslatorBitmap` bounds with that macro; `BBitmapStream` swaps them back with `swap_data()` (a real byte swap), gets bounds of ~1e-38, allocates a 1x1 bitmap and copies the whole picture into it. PNG/TGA/PSD fill the header another way, which hid the bug. Not JPEG and not libjpeg-turbo.
+* **Fix:** `fmv.x.w`/`fmv.x.d` the value into `a0`, swap, keep the high word for floats, `fmv.w.x`/`fmv.d.x` back. Same symbols and signatures. Verified on the board by linking the fixed functions into a test program (they pre-empt libroot's): all JPEG variants and GIF decode (1168x784 EXIF JPEG in 115 ms). New Beacon translators (SVG, FFmpeg images) write the header with an explicit bit-pattern swap so they work on either libroot.
+* **Reusable:** any LP64D port that copied the rv8 integer bswap routines for the float swap helpers (check every `__swap_float` written in assembly on a hard-float ABI). Symptom: translator bitmaps with tiny or zero bounds.
+* **Files:** `src/system/libroot/os/arch/riscv64/byteorder.S`; test tools `~/beacon/local-build/media-tools_v1/` (`swaptest`, `mediaprobe`, `wtrace`).
+
+### The FFmpeg media add-on was silently missing on riscv64 (2026-12-05) — confirmed on the board (userland: add-on + libs from a RAM file system)
+* **Seen:** MediaPlayer on Beacon only played `.au`/raw WAV; no MP4/MKV/MP3 reader.
+* **Why:** `build/jam/BuildFeatures` enables the `ffmpeg` feature only for `ffmpeg6_devel`. riscv64 build-packages have `ffmpeg 4.3-2`, so the feature was "unavailable" and `ffmpeg@ffmpeg` dropped out of the image without an error. HaikuPorts' riscv64 `ffmpeg-4.3-2` also needs `libssl.so.1.1`, which the image (OpenSSL 3) lacks.
+* **Fix:** riscv64 falls back to `ffmpeg_devel` 4.3 for headers/link (the add-on still has its `LIBAVCODEC_VERSION_MAJOR < 60` paths). The image ships Beacon's build of the same version (`ffmpeg 4.3-3`: same sonames and provides; `h264_wave511` hardware H.264 with software fallback; libdav1d for AV1; no OpenSSL). Build and package scripts: `~/beacon/local-build/ffmpeg-media_v1/tools/`.
+* **Also:** `AVCodecDecoder.cpp` used FFmpeg 5/6-only API unconditionally (`ch_layout`, `swr_alloc_set_opts2`, `AV_FRAME_FLAG_INTERLACED`), so the add-on did not compile against 4.3 at all. Added `BEACON_OLD_FFMPEG_API` branches (`channels`/`channel_layout`, `swr_alloc_set_opts`, `interlaced_frame`).
+* **Board result:** 22 video files (H.264, HEVC, AV1, VP8, VP9, MPEG-2, MPEG-4/Xvid, Theora, WMV2, ProRes, MJPEG, FLV1, GIF) and 12 audio formats decode through `BMediaTrack`; 720p software decode: H.264 52 fps, HEVC 44 fps.
+
+### FFmpeg 4.3 against dav1d 1.x (2026-12-05) — confirmed (AV1 webm/mp4 decode on the Orange Pi RV)
+* **Why:** dav1d 1.0 (API 6) replaced `n_frame_threads`/`n_tile_threads` with `n_threads` + `max_frame_delay`; FFmpeg 4.3's `libdav1d.c` no longer compiles.
+* **Fix:** `#if DAV1D_API_VERSION_MAJOR >= 6` branch that sets `n_threads` (and `max_frame_delay = 1` for low-delay), as FFmpeg 5.0 did; `DAV1D_MAX_TILE_THREADS`/`DAV1D_MAX_FRAME_THREADS` (gone in dav1d 1.x, still used by the option table) get fallback defines. Patch `ffmpeg-4.3-libdav1d-api7.patch`. dav1d 1.5 has RISC-V vector assembly, so the K1 (RVV 1.0) boards get fast AV1 without more work.
+
+### New image translators: SVG (nanosvg) and "FFmpeg images" (2026-12-05) — confirmed on the board (SVG; TIFF, JPEG 2000, DDS, EXR, XPM via FFmpeg)
+* `src/add-ons/translators/svg`: SVG -> B_RGBA32 with nanosvg (zlib licence, copied unchanged; `THIRD_PARTY.md`). Paths, shapes, gradients, transforms, viewBox; no `<text>`. Board: the Haiku logo SVG (683x178, gradients) renders in 12.6 ms.
+* `src/add-ons/translators/ffmpeg_image`: one translator for TIFF, JPEG 2000, DDS, OpenEXR, XPM, DPX, JPEG-LS, PAM/PBM, PICT, Sun raster, XWD and 16-bit PCX through the system FFmpeg (dynamic, LGPL). Only FFmpeg's image "pipe" demuxers are accepted (no video/audio claimed); quality 0.3 so native translators win. Probe reads at most 64 KiB.
+* QOI: the HaikuPorts `qoitranslator` package (BSD-2) goes into the image.
+* Not covered: 1-bit PCX (FFmpeg 4.3 rejects it), Radiance HDR (no decoder in 4.3).
+* Both Beacon translators write the `TranslatorBitmap` header with an explicit byte swap of the float bit pattern, so they are correct even on a libroot without the `__swap_float` fix.
+* **Reusable:** both directories depend only on libbe/libtranslation (and FFmpeg for the second); they drop into any Haiku-family tree.
+
+### Wave511 HEVC: FFmpeg side ready, driver patch waiting (2026-12-05) — FFmpeg side confirmed (falls back to software on the current driver); driver patch compile-tested out of tree only
+* `hevc_wave511` (FFmpeg) is the H.264 wrapper with codec HEVC: `hevc_mp4toannexb`, software `hevc` fallback, Main/8-bit only (Main10 and other profiles go straight to software). Drivers that only know H.264 refuse `WAVE511_CODEC_HEVC` (2) at `STREAM_OPEN` with `B_BAD_VALUE`, and the wrapper falls back to software, so it is safe before the driver change.
+* Driver change (`~/beacon/local-build/wave511-hevc_v1/wave511-hevc-driver_v1.patch`, not applied while the clock work is in the driver): `WAVE511_CODEC_HEVC = 2` in `wave511_ioctl.h`; the session remembers the codec; the instance is created as `W_HEVC_DEC` (0x00) instead of `W_AVC_DEC` (0x02); the sequence-change enable/notification mask adds the profile-change bit (5) for HEVC. Register facts from the Chips&Media Wave5 programming model as used by the Linux `wave5` driver, paraphrased (docs/beacon/WAVE511-LINUX.md).
+
+### Wave511 wrappers fall back to software on a long-running board: no contiguous stream task buffer (2026-12-05) — seen on the board; fix belongs to the driver / DMA pool
+* **Seen:** Orange Pi RV, test-renku-2026-12-04 up for days: every `h264_wave511`/`hevc_wave511` stream opened, then `dma: wave511 stream task: 23744 KiB contiguous below 4 GiB failed: Out of memory (... free memory 7.4 GiB, maybe fragmented)`; the wrapper switched to software (correct output, CPU speed).
+* **Why:** the stream task buffer is sized for the 1920x1920 maximum and must be one physical run; see the boot-reserved DMA pool entry above.
+* **Change (FFmpeg side):** the wrappers now pass the stream's coded size as `max_width/max_height` in `WAVE511_STREAM_OPEN` (driver logs `max 1280x720`), so drivers that size buffers per stream can ask for less. The current driver sizes the task buffer independently of it; that needs a driver change (or the DMA pool).
+
+### VideoWallpaper: video under the desktop on the DC8200 overlay (2026-12-05) — built, pending
+* `src/apps/videowallpaper`: decodes with the Media Kit (B_YCbCr422), writes frames into the overlay driver's uncached YUY2 buffers and shows them full screen in colour-key mode *under* the desktop (key RGB 16,0,16). The Desktop gets the key colour and no picture (saved and restored, also after a crash), so Tracker and app_server draw icons and windows as usual and nothing on the CPU composites per frame. Decode thread at B_LOW_PRIORITY, paced by time stamps; pauses when a window covers 85 % of the screen, during the screen saver, and at 68 C (resumes below 63 C). Start: `VideoWallpaper <file>`, stop: `VideoWallpaper --stop`; login job in `data/launch/user`.
+
+### Tracker thumbnails for video (2026-12-05) — built, pending
+* Tracker (`src/kits/tracker/Thumbnails.cpp`) made thumbnails only for `image/*` through translators. Beacon also accepts `video/*`: `BMediaFile` decodes one frame at ~10 % of the duration into B_RGB32 (alpha forced opaque), and it goes through the existing scaling, icon cache and `Media:Thumbnail` WebP attribute path. libtracker now links libmedia (a NEEDED entry; no exported symbol or class layout changed).
 
 ## Audio
 
@@ -300,6 +534,13 @@ background is a JPEG). We ship BMP wallpapers until it is fixed.
   `src/add-ons/kernel/drivers/audio/pwmdac_jh7110/README.md` and
   `HDMI_AUDIO_PLAN.md`. Known: timer feeder sometimes runs up to 30 ms late
   (audible pops); DMA is the planned fix.
+
+### Choosing headphones vs HDMI from the Deskbar volume icon; no jack-detect line on any JH7110 board (2026-12-07) — pending (desklink + hmulti_audio built, RC2 board check open)
+* **What:** right-click the Deskbar speaker: an "Output" submenu lists the outputs of the system audio device with a check mark on the current one (Headphones / HDMI on `pwmdac_jh7110`). Choosing one switches while playing and is kept across reboots by the driver's settings file. `src/bin/desklink/MediaReplicant.cpp` (`_AddOutputMenu()`, `_SetAudioOutput()`); notes in `AUDIO.md`.
+* **How (no new API):** the driver's `B_MULTI_MIX_MUX` control named "Output" becomes a discrete `B_INPUT_MUX` parameter "Output" in the hmulti_audio node. desklink takes the node from `BMediaRoster::GetAudioOutput()`, reads the item list and value from its parameter web and sets the value with `BParameter::SetValue()`, the same path as the pop-up in Media preferences. Devices without such a parameter get no submenu. Binary compatibility: only desklink changed; no header, class layout or exported symbol.
+* **Gotcha (reusable):** hmulti_audio turns any discrete control with two items or fewer into an on/off switch. It writes and reads `multi_mix_value.enable` (a `bool` in the union), not `.mux`. A two-way mux driver must read `value.mux & 0xff` on SET_MIX (the upper bytes can be stale) and return the index in `mux` on GET_MIX (low byte = `enable`). `pwmdac_jh7110` already does both.
+* **No auto-switch:** no JH7110 board here has a headphone-detect signal. VisionFive 2 V1.2A schematic: jack J4 (5-pin PJ322-style) carries only HP_L/HP_R from GPIO33/34 via RC filters; its switch pins go to no GPIO, and the GPIO table lists only GPIO33/34 for audio. The PWM-DAC "codec" in every DT (vendor, mainline VF2, Orange Pi RV) is a dummy `linux,spdif-dit` with no `hp-det-gpios`. The VF2 Lite has no jack. Orange Pi RV: DT only (`&pwmdac { status = "okay"; }`), schematic not checked. Plug/unplug switching needs a board revision with a detect line, or a codec HAT such as the WM8960 (that DT only names the "Headphone Jack" widget, still no detect GPIO).
+* **Stale add-on copy (fixed, same day):** hmulti_audio saves its own copy of parameter values only when the node is destroyed (clean media_server quit or shutdown) and replays it at the next start. After a power cut that older copy would override the driver's file and undo the user's last choice. Fix: `MultiAudioNode::_DriverKeepsParameter()` skips the replay for the "Output" `B_INPUT_MUX` of devices under `/dev/audio/hmulti/pwmdac/`, so the driver's settings file decides. Other parameters and other drivers replay as before. Add-on-internal only: a private non-virtual method and a `MultiAudioDevice::Path()` inline. `src/add-ons/media/media-add-ons/multi_audio/MultiAudioNode.cpp`, `MultiAudioNode.h`, `MultiAudioDevice.h`.
 
 ### JH7110 HDMI audio played at half speed (I2S TX0 at 32 fs) (2026-12-04) — confirmed (Orange Pi RV, 0.6: measured 48223-48317 Hz on HDMI, sounds right by ear)
 * **Seen:** Netfarer/YouTube over HDMI "slow, low pitched, crackly, breaks"; the jack on the same stream sounds right. Syslog: `stats (hdmi)` ~24169 Hz measured (= 48339.8 / 2) in every window, also on rv37 (2026-11-20, before the CPU boost; the "normal pitch" check then was by ear). Jack: 48339 Hz.
@@ -1511,3 +1752,726 @@ User-facing how-to: `docs/beacon/CPU-CLOCK.md`.
   (same as launch_daemon and keymap), so it runs but is not listed.
 * **Files:** `src/bin/beacon_splash_render/beacon_splash_render.rdef`,
   `src/bin/beacon_splash_render/Jamfile` (`AddResources`).
+
+## Taken from RenkuOS (2026-12-04)
+
+Code and ideas from RenkuOS (<https://github.com/RenkuOS/Source>, tree
+`9cf5267739`, mostly by atomozero on a Milk-V Mars, JH7110). Review:
+`~/beacon/research/renku-mars_v1/REPORT.md` (local).
+
+### JH7110: no thermal limit at 1.5 GHz; temperature sensor not in the vendor device tree (2026-12-04) — pending (built, image test-renku-2026-12-04 not yet flashed)
+* **Seen (RenkuOS, Milk-V Mars):** at 1.5 GHz the board hangs at about 75 C
+  under load. Beacon's loader runs JH7110 boards at 1.5 GHz (see "CPU ran
+  at 1.0 GHz" above) with no thermal limit at all.
+* **Also:** the StarFive / Orange Pi U-Boot 2021.10 device trees that
+  Beacon boots with (U-Boot's own DT through `bootefi`) have **no**
+  `starfive,jh7110-temp` node, and describe the clocks with the old single
+  `starfive,jh7110-clkgen` node (other numbers than the mainline
+  `starfive,jh7110-syscrg` binding). A driver that follows the device tree
+  (RenkuOS' `jh7110_thermal`, `jh7110_clock_reset`) finds nothing there.
+* **Fix:** took RenkuOS' `jh7110_clock_reset` module (unchanged, MIT) and
+  `jh7110_thermal` driver (MIT). Beacon changes: on vendor DTs the sensor
+  driver attaches to the `starfive,jh7110-clkgen` node and uses the sensor
+  at 0x120e0000 with SYS CRG clocks 129/130 and resets 123/124 (mainline
+  indices = hardware indices) through the module
+  (`JH7110_CLOCK_RESET_HANDLE()`, appended to `fdt_clock_reset.h`). A guard
+  thread reads the sensor once a second: at or above 70 C it halves
+  `cpu_core` (SYS CRG clock 1; divider only, PLL0 and its other children
+  untouched, `cpu_bus` follows as with Linux cpufreq), below 65 C it
+  restores the loader's clock. Logged at most once a minute. Settings file
+  `jh7110_thermal`: `cpu_guard false`, `throttle_c`, `resume_c`. RenkuOS'
+  runtime cpufreq module was **not** taken (it would fight the loader
+  boost). `cat /dev/power/jh7110_thermal/0` shows temperature, guard state
+  and CPU clock; ActivityMonitor now also opens pch/amd/jh7110_thermal
+  (idea from RenkuOS #493) and terminates the text before parsing.
+* **Files:** `src/add-ons/kernel/generic/jh7110_clock_reset/`,
+  `src/add-ons/kernel/drivers/power/jh7110_thermal/`,
+  `headers/private/drivers/fdt_clock_reset.h`,
+  `src/apps/activitymonitor/SystemInfoHandler.cpp`.
+
+### JH7110: SYS CRG reset words read-modify-written by several drivers without a shared lock (2026-12-04) — pending (built, not on a board)
+* **Seen (code review, RenkuOS PowerVR notes):** the SYS CRG reset assert
+  registers `0x2f8 + 4 * (n / 32)` hold 32 resets each. wave511_jh7110
+  (`syscrg.cpp`, resets 47-53), pwmdac_jh7110 (`Engine.cpp`, 96, 101, 102),
+  powervr_jh7110 (21, 22, 27), dw_mmc (64, 65), dwmac (66, 67),
+  StarFive PCIe (30) and the kernel restart path (81) each do their own
+  read-modify-write, at most with local interrupts off. On SMP two drivers
+  writing the same word at the same time can undo each other's bit
+  (e.g. a reset silently re-asserted).
+* **Fix:** wave511_jh7110, pwmdac_jh7110 and powervr_jh7110 now assert and
+  release SYS resets through `generic/jh7110_clock_reset`, which writes
+  under one spinlock and waits for the status bit (1 ms); without the
+  module they fall back to the old local write (now with interrupts off).
+  Today the words these three use overlap only with boot-time writers
+  (PowerVR with PCIe in word 0), so this is preventive. **Follow-up:**
+  move dw_mmc, dwmac, PCIe, cdns3 (STG CRG) and the restart path onto the
+  module too.
+* **Files:** `src/add-ons/kernel/drivers/video/wave511_jh7110/syscrg.cpp`,
+  `src/add-ons/kernel/drivers/audio/pwmdac_jh7110/Engine.cpp`,
+  `src/add-ons/kernel/drivers/gpu/powervr_jh7110/PowerVRDevice.cpp`
+  (`set_sys_resets()`).
+
+### JH7110 PowerVR BXE-4-32 GPU kernel driver (2026-12-04) — pending (built, not on a board)
+* **What:** RenkuOS' `powervr_jh7110` (MIT; `rogue/` from Linux
+  drm/imagination, `GPL-2.0-only OR MIT`, used under MIT), with
+  `powervr_test`, and the firmware `rogue_36.50.54.182_v1.fw` in a separate
+  `powervr_firmware` package (`BEACON_POWERVR_FIRMWARE_DIR`). Key hardware
+  fact from Icenowy Zheng / Dominique Belhachemi: power Rascal and Dust up
+  through `RGX_CR_POWER_EVENT` before releasing the reset, or the SLC, MMU
+  and data masters never run.
+* **Beacon changes:** default GPU clock 396 MHz (RenkuOS defaults to
+  594 MHz; `core_clock_mhz 594` in the `powervr_jh7110` settings file);
+  refuses the JH7110S (VF2 Lite) until tested; SYS resets via the shared
+  lock (above).
+* **Files / docs:** `src/add-ons/kernel/drivers/gpu/powervr_jh7110/`,
+  `docs/beacon/POWERVR.md`.
+
+### app_server: copies to an uncached frame buffer are slow from one core (2026-12-04) — pending (built, not on a board)
+* **Seen (RenkuOS #638, Milk-V Mars):** the JH7110 frame buffer is written
+  without the CPU cache; one core moves about 450 MB/s, four about
+  700 MB/s. Back-to-front copies and bitmap scaling for video windows ran
+  on one core.
+* **Fix:** took #638 unchanged (MIT): `parallel_rows()` splits a row loop
+  over up to three helper threads plus the caller for areas of 256 KB and
+  more, used in `HWInterface::_CopyToFront()` (B_RGB32/B_RGBA32), the
+  nearest-neighbour copy, unscaled `B_OP_COPY` and the non-SIMD bilinear
+  filter. RenkuOS measured 1080p -> 1600x900 nearest neighbour 23.9 ->
+  ~10 ms, bilinear ~60 -> 18.7 ms, with identical checksums. Beacon's
+  DC8200 overlay path (video plane) does not go through this; it helps
+  windowed video without the overlay and all large redraws.
+* **Files:** `src/servers/app/drawing/ParallelRows.{cpp,h}`,
+  `HWInterface.cpp`, `Painter/bitmap_painter/DrawBitmap*.h`.
+
+### PowerVR Vulkan + GL through Zink on the Orange Pi RV: Mesa 26.2.8 pvr cross-built without target LLVM (2026-12-04) — pending (test tree in RAM on the board, not in an image)
+* **What:** Mesa 26.2.8 + RenkuOS' four PR #730 patchsets (Haiku winsys on
+  `powervr_jh7110`, Zink in the Haiku EGL driver, pvr performance, GL frames
+  straight into BGLView), libglvnd 1.7.0 rev 5 merged with Beacon's riscv64
+  patch, Khronos Vulkan-Loader 1.4.367 (HaikuPorts patches), vulkaninfo.
+  Seen on the board (test-renku-2026-12-04, GPU 594 MHz): vulkaninfo lists
+  `PowerVR B-Series BXE-4-32 MC1`, Vulkan 1.2.354, 76 device extensions;
+  100 clears pixel-exact; 600 offscreen cube frames 512x512 correct at
+  268 fps; windowed cube ~110 fps; GLTeapot through Zink 178-184 fps at the
+  default size, 99-103 fps at 800x600 for 60 s (SoC 53.8 C), softpipe 27 fps
+  at the default size. No GPU faults in the syslog. Details: `POWERVR.md`.
+* **Cross-build without target LLVM:** Mesa's imagination driver needs THREE
+  host tools, not two: `mesa_clc`, `vtn_bindgen2` **and `pco_clc`**
+  (`-Dprecomp-compiler=system` looks for all of them). Build them for the
+  host from the *same patched tree* (RenkuOS' pvr-performance patchset
+  changes `pco`) with `-Dmesa-clc=enabled -Dinstall-mesa-clc=true
+  -Dprecomp-compiler=enabled -Dinstall-precomp-compiler=true
+  -Dtools=imagination` and no drivers. Debian's LLVM 19 is enough
+  (Mesa wants >= 15 for CLC); LLVMSPIRVLib must match the LLVM minor
+  (19.1). No root needed: the .debs (`libclang-19-dev`,
+  `libllvmspirvlib-19-dev`, `libllvmspirvlib19.1`, `spirv-tools`,
+  `glslang-tools`) were `dpkg -x`'d into a user folder, `llvm-config` copied
+  into a symlink farm of `/usr/lib/llvm-19` + the extracted clang headers
+  (llvm-config finds its prefix from its own path), plus a
+  `libclang-cpp.so` link and own `.pc` files. libclc is not needed for
+  mesa_clc in 26.x (only rusticl / microsoft-clc).
+* **RenkuOS libglvnd rev 5 hard-codes their build machine:** its HGL
+  `meson.build` hunk sets the private-headers include to
+  `/home/atomozero/haiku-mars-build/...`. Dropped; Beacon's
+  `sys_root`-prefixed path stays. Rev 5 also builds `-Dtls=false` (Haiku
+  gives dlopen()ed libraries dynamic TLS only); Beacon now does the same.
+* **Haiku has no Vulkan WSI in Mesa/the loader** (addressed 2026-12-05 with haiku-pi's Mesa WSI, next entry): pvr exposes no
+  `VK_KHR_surface`/`VK_KHR_swapchain` here, so stock `vkcube` and
+  swapchain samples cannot run (vulkaninfo prints a harmless loader error
+  about `VK_KHR_swapchain`). Beacon's `vkcube_beacon` renders offscreen and
+  blits into a `BBitmap`. GL is unaffected (Zink uses RenkuOS' EGL path).
+* **egl_vendor JSON:** libglvnd resolves a `"./libEGL_mesa.so.0"`
+  library_path relative to the JSON file (as the Vulkan loader does), so
+  `__EGL_VENDOR_LIBRARY_FILENAMES` can point at a JSON anywhere.
+* **Base images ship no libGL/libEGL:** a test tree can live in its own
+  folder with `LIBRARY_PATH`, `VK_DRIVER_FILES`,
+  `__EGL_VENDOR_LIBRARY_FILENAMES`, `PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1`,
+  `GALLIUM_DRIVER=zink` (`docs/beacon/vulkan/vk-env.sh`). Don't put libEGL in
+  `~/config/non-packaged/lib` while Netfarer tests run: its bundled
+  `libGL.so.1` would start finding it.
+* **Quit GL apps with `hey <app> quit`, not `kill`:** a `kill` of GLTeapot
+  logged `GLTeapot killed for a problem in DirectConnected(): Operation
+  timed out` (app_server, BDirectWindow).
+* **Files:** `docs/beacon/vulkan/` (build scripts, PackageInfos, libglvnd
+  patches, vkcube_beacon, GLTeapot build), work tree `~/beacon/vulkan`.
+
+### Vulkan WSI on Haiku: stock vkcube and Sascha Willems samples in Haiku windows on the PowerVR GPU (2026-12-05) — pending (RAM test tree on the Orange Pi RV, not in an image)
+* **What:** `VK_KHR_surface` + `VK_KHR_swapchain` for Mesa's pvr driver on Haiku, reusing the haiku-pi project's MIT Mesa WSI (<https://github.com/haiku-pi/mesa> `rpi4` `7ecda74bc02d`, `wsi_common_haiku.cpp`, `vk_haiku_surface.h`). Apps chain `VkHaikuSurfaceCreateInfoMESA` (sType 1000256900, a `BView *`) to `VkHeadlessSurfaceCreateInfoEXT`. Seen on the board: stock vkcube ~150-175 fps (500x500), Sascha Willems triangle ~66 fps and gears ~52 fps at 1280x720, all drawn correctly in titled windows and quitting with `hey`.
+* **Prior art checked:** Khronos and HaikuPorts have no Haiku surface extension; X512's 2021 lavapipe WSI add-on opened a window of its own (no app API); RenkuOS PRs #725-#730 have no WSI. haiku-pi's API needs no new entry point, so the Khronos loader and existing headless-capable apps (Sascha Willems' `USE_HEADLESS` build) need only a few lines.
+* **Loader gotcha:** Vulkan-Loader 1.4.367 copies each surface create info for its lazily created driver surfaces and **fails `vkCreateHeadlessSurfaceEXT` with `VK_ERROR_EXTENSION_NOT_PRESENT`** if the pNext chain holds a struct it does not know. It must list the Haiku struct (`loader/wsi.c`, size = `sizeof(VkHeadlessSurfaceCreateInfoEXT) + sizeof(void *)` = 32 on LP64; a size of `4 + 3 * 8` = 28 would cut off the view pointer because of padding).
+* **Zero copy needs a wired area:** the WSI hands the driver a `BBitmap` built on its own area (`BBitmap(area_id, ...)`) through `VK_EXT_external_memory_host`. Our `POWERVR_IMPORT_AREA` refuses anything but `B_FULL_LOCK` areas, so haiku-pi's `B_NO_LOCK` would silently fall back to the CPU-copy path; Beacon allocates the area `B_FULL_LOCK`. Cache coherency works without driver flush/invalidate code because the kernel writes back and invalidates every mapped buffer at each submit and wait.
+* **Stock vkcube on Haiku:** `cube.c` needs a platform (`--wsi haiku`), `gettime.h` and `main()` guards for `__HAIKU__`; Vulkan headers must come after `cube_functions.h` defines `VK_NO_PROTOTYPES`. Sascha Willems: tinygltf includes `<wordexp.h>` (Haiku has none); `triangle.cpp` has its own `main()` behind `__linux__`.
+* **Re-tested RenkuOS' known issues:** `occlusionquery` reproduced (fragment job faults at GPU VA 0, `VK_ERROR_DEVICE_LOST`); `computenbody` is not hung but runs at 0.5 fps: 16 KB shared memory + 8 bytes of barrier counters exceeds pco's 75% threshold of the 16 KB local-memory limit, so shared memory is lowered to global memory. Opt-in knob `PVR_SHMEM_SPILL_THRESHOLD` added for the experiment (default unchanged).
+* **Files:** `docs/beacon/vulkan/wsi/` (patches, build/package scripts, PackageInfos, board test script), `docs/beacon/POWERVR.md` ("Vulkan in a Haiku window"), work tree `~/beacon/vulkan` (`pkg/vk-test_v4.tar.gz`, `pkg/hpkg_v3/`).
+
+### PowerVR: the GPU stops starting ("start failed: Out of memory") once memory below 4 GiB is fragmented (2026-12-05) — fixed in source (compile-tested), not yet run on a board
+* **Seen (Orange Pi RV, test-renku-2026-12-04):** after ~10 Vulkan app runs, while another test was streaming video through Wave511, every new Vulkan process failed: syslog `powervr_jh7110: start failed: Out of memory`, vulkaninfo "Failed to detect any valid GPUs". 7.6 GB of RAM was free.
+* **Why:** when the first client opens the GPU, `PowerVRDevice::Start()` calls `FirmwareHeap::Init()`, which creates an 8 MiB `B_32_BIT_CONTIGUOUS` area each time; when the last client closes, it is freed again. Wave511 and the GPU both need contiguous memory below 4 GiB, and file cache/ramfs pages fragment it, so an 8 MiB run may not exist later.
+* **Fix (2026-12-05):** `FirmwareHeap::Init()` now allocates on the first GPU start only, from the boot-reserved Beacon DMA pool (`BEACON_DMA_LONG_LIVED`, top of the pool; `docs/beacon/DMA-POOL.md`), falling back to the old `B_32_BIT_CONTIGUOUS` area when there is no pool or it is full. The memory is kept across GPU power-down/up: `ReleaseMemory()` now calls the new `FirmwareHeap::Clear()` (bookkeeping only), and each later `Init()` clears both bitmaps and zeroes the whole 8 MiB before `_PrepareFirmware()` reloads the image, page table and firmware interface (it already flushes the whole heap with `Sync()` before the MIPS starts). Freed only in `~PowerVRDevice()` (driver unload). The audit found no other per-start contiguous allocation: client buffers are `B_FULL_LOCK`, parameter buffers `B_32_BIT_FULL_LOCK` (not contiguous), GPU page tables and CCBs come out of the firmware heap. Pool budget at 256 MiB is now ~128 MiB used (Wave511 ~100, overlay 12.5, stage-1 picture up to 8, PowerVR 8).
+* **Verify on the board:** syslog shows `powervr_jh7110: firmware memory: 8192 KiB at 0x... (Beacon DMA pool), kept until the driver unloads` once; run `vkcube`/`vulkaninfo` 20+ times while a Wave511 stream plays: every run starts, no `start failed`, `firmware ... started` each time.
+* **Files:** `src/add-ons/kernel/drivers/gpu/powervr_jh7110/PowerVRDevice.{cpp,h}` (marked "Beacon"), driver `README.md`/`THIRD_PARTY.md`, `docs/beacon/DMA-POOL.md`. Backup of the previous files: `~/beacon/archive/powervr-fwheap-backup_2026-12-05/`.
+
+### Vulkan/GL system packages without environment variables (hpkg_v4 for the 0.7 image, 2026-12-05) — pending (built; softpipe fallback checked on the board, GPU path waits for a boot with the firmware-heap fix)
+* **What:** pvr accepts the JH7110's BXE-4-32 (BVNC 36.50.54.182) on Haiku without `PVR_I_WANT_A_BROKEN_VULKAN_DRIVER` (one INFO line per process); Mesa's Haiku EGL tries zink first when `/dev/gpu/powervr_jh7110` exists and neither `GALLIUM_DRIVER` nor `LIBGL_ALWAYS_SOFTWARE` is set, falling back to softpipe. Patch `docs/beacon/vulkan/v4/mesa-beacon-system-driver.patch`; packages `~/beacon/vulkan/pkg/hpkg_v4/`.
+* **No path variables needed:** the HaikuPorts Vulkan-Loader patch searches `vulkan/icd.d` under every `find_paths(B_FIND_PATH_ADD_ONS_DIRECTORY)` result (home + system, non-packaged + packaged); libglvnd's Haiku build has the four `add-ons/opengl/egl_vendor.d` folders built in. Ship the ICD in `add-ons/vulkan/icd.d` and the vendor JSON next to `libEGL_mesa.so.0` with `"./"` paths.
+* **Why gate zink on the device node:** zink on a machine without a usable Vulkan device fails cleanly (screen NULL -> softpipe), but it loads the loader and every ICD and prints two `MESA: error: ZINK:` lines first. The node check keeps VF2 Lite / JH7110S (GPU driver off) and non-JH7110 machines quiet and fast. When the node exists but the GPU can't start (the firmware-heap OOM), the fallback was seen working on the board.
+* **meson DESTDIR gotcha:** `DESTDIR=relative/path meson install -C build` installs under the *build* directory; make it absolute.
+* **Package names:** the `package` tool lowercases resolvables (`lib:libGLESv2` is stored as `lib:libglesv2`), so case in PackageInfos doesn't matter; libglvnd-102 now gives versions for every lib it provides.
+* **Netfarer risk (bundle `nf-release_v1`):** Netfarer bundles `libGL.so.1` + `libGLdispatch.so.0` but **no libEGL**; its launcher puts `$D/lib` first and `/boot/system/lib` (and `~/config/non-packaged/lib`) later in `LIBRARY_PATH`. Its bundled libGL's BGLView `dlopen()`s `libEGL.so.1`; today that fails (`[!] libEGL.so.1 not found`) and every WebGL attempt ends `FEATURE_FAILURE_BGL_INIT` (seen in YouTube/Google/sift logs). With libglvnd in the image, libEGL.so.1 comes from `/boot/system/lib`, so **WebGL starts working in Netfarer**, through Mesa: zink on the GPU on the JH7110, softpipe elsewhere. The bundle's libGLdispatch is a `tls=true` build (exports `_glapi_tls_Current`), the system libEGL is `tls=false`; libEGL only uses the versioned `__glDispatch*` ABI, and GLTeapot with the bundle's libGL/libGLdispatch first + system libEGL rendered without errors on the board (softpipe). Not broken, but a behaviour change: pages that probe WebGL (YouTube player, Google) now create GL contexts, i.e. Mesa start-up cost, extra memory and GPU use next to Wave511 video. The SWGL compositor itself doesn't use GL. To keep the old behaviour: `pref("webgl.disabled", true)` in Netfarer's defaults or `LIBGL_ALWAYS_SOFTWARE=1`/`GALLIUM_DRIVER=softpipe` in its launcher (software WebGL only); cleaner long term: drop the bundled libGL/libGLdispatch and use the system libglvnd.
+* **Files:** `docs/beacon/vulkan/v4/` (build/package/board-test scripts, PackageInfos, patch), `docs/beacon/POWERVR.md` ("System packages for the 0.7 image"), work tree `~/beacon/vulkan` (`src/mesa-26.2.8-wsi_v2`, `build/mesa_wsi_v2`, `stage/mesa_wsi_v2`, `pkg/hpkg_v4{,_tree}`, `board-logs/v4_noenv_*`).
+
+### Tracker: video thumbnails came out blank and no thumbnail was ever stored in `Media:Thumbnail` (2026-12-06) — fixed in source; standalone repro confirmed on the Orange Pi RV, fixed libtracker not yet run as Tracker
+* **Seen (Orange Pi RV, test-07-2026-12-05):** in a Tracker window (list or icon view) image files got thumbnails, but every video got a blank (fully transparent) icon although `Media:Width`/`Media:Height` were written. No file (image or video) ever got a `Media:Thumbnail` attribute, so thumbnails were regenerated at every Tracker start.
+* **Why (1, Beacon code):** `GrabVideoFrame()` created the decoded frame as a `B_BITMAP_NO_SERVER_LINK` bitmap; `ScaleBitmap()` draws it with `BView::DrawBitmap()` into an offscreen view, which needs the bitmap's app_server token. A no-server-link bitmap has none, so nothing was drawn.
+* **Why (2, inherited from Haiku):** in `GenerateThumbnailJob::Execute()`, `status = Translate(..., B_WEBP_FORMAT) == B_OK;` stored 1 on success, and the following `status == B_OK` test then skipped the `WriteAttr()` exactly when the WebP encode worked. (Same line in upstream Haiku's Thumbnails.cpp.)
+* **Fix:** the frame bitmap is a normal (server-linked) `B_RGB32` bitmap; the Translate result is kept as a `status_t`.
+* **Evidence:** board test program `~/beacon/local-build/thumbtest_v1/thumbtest.cpp` (same grab/scale/WebP path): with `B_BITMAP_NO_SERVER_LINK` 0/16384 opaque pixels for all 21 test videos; with the fix 9216/16384 (16:9 letterbox) and a valid ~1.6 KB WebP for H.264, HEVC, AV1, VP8, VP9, MPEG-1/2/4, Xvid, MJPEG, ProRes, Theora, WMV2, FLV1, 3GP (contact sheet `~/beacon/local-build/thumbtest_v1/contact.png`). WebP encode through the translator confirmed separately (`translate s.png x.webp image/webp`).
+* **To confirm in Tracker:** needs the new `libtracker.so` (board copy `~/media-test/lib/libtracker.so.thumbfix`) and a Tracker restart, i.e. the release image.
+* **Files:** `src/kits/tracker/Thumbnails.cpp` (marked "Beacon"). Backup: `~/beacon/archive/tracker-thumb-fix_2026-12-06/`.
+
+### VideoWallpaper: did not pause for the screen saver; failed to start on the software decoder (2026-12-06) — fixed in source, confirmed on the Orange Pi RV (test build)
+* **Seen:** (a) screen saver running, but the decode thread kept using ~0.9 core; (b) after the Wave511 fell back to software, `VideoWallpaper <file>` exited with "General system error".
+* **Why:** (a) it checked `application/x-vnd.Haiku-screenblanker`; the real signature is `application/x-vnd.Haiku.screenblanker` (`SCREEN_BLANKER_SIG`, headers/private/screen_saver). (b) The FFmpeg add-on answers a YCbCr422 request with B_RGB32 (Wave511 and software paths alike), and on the software path a **second** `DecodedFormat()` call on the same BMediaFile fails with B_ERROR, even on a freshly fetched track (probe `~/beacon/local-build/vwtest_v1/fmtprobe.cpp`). VideoWallpaper always asked a second time for RGB32.
+* **Fix:** correct signature; accept an RGB32/RGBA32 answer to the first request and only ask again when the first call fails. The add-on's refusal to renegotiate is still open (other apps that call `DecodedFormat()` twice will hit it).
+* **Evidence (instrumented copy `~/beacon/local-build/vwtest_v1/VideoWallpaperTest.cpp`):** screen_blanker started -> `PAUSE -> 1` within 0.5 s, flips stop; quit -> `PAUSE -> 0`, flips resume. Thermal threshold forced to 50 C -> paused at start. 85 % covering window -> decode thread 1 ms CPU in 5 s, resumes on close. `--stop` with the fixed binary restored `be:bgndimginfo` (xmas wallpaper) and `enabled false`.
+* **Files:** `src/apps/videowallpaper/VideoWallpaper.cpp`. Backup: `~/beacon/archive/videowallpaper-blanker-fix_2026-12-06/`.
+
+### Wave511: VPU hung after ~4100 looped 720p H.264 frames; one corrupted frame earlier (2026-12-06) — confirmed on the Orange Pi RV (driver fix, recovery and wrapper fix, test image test-w511fix-2026-12-06); one rare corruption still open
+* **Seen (test-07 image, VideoWallpaper looping the 5 s `h264-720p.mp4`, 150 frames per loop, seek to 0 at each end):** overlay buffer dump at frame 90 of the first pass showed a macroblock-garbage picture with the burnt-in counter "138" (the software decode of frame 90 is clean and says "90"). After 4128 decoded frames: `DEC_PIC: no interrupt in 2000 ms (pc 0x317fe, seen 0x140)`, `DESTROY_INSTANCE: firmware refused, fail reason 0x1000` x10, `keeping DMA areas (60612 KiB) and the VPU busy until reboot`. The FFmpeg wrapper then fell back to software silently (good), but every later open says `Wave511 unavailable (No such device)` until a reboot. DEC_PIC time had risen from 2.6 to 3.9 ms/frame before the hang. The hang happened around a 9 s pause (no ReadFrames) during the covering-window test.
+* **Leads (first guess, superseded below):** seek/flush on loop (many seeks per minute), idle gap during pause, frame output order after seek. Needs a reboot to re-test.
+* **Reproduced (2026-12-06, after a restart, test-07 image, new stress tool `w511stress` straight on the ioctls; `~/beacon/local-build/w511stress_v1/`):** every pass after the first FLUSH is garbage. Pass 0 of `h264-720p` was bit-exact against the software decode; right after EOS + `WAVE511_STREAM_FLUSH` the first picture was a P/B picture decoded on top of the last picture of the previous pass, and the pass ended with 159 pictures for a 150-frame clip (the original syslog's "4128 decoded ... 4278 fetched" is the same effect). The driver's own counter showed why: within 7 pictures after the seek `bytes_consumed` jumped by ~987 KB (2.87 MB consumed for 1.89 MB fed). With FLUSH every pass, the VPU hung after 42 s (31 seeks) with the **identical signature** of the original report: passes ending with 0 of 150 frames, then `DEC_PIC: no interrupt in 2000 ms (pc 0x317fe, seen 0x140)`, `DESTROY_INSTANCE: firmware refused, fail reason 0x1000`, "keeping DMA areas ... until reboot". Control run, same driver, a new instance (STREAM_OPEN again) instead of FLUSH at every seek: **20,000 frames, 161 opens, 55 mid-stream seeks, 20 pauses of 5-15 s (193 s idle), mixed DECODE timeouts: 0 bad frames, 0 bad PTS, 0 hangs.** So the pauses, the 750 MHz VCE clock, the DMA pool and the copy-out are not the cause; the FLUSH path is.
+* **Why (1, the hang and the garbage):** after `FLUSH_INSTANCE` the driver rewound its ring (rd = wr = ring start) and wrote the rewound `W5_BS_RD_PTR` with the next DEC_PIC. The firmware does not take that: it went on reading at its own position (the end of the previous pass), i.e. stale bytes of the last pass, then bytes the host was overwriting, because the host's free-space count assumed the firmware had restarted at the ring start. The decoder ran on a scrambled bitstream until it hung. wave5 (Linux) never rewinds: after a flush it reads the firmware's pointer with `GET_BS_RD_PTR` and sets wr = rd there (`streamoff_output()` in `wave5-vpu-dec.c`).
+* **Why (2, wrong timestamps):** the driver's PTS FIFO has 64 slots and dropped the oldest entry when full. A 1 MiB ring holds ~80 access units of this clip, so a client that fills the ring got every PTS shifted (seen: all 1500 PTS off by 18 with ring-limited feeding). The FFmpeg wrapper normally stays under 40 AUs, but its counter counts every DEC_PIC result, not decoded pictures.
+* **Why (3, the stutter users saw on the hardware path):** FFmpeg 4.3 sets `best_effort_timestamp` only for decoders with a `.decode` callback; `h264_wave511` uses `.receive_frame`, so every hardware frame reached Haiku's `AVCodecDecoder` with `start_time` = `AV_NOPTS_VALUE` (framehash: `-9223372036854775808` on every frame, software: 0, 33333, ...). VideoWallpaper paces by `start_time`, so it ran unpaced.
+* **Fix (driver, confirmed on the board, test-w511fix-2026-12-06):** `stream_flush()` queries `GET_BS_RD_PTR` after `FLUSH_INSTANCE` and keeps the ring there (rd = wr = firmware pointer; out of range -> new instance). FEED with a PTS takes 0 bytes while the PTS FIFO is full (back-pressure instead of dropping). A DEC_PIC result with decoded index -2 (wave5 `DECODED_IDX_FLAG_SKIP`) pops its PTS. GET_INFO features: `WAVE511_FEATURE_SEEK_KEEPS_RING`, `_PTS_BACKPRESSURE`, `_RECOVER` (ioctl version stays 7). Syslog timing line now also prints displayed/dropped/errors/skipped/flushes/PTS-full and the longest idle gap between stream calls.
+* **Recovery (driver, confirmed: 13 + 10 forced wedges, every one back in ~6 ms, reopen ~195 ms, no reboot):** a stream that timed out no longer keeps the VPU until reboot. At close the driver stops the VPU the wave5 way (`wave5_vpu_reset()`: BUSY cleared by hand, bus requests disabled and drained through the FIO backbone/GDI status, `W5_VPU_RESET_REQ` = all blocks, wait for `W5_VPU_RESET_STATUS` = 0), falls back to cycling the five SYSCRG vpu_dec reset lines if that does not complete, copies `chagall.bin` into its existing firmware area again and re-runs `INIT_VPU` (`wave511_firmware_recover()`, `firmware.cpp`). Once the VPU is stopped the stream's DMA areas are released. If it still fails, the next STREAM_OPEN and LOAD_FIRMWARE try again. Test hook `WAVE511_STREAM_TEST_WEDGE` marks the open stream hung (a DEC_PIC may still be in flight) so closing it runs the recovery for real (`w511stress --wedge-every N`).
+* **Fix (FFmpeg wrapper, confirmed on the board with the test-07 kernel, `ffmpeg-media_v1/pkg_v5`, 4.3-4):** sets `best_effort_timestamp` (packet PTS, else DTS) on hardware frames; on drivers without `SEEK_KEEPS_RING` a seek re-issues STREAM_OPEN on the same descriptor instead of FLUSH. Media Kit check (framehash, 4 passes with `SeekToTime(0)`): hardware and software output identical in picture hash **and** start_time on all 600 frames (before: every hardware start_time NOPTS, garbage from pass 1 on).
+* **Board results (test-w511fix-2026-12-06, 2026-12-06/07, `w511stress_v1/results/full_2026-12-06` and `board_2026-12-07`):**
+  * Quick suite: all clean.
+  * Full suite:
+
+    | Test | Frames | Details |
+    |---|---|---|
+    | a: 720p | 60,000 | 423 passes, 422 seeks, 93 mid-seeks, 18 pauses of 5-15 s, 200 open/close cycles |
+    | b: 1080p | 15,000 | |
+    | c: HEVC | 15,000 | `BEACON_WAVE511_HEVC=1` |
+    | d: forced wedges | 4,500 | 10 forced wedges, 10 recovered |
+    | e: ring 256 KiB / queue 2 | 3,000 | |
+    | Media Kit framehash | 1500 lines | hw = sw on all lines |
+
+  * Across all of these: 0 hangs, 0 PTS errors, 0 lost frames, 0 stalls.
+  * Media Kit random-seek test (`seektest`): hardware = software in picture hash and start_time for H.264 720p (1990 lines), H.264 1080p (1990 lines) and HEVC (40 seeks, 1474 lines).
+  * HEVC framehash: 1500 of 1500 lines identical.
+  * Further 0-bad runs:
+    * 15,000 frames with 23 pauses
+    * 60,000 frames with a 256 KiB ring (~2,800 wraps)
+    * the exact test a again (seed 11, 60,000 frames + 200 cycles)
+* **Open (rare, unexplained):** in the first full test a, frames 79-149 of one pass (pass 241 of 423) were wrong.
+  * PTS and display order were correct, and the error flag was 0.
+  * The first bad picture (a B picture) shows the burnt-in counter of its forward reference ("81") drawn with garbage prediction. Later pictures carry small errors until the next seek (a new start from frame 0) clears them.
+  * It looks like a corrupt reference or bitstream read inside one pass, not a cache or copy-out fault.
+  * It was not seen again in ~150,000 more stress frames (the runs above), so it is about 1 pass in 1,700.
+  * Not caused by pauses or ring wrap (both tested hard above).
+  * Dumps: `full_2026-12-06/results-20261206-225321/dump-a/`.
+* **Not the cause (checked):** 9 s idle gaps (run with 5-15 s pauses at every state, incl. a DEC_PIC finished but not collected), the 750 MHz VCE clock (no hang in 20,000 frames at 750 without FLUSH), cache maintenance of the DMA-pool buffers (pass 0 and every reopen pass bit-exact). The earlier "frame 90 shows 138" dump came from the same mechanism (stale-data decoding after a seek), not from a first-pass fault: the stress tool never saw a bad first pass.
+* **For other projects:** with Chips&Media Wave5 (chagall.bin), do not rewind the bitstream ring after `FLUSH_INSTANCE` by writing `W5_BS_RD_PTR`; continue at `GET_BS_RD_PTR` (or use the `SET_BS_RD_PTR` query). FFmpeg 4.x `.receive_frame` decoders must set `best_effort_timestamp` themselves.
+* **Files:** `src/add-ons/kernel/drivers/video/wave511_jh7110/{decode.cpp,decode.h,firmware.cpp,firmware.h,syscrg.cpp,syscrg.h,kernel_interface.cpp,wave511_ioctl.h,README.md,THIRD_PARTY.md}`; `~/beacon/local-build/ffmpeg-media_v1/src/ffmpeg-4.3/libavcodec/{wave511dec.c,wave511_ioctl.h}` (diff: `patches/wave511dec_v3_seek-pts-fix_2026-12-06.diff`); stress tool and inputs `~/beacon/local-build/w511stress_v1/` (`mkw5s.py` builds `.w5s` files with software-decode hashes, `run_all.sh` = acceptance run). Backups: `~/beacon/archive/wave511-hang_2026-12-06/`.
+
+### PowerVR presentation: presented frames were cache-synced around every GPU job (2026-12-06) — confirmed (test-gpupresent image: kernel time gone from the profile)
+* **Seen:** chocolate-doom with SDL2's GL renderer on Zink at 1920x1080 was slow, and nearly all its time was kernel time: in a 5 s `profile`, `zfq0` (Zink flush queue) used 947 ms kernel and 18 ms user, the game thread 767 ms kernel and 168 ms user.
+* **Why:** the Haiku pvr winsys submits synchronously, so every `SUBMIT_JOBS` is followed by a `WAIT`. The kernel's `sync_mapped_buffers()` runs at both. It does one SiFive Flush64 store (60.5 ns) for every 64-byte line of every shared buffer, about 1 ms per MiB. Imported areas (`POWERVR_IMPORT_AREA`) were always in that set, and the imported areas are the presented frames: EGL's zero-copy GL frames and the WSI's swapchain bitmaps, 8 MiB each at 1080p, two to four of them. So each job cost 32-64 ms of Flush64 time. The CPU-copy suspect was already gone: EGL renders straight into the shared bitmap area, and the WSI copies into the bitmap on the GPU.
+* **Fix (API v3, compatible):** `POWERVR_IMPORT_CLIENT_SYNC` (the former reserved field of `powervr_import_area`) keeps an import out of the per-job sync. `POWERVR_SYNC_MEMORY` writes back and invalidates a buffer range, or a wired user range by address on any open file of the device. Mesa marks presented frames with `[pvr-csync]` in the area name. The winsys then imports them with the flag, the WSI invalidates through `vkInvalidateMappedMemoryRanges` (now implemented in pvr), and EGL invalidates by address after the frame fence. Each frame is now flushed once (8 MiB, about 8 ms at 1080p) instead of 16-32 MiB per submit and per wait. Old kernels ignore the field, so mixed old and new parts keep the old behaviour.
+* **For other projects:** on a non-coherent SoC, don't put scan-out or presented buffers into an "every job" cache-maintenance set. Have the consumer invalidate once per frame. Look at whether a winsys waits after each submit: that doubles every per-job cost.
+* **Files:** `src/add-ons/kernel/drivers/gpu/powervr_jh7110/driver.cpp`, `headers/private/drivers/powervr_jh7110.h`, `src/tests/add-ons/kernel/drivers/powervr_jh7110/powervr_test.cpp` (`sync`), `docs/beacon/vulkan/v5/` (patch, build and package scripts), `docs/beacon/POWERVR.md` ("Presentation speed"). Backups: `~/beacon/archive/gpu-present_2026-12-06/`.
+
+### SDL2 Haiku: relative mouse mode warped forever — confirmed (Doom fullscreen 0.1-8 -> 16.4 fps)
+* **Seen:** chocolate-doom fullscreen at 1080p ran at 0.1-8 fps while the same window size windowed ran at 18 fps.
+* **Why:** in relative mode SDL's Haiku backend warps the pointer to the window centre after each move; the warp itself comes back as a (0,0) move and is warped again, so the window thread loops on warps.
+* **Fix:** return early on (0,0) moves in `_HandleMouseMove` (`src/main/haiku/SDL_BApp.h` — the copy in `src/video/haiku/` is stale and unused; patching it did nothing). `docs/beacon/games/patches/libsdl2-2.32.10-beacon-mouse-warp-loop.patch`, libsdl2 2.32.10-102 in games pkg_v4.
+* **For other projects:** if fullscreen is much slower than windowed with mouse grab, count mouse-move messages.
+
+### PowerVR (Mesa pvr/pco): every fragment shader was punch-through — confirmed (Doom render pass 43 -> 23.5 ms)
+* **Why:** pco always lowered run-time sample-mask and alpha-to-coverage checks and ISP feedback into user fragment shaders, so every draw used `ROGUE_TA_PASSTYPE_PUNCH_THROUGH` and opaque hidden-surface removal never happened. Separately, Zink makes `COLOR_WRITE_ENABLE` dynamic whenever `VK_EXT_color_write_enable` exists, and pvr implements it with a framebuffer fetch (translucent pass).
+* **Fix:** `trivial_ms` in `pco_fs_data` when the pipeline's multisample state is static and one-sample; skip those lowerings, emit no feedback without discard/depth writes. Color write enable hidden on Haiku. Opt-outs `PVR_BEACON_FULL_MS_CHECKS=1`, `PVR_BEACON_COLOR_WRITE_ENABLE=1`. Patch `docs/beacon/vulkan/v6/mesa-gpu-present-v6.patch` (mesa_powervr-26.2.8-104).
+* **For other projects (RenkuOS etc.):** check the pass type in the TA stream; anything other than opaque for plain 3D draws costs about half the GPU time on BXE-4-32.
+
+### PowerVR: pipelined EGL presentation and asynchronous winsys submits — confirmed (Doom window 28 -> 34 fps at 396 MHz, 47.7 at 594)
+* **Why:** EGL waited for each frame before returning from eglSwapBuffers, and the Haiku pvr winsys waited after every submit, so CPU and GPU never overlapped.
+* **Fix:** an EGL presenter thread shows frames after their fence, with three shared frames; the winsys leaves vk_syncs pending on the job and waits with `POWERVR_WAIT`; a render waits for the last user of the same HWRT data; contexts/datasets wait for their last job before deletion. Pitfall: the gallium st does not recreate a NULL back buffer by itself — EGL must create the third frame, or everything renders into the front and the window stays black. Opt-outs `HAIKU_EGL_SYNC_PRESENT=1`, `PVR_HAIKU_SYNC_SUBMIT=1`.
+
+### PowerVR JH7110: 594 MHz with a thermal limit — pending (kernel in test-gpu594 image, soak test after flashing)
+* **What:** GPU default 594 MHz (PLL2 1188 / 2), stepping 594/396/297/198 MHz from jh7110_thermal's temperature (>= 70 C down, < 62 C up, >= 80 C to the lowest), divider changed only while the GPU is idle, firmware `core_clock_speed` updated, syslog rate-limited. jh7110_thermal exports a small kernel module (`drivers/power/jh7110_thermal/temperature_v1`) so other drivers can read the temperature. Based on RenkuOS's jh7110_thermal (MIT). `core_clock_mhz` and `thermal_limit` settings.
+
+### PowerVR + DC8200: fullscreen GL scan-out, the GPU renders into overlay buffers — confirmed (test-scanout-2026-12-07: fullscreen Doom -nosmoothscale 46 swaps/s vs 34 on the copy path; failure cases still to test)
+* **Why:** fullscreen Doom at 1080p was slower than the same window (26.7 vs 34 fps), because app_server copies every 8 MiB frame twice.
+* **What:**
+  * `dc8200_overlay` v3: a lazily allocated scan-out pool (4 x 1920x1088 XRGB, 31.9 MiB, Beacon DMA pool only; 3 x 25 MiB until test-60fps-2026-12-07, which capped 1080p near 52 fps because `WAIT_FLIP` has no line counter here and waits a whole frame period; with four buffers, confirmed 53.2 swaps/s. The rest of the cap is the presenter sleeping in `WAIT_FLIP` after every flip; hpkg_v11 tracks a per-buffer "free at" time instead, pending a board run), a 2 s flip watchdog (a hung game never freezes the screen) and `WAIT_FLIP` (latch seen on the display line counter 0x1450, layout probed at run time, else one frame period).
+  * `powervr_jh7110` imports physical maps of the uncached DDR alias, translated to DDR addresses and never cache-synced.
+  * libGL's BGLView exports `beacon_hgl_scanout_query/listen`: a window `BMessageFilter` reports focus, move, screen and workspace changes at once. There is no new virtual and no header change.
+  * Mesa's Haiku EGL switches frames between shared bitmaps and scan-out buffers at swaps; the presenter FLIPs instead of calling `SetBitmap()`.
+  * Every failure keeps the old path: no overlay device (other boards), device busy (a video player), old kernel, pool full, stride mismatch, not fullscreen.
+  * Opt-out: `HAIKU_EGL_NO_SCANOUT=1`.
+* **For other projects:** a non-coherent SoC's GPU can render straight into a display plane's buffers when both reach the same uncached DDR alias. The import path only has to translate alias addresses back to DDR and skip cache maintenance. The VeriSilicon DC8200's `DC_DISPLAY_CURRENT_LOCATION` is defined in the vendor's Linux driver but never used there, so treat its layout as unverified until probed.
+* **Files:** `src/add-ons/kernel/drivers/graphics/dc8200_overlay/` (README "Version 3"), `src/add-ons/kernel/drivers/gpu/powervr_jh7110/driver.cpp` (`import_device_area()`), `~/beacon/vulkan/src/libglvnd-v1.7.0-scanout_v1/src/HGL/` (`GLView.cpp`, `beacon_hgl_scanout.h`), `~/beacon/vulkan/src/mesa-26.2.8-wsi_v5/src/egl/drivers/haiku/egl_haiku.cpp`. Backups: `~/beacon/archive/gpu-present_2026-12-06/scanout_orig/`.
+
+### Mesa pvr: SPM scratch buffer reallocated twice per frame when render sizes alternate — confirmed (board, test library: Doom smooth scaling 10.4 -> 20.8 fps fullscreen)
+* **Seen:** Chocolate Doom's default smooth scaling ran at ~10 fps on Zink, with both scan-out and copy presentation. strace showed ~15 `POWERVR_CREATE_BUFFER` per frame; the profile was kernel memset, GPU MMU mapping and cache sync.
+* **Why:** `pvr_spm_scratch_buffer_get_buffer()` keeps one scratch buffer for partial renders and reuses it only when the new render state asks for exactly the same size. Zink with dynamic rendering creates a render state per render; two render targets of different sizes in one frame (an upscaled texture, then the window) freed and allocated a 6-8 MiB buffer each time.
+* **Fix:** reuse the buffer when it is at least as big (only its device address is used, and only one partial render runs at a time). `~/beacon/vulkan/src/mesa-26.2.8-wsi_v5/src/imagination/vulkan/pvr_spm.c`.
+* **For other projects:** upstream Mesa pvr has the same `==` check; any app that alternates render-target sizes pays a large allocation per render.
+
+### Mesa pvr: transfer jobs leaked GPU memory on every resubmission of a command buffer — confirmed (board, test library: vkcube flat for 4 min, leak 414 -> 8 pages in 10 s)
+* **Seen:** vkcube's frame rate halved in 10 minutes at a flat temperature; every powervr_jh7110 ioctl got slower over time (SUBMIT 176 -> 449 us, MAP 233 -> 1222 us) and the kernel's cache-sync walk took seconds per 30 s without syncing more bytes.
+* **Why:** pvr builds transfer jobs at submit time (`pvr_arch_job_transfer.c`) and puts their PDS programs and suballocations on the command buffer's `bo_list`, which is freed only at reset or free. A command buffer submitted again without re-recording (the Haiku WSI's copy-to-linear command buffers, one per swapchain image) grew by a few buffers per submission: ~28 x 128 KiB per second. The kernel keeps buffers in one list per client, so lookups and the per-submit sync walk got slower as it grew.
+* **Fix:** each transfer sub-command keeps the memory its last submission allocated in its own list and frees it at its next submission (legal: without `VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT` a command buffer is never resubmitted while pending) or when the sub-command is freed. Files: `pvr_arch_job_transfer.c`, `pvr_cmd_buffer.h`, `pvr_arch_cmd_buffer.c`, `pvr_job_transfer.h` in `~/beacon/vulkan/src/mesa-26.2.8-wsi_v5/src/imagination/vulkan`; mesa_powervr-26.2.8-106 (hpkg_v9).
+* **For other projects:** upstream Mesa pvr has the same submit-time allocation into `bo_list`; any app or WSI that resubmits prerecorded transfer command buffers leaks until it resets them. A per-client linked list in a GPU kernel driver turns such a leak into a slowdown of every ioctl.
+
+### Mesa EGL (Haiku) + Zink: every swap waited for the whole GPU frame — confirmed (board, test library: Doom 1080p window 38 -> 56 fps)
+* **Seen:** the swap's `st_context_flush()` took ~20 ms per frame (strace: the main thread in a pthread condition), so the game's CPU work never overlapped the GPU.
+* **Why:** without `PIPE_FLUSH_ASYNC`, `zink_flush()` ends with `sync_flush()` (wait until the submit thread has submitted). Beacon's powervr winsys waits for job dependencies on the CPU inside `vkQueueSubmit` (a transfer before the render), so "submitted" meant "nearly done on the GPU".
+* **Fix:** a private frontend flag `ST_FLUSH_ASYNC` (maps to `PIPE_FLUSH_ASYNC`); the Haiku EGL swap uses it for pipelined frames, whose presenter thread waits on the fence anyway (`fence_finish` also waits for the submit). `HAIKU_EGL_SYNC_FLUSH=1` restores the old behaviour. Files: `src/gallium/include/frontend/api.h`, `src/mesa/state_tracker/st_manager.c`, `src/egl/drivers/haiku/egl_haiku.cpp` in `~/beacon/vulkan/src/mesa-26.2.8-wsi_v5`.
+* **For other projects:** a Vulkan driver whose queue submit blocks on dependencies turns every synchronous Zink flush into a GPU wait; flush asynchronously where a fence is waited on elsewhere.
+
+### libGL (libglvnd HGL): exit() with a BGLView open stopped in the debugger — confirmed (Chocolate Doom Quit, maintainer, 2026-12-07)
+* **Seen:** quitting Chocolate Doom from the menu always ended in the debugger: "deleting referenceable object ... with reference count (2)", from `__cxa_finalize` <- `exit` <- `M_QuitResponse`.
+* **Why:** `BGLView::sDisplay` is a static `BReferenceable` (count starts at 0), and every live BGLView renderer holds a `BReference` to it. Doom calls `exit()` with its SDL GL window still open, so the C++ static destructors destroy `sDisplay` while it is still referenced, and `~BReferenceable()` calls `debugger()`. The code comes from the HaikuPorts/RenkuOS libglvnd; it is not new with the pipelined EGL.
+* **Fix:** `BGLView::Display::~Display()` sets `fReferenceCount = 0` (the process is ending, nothing to release). `~/beacon/vulkan/src/libglvnd-v1.7.0-scanout_v1/src/HGL/GLView.cpp`, libglvnd-1.7.0-103.
+* **Test note:** a minimal SDL program that calls `exit(0)` with a GL renderer open (`~/beacon/vulkan/tools/exitgl_v1`) did not trigger it even with the old libGL (no reference left at exit there); Doom did, every time before the fix and never after.
+* **For other projects:** never make a reference-counted object a C++ static unless its destructor tolerates references at `exit()`.
+
+## Games and SDL ports (2026-12-06)
+
+Cross-building the Beacon 0.7 games (docs/beacon/GAMES.md). Build notes and scripts: `~/beacon/games/notes/`; patches: `docs/beacon/games/patches/`.
+
+### Cross sysroot must hold the image's library versions, not the newest HaikuPorts ones — confirmed (symbol check against the board's /boot/system/lib)
+* **Seen:** binaries linked against current HaikuPorts freetype/libpng/jpeg/webp/xz pull in versioned symbols or sonames the image does not have (the image ships freetype 2.6.3, libpng 1.6.37, jpeg-turbo 2.1.3, libwebp 1.2.2, xz 5.6.1, icu74).
+* **Fix:** build against the exact packages the image build downloads (`generated.riscv64/download`), and check every ELF's undefined symbols against a copy of the board's `/boot/system/lib` (`~/beacon/games/notes/symcheck.py`). Fix `.pc` prefixes from `/packages/<pkg>/.self` to `/boot/system`. A HaikuPorts CMake config can also point at a library that is not in the sysroot (glm: `libglm.so`); use a header-only config instead.
+
+### SDL2_net needs -lnetwork on Haiku — confirmed (build)
+* **Why/fix:** sockets live in libnetwork; configure SDL2_net with `-DCMAKE_SHARED_LINKER_FLAGS=-lnetwork`. EDuke32 also needs `-lnetwork -lexecinfo` (GNUmakefile).
+
+### sdl12-compat: "Please define your platform" on Haiku — confirmed (build)
+* **Fix:** use the POSIX dlopen path: `#elif defined(__unix__) || defined(__HAIKU__)` in `src/SDL12_compat.c` (`patches/sdl12-compat-1.2.68-haiku.patch`).
+
+### EDuke32: incomplete FILE type and an unwanted libFLAC link — confirmed (build)
+* **Fix:** skip the stdout/stderr redirect block in `source/build/src/baselayer.cpp` on Haiku; link `-lFLAC` only when `HAVE_FLAC` is not 0 (`patches/eduke32-20200907-beacon-haiku-riscv64.patch`).
+
+### Emilia Pinball: Haiku is not `unix`, so 64-bit-unsafe code was enabled — confirmed (build)
+* **Seen:** `base/Private.h` enables `RZR_PATCHES` (Win32 3ds code, not 64-bit clean) when `unix` is undefined, and Haiku's gcc does not define `unix`. Also `AM_PATH_ALLEGRO` undefined at autoreconf and `--without-x` options in configure *enable* the features (AC_ARG_WITH bug).
+* **Fix:** `#if !defined(unix) && !defined(__HAIKU__)`; stub `AM_PATH_ALLEGRO` in acinclude.m4; build with `-DRZR_LIBSTATIC` (no libltdl); `EM_DATADIR "data"` (relative to the executable, so the package can live in apps/). `patches/emilia-pinball-haiku.patch`.
+
+### Duke Nukem 3D shareware 1.3D: DN3DSW13.SHR is a ZIP self-extractor — confirmed (laptop)
+* **Fix:** `unzip` reads it directly, so the original 3dduke13.zip can ship unmodified and a launcher unpacks it into the user's folder on first run (`~/beacon/games/notes/launchers/duke3d-shareware.sh`).
+
+### Chocolate Doom on Zink: most time is kernel time in the present path — fixed (see the PowerVR presentation entries above: 18 -> 34 fps windowed, 47.7 at 594 MHz; 55.8 with the SPM and async-flush fixes, 2026-12-07)
+* **Seen (Orange Pi RV, test image, 5 s profile):** Zink's flush thread `zfq0` 947 ms kernel, main thread 767 ms kernel vs 168 ms user. The game logic is cheap; uploading the full-screen intermediate texture and presenting it through Zink costs most.
+* **Next:** compare SDL software renderer, smaller window/intermediate texture and vsync; default to the fastest. Chocolate Doom's timedemo exits through `I_Error`, which pops a dialog unless `-nogui` is given.
+
+### OpenTTD 14.1: `open`/`O_RDWR` undeclared in ini.cpp when cross-compiling for Haiku — confirmed (build)
+* **Why:** `ini.cpp` includes `<fcntl.h>`/`<unistd.h>` only when `_POSIX_C_SOURCE`/`_XOPEN_SOURCE` are defined, but calls `open()`/`fdatasync()` whenever `_POSIX_SYNCHRONIZED_IO` is set, which Haiku's headers set.
+* **Fix:** also include them for `__HAIKU__` (`patches/openttd-14.1-haiku-ini.patch`). OpenTTD finds `baseset/`, `lang/`, `ai/` next to its executable, so the package keeps them in `apps/OpenTTD/`.
+
+### SuperTux 0.7.0: data folder guess fails in a Haiku package; glm CMake config points at a missing library — confirmed (build)
+* **Why:** SuperTux strips `INSTALL_SUBDIR_BIN` from `SDL_GetBasePath()` and appends `share/games/supertux2`; with the binary in `apps/SuperTux` that becomes a relative path. HaikuPorts glm's `glmConfig.cmake` imports `libglm.so`, which a sysroot built from runtime packages does not have.
+* **Fix:** the launcher sets `SUPERTUX2_DATA_DIR` to the packaged data; configure with a header-only glm config (`patches/supertux-glm-headeronly-glmConfig.cmake`). Static fmt 11.2 because HaikuPorts riscv64 has no fmt >= 11.
+
+### UZDoom pulls in glib through HaikuPorts zmusic — confirmed (symbol check)
+* **Why:** zmusic's bundled FluidSynth needs glib2 (and glib2 needs libffi). Adds about 5 MB to the image.
+* **Fix:** add `glib2` and `libffi` with `zmusic`; `~/beacon/games/notes/resolve-live.py` finds such chains against the image's package list.
+
+### hpkgs made on Linux carry no Haiku attributes unless the build-host tools set them — confirmed (package listing)
+* **Seen:** `package list -a` on the first games packages (pkg_v1) showed no attributes at all: no BEOS:APP_SIG/APP_FLAGS/ICON on the executables, no BEOS:TYPE anywhere (the same problem broke a Wi-Fi package: Deskbar said "Application could not be found").
+* **Why:** on Linux, Haiku attributes exist only through libroot_build's emulation (`generated.riscv64/attributes`). Files copied or packaged without those tools have none.
+* **Fix (`~/beacon/games/notes/make-games-packages.py`, `set_attributes()`):** for each game executable, `rc` an rdef (signature `application/x-vnd.Beacon-<Name>`, B_MULTIPLE_LAUNCH, version, vector icon) and `xres` it into the binary after stripping. Then `mimeset -f --mimedb generated.riscv64/objects/common/data/mime_db/mime_db` over the tree, `addattr -f <icon> -c VICN BEOS:ICON` on the Deskbar launcher scripts, and run `package create` with the same `LD_LIBRARY_PATH=generated.riscv64/objects/linux/lib`. SDL2 on Haiku reads the executable's signature for its BApplication. Shell-script Deskbar targets are fine: the Roster launches executable non-app files as scripts.
+* **Dependency check:** a requires check that ignores versions missed glib2's `lib:libpcre2_8 >= 0.14.0` (the image has 0.12.0, from libpcre2 10.43), and package_daemon offered to download libpcre2 on the board. `~/beacon/games/notes/resolve-pkgdir.py` compares versions and follows the requires of added HaikuPorts packages.
+
+### OpenTTD 14.1 refuses sdl-opengl on GL 2.1 that has GL_ARB_vertex_array_object — confirmed (board, 2026-12-07)
+Seen: "Unable to load driver 'sdl-opengl'. The error was: Vertex array objects
+not supported" on Zink (GL 2.1, which lists GL_ARB_vertex_array_object).
+Cause: upstream bug in `src/video/opengl.cpp`: below GL 3.0 the check needs
+the ARB **and** the APPLE extension (`!a || !b`), although `BindVBAExtension()`
+uses either one. Fix: `!a && !b`
+(games/patches/openttd-14.1-gl21-vao-check.patch, openttd 14.1-101). Then
+sdl-opengl runs: 13.7 swaps/s in a 1280x720 window (16.6 with the hpkg_v9 GPU
+libraries). Useful to any GL-2.1-only driver.
+
+### OpenTTD never loads music sets from .tar; the Midi Kit needs a soundfont — confirmed (board, 2026-12-07)
+Seen: `OpenTTD -h` lists OpenGFX and OpenSFX from their tars, but not OpenMSX;
+music set "NoMusic". Cause: `MusicSet` is `BaseSet<MusicSet, ..., false>`
+(the last argument is "search in tars"), because MIDI players need plain
+files. Fix: the openttd_msx package (0.4.2-101) ships the files extracted.
+The bemidi driver then plays through BMidiSynthFile -> BSoftSynth (fluidsynth
+is built into libmidi.so), which loads a soundfont from `data/synth`
+(midi settings, then TimGM6mb.sf2, then any file there); the image had none,
+so music would stay silent. Fix: the HaikuPorts `timgmsoundfont` package
+(public domain) goes on the image; openttd_msx requires it. After that the
+synth is active (`BSoftSynth::LoadInstrument` UNIMPLEMENTED notes in the log
+are harmless). Audible quality: pending.
+
+### Emilia Pinball ignores window close / Deskbar Quit — confirmed fixed (board, 2026-12-07)
+Seen: `hey EmiliaPinball quit` returns FALSE (SDL2 turns B_QUIT_REQUESTED into
+SDL_QUIT) and the game keeps running. Cause: `Keyboard::poll()` drains the
+SDL queue and drops SDL_QUIT, so `SDL_QuitRequested()` in the main loop never
+sees it, and the menus block in `SDL_WaitEvent` waiting only for keys. Fix
+(games/patches/emilia-pinball-beacon-quit.patch, 0.3.20241114-101): poll()
+pushes SDL_QUIT back after the loop, and `waitForKey()` turns SDL_QUIT into
+the menu's exit key, so the game saves config and high scores and exits.
+Upstream-worthy for any platform.
+
+### SuperTux 0.7 "opengl" renderer is fatal on GL 2.1 — confirmed (board, 2026-12-07)
+Seen: "shader/shader330.frag: Shader compile failed: GLSL 3.30 is not
+supported" (Zink on PowerVR: GLSL 1.10/1.20 only). `opengl20` and the default
+`sdl` renderer work but reach only 2.5-4.2 fps (1280x720) / 9 fps (640x400)
+on the BXE-4-32, GPU-bound (egl_haiku: ~220 ms waiting for the previous
+frame). The launcher picks `--renderer opengl20` on first run; the package
+stays off the default image list. Also: the launcher was packaged without the
+executable bit, so the Deskbar entry could not start it (fixed in 101).
+
+### SDL games: SIGTERM becomes SDL_QUIT, so `timeout` may not end them — confirmed (board, 2026-12-07)
+SDL installs SIGINT/SIGTERM handlers that post SDL_QUIT. A game that answers
+SDL_QUIT with a dialog (OpenTTD in a game: "Exit?") keeps running after
+`timeout`'s SIGTERM. Test runs should use `timeout -s KILL`.
+
+### OpenTTD abort once: libroot `pthread_mutex.cpp:96 mutex->owner == -1` — pending (seen once, 2026-12-07)
+Seen once in five in-game runs, about 15 s after `hey quit` had opened the
+Exit dialog; no stack (OpenTTD's own crash handler caught SIGABRT; no
+execinfo backtrace in this build). Not reproduced since. Checked and ruled
+out: libroot's lock/unlock/cond paths and the riscv64 atomics (the "weak"
+compare-exchange compiles to a retrying lr/sc loop; seq_cst ordering);
+OpenTTD's own std::mutex use (game_state/game_thread_wait/cmd_queue) only
+unlocks in the locking thread. On Haiku an unlock from another thread returns
+EPERM and leaves the mutex locked (a hang, not this assert), so the likely
+cause is a mutex that was never initialised with PTHREAD_MUTEX_INITIALIZER /
+pthread_mutex_init (zero-filled memory: owner 0, which is valid on glibc but
+not on Haiku, where owner must start at -1), or one used after free. Next
+step if it returns: run with OpenTTD's crash handler disabled so the debugger
+catches the abort and gives the thread and stack.
+
+### libroot mmap() and the runtime loader lock: deadlock with any app allocator — confirmed cause (board, 2026-12-07); preload fix confirmed, libroot fix pending (built, goes into the 0.7 RC image)
+* **Seen:** Netfarer 0.2-5 froze while loading the YouTube home page on test-60fps-2026-12-07 (reproduced on the first try, after ~80 s of loading). Every thread of every Netfarer team was in `wait`, no CPU time moved, and the syslog showed nothing.
+* **Getting stacks on riscv64:** Haiku's Debugger can't attach ("Operation not supported") because `src/kits/debugger/debugger_interface/local/LocalDebuggerInterface.cpp` only has x86/x86_64 Architecture classes. The kernel debugger API does work on riscv64. `~/beacon/bugs/netfarer-close-hang_2026-12-07/tstack/tstack.c` (MIT, small) stops each thread through `install_team_debugger` + `debug_thread`, reads pc/ra/sp with `B_DEBUG_MESSAGE_GET_CPU_STATE`, and prints every stack word that points into an image's text as image+offset (a heuristic backtrace for addr2line, no unwind info needed). Useful for any hang on riscv64.
+* **Why (from the stacks):**
+  * Thread "CanvasRenderer" was creating a WebGL context: BGLView, libEGL, libEGL_mesa, libvulkan, `dlopen()` (the Vulkan driver). The runtime loader runs the new library's initialisers (`init_dependencies`) while it holds its lock. An initialiser called `malloc()`, which is mozjemalloc in the Netfarer executable, and that waited in `pthread_mutex_lock` for mozjemalloc's lock.
+  * Thread "StreamTrans #32" held that lock: `malloc()`, then the heap grew, then `mmap()`. libroot's `mmap()` (`src/system/libroot/posix/sys/mman.cpp`) calls `__gRuntimeLoader->get_nearest_symbol_at_address()` on every call just to name the area "<image> mmap area", and that takes the loader lock (`_kern_mutex_lock` in runtime_loader).
+  * So it is a classic lock-order inversion. `pthread_create()` names threads the same way (`pthread.cpp`). This is stock Haiku behaviour. Any program with its own allocator or its own locks around `mmap()`/`pthread_create()` can hit it as soon as another thread `dlopen()`s a library whose initialisers allocate.
+* **Fix 1 (Netfarer, no image):** the bundled `mmapfix.so` preload now does what libroot's `mmap()` does, but calls `_kern_map_file()` itself with a fixed area name, so it never enters the loader (`~/beacon/bugs/netfarer-close-hang_2026-12-07/mmapfix_v2/mmapfix.c`). It keeps the old "retry without the hint" behaviour.
+* **Fix 2 (libroot, all apps):** the runtime loader gets `get_image_name_at_address_nonblocking()`. It try-locks the loader lock, copies the image name into the caller's buffer, and returns `B_WOULD_BLOCK` when another thread holds the lock. It is appended to `struct rld_export`, so the existing layout is unchanged; it is private between libroot and runtime_loader, so the public ABI is unchanged. `mmap()` and `pthread_create()` use it and fall back to "mmap area" / "pthread func" only when the lock is busy, so tools still see image names normally. Files: `src/system/runtime_loader/elf.cpp`, `export.cpp`, `runtime_loader_private.h`, `headers/private/runtime_loader/runtime_loader.h`, `src/system/libroot/posix/sys/mman.cpp`, `src/system/libroot/posix/pthread/pthread.cpp`.
+* **Other libroot calls into the loader, checked:**
+  * `dladdr()` still blocks, as it should: the caller asked for the loader.
+  * `get_tls_address()` doesn't take the elf.cpp lock.
+  * The debug allocator `guarded_heap.cpp` calls `get_nearest_symbol_at_address()` while dumping stack traces. That has the same pattern, but only on its debug and crash-report paths, so it is left as is and noted here.
+* **For other projects:** don't take a dynamic-loader lock from `mmap()`, thread creation, or anything else an allocator can reach. Run-time initialisers called under the loader lock can always call `malloc()`.
+
+### fork() makes physical-memory mappings copy-on-write: GPU writes lost, then "page still has mappings" panic at exit — confirmed (board, 2026-12-07: WIREDIAG kernel found it; test-forkfix-2026-12-07: vkcube + fork loop, forkrace and Netfarer SIGTERM/quit runs clean, 0 leaks)
+* **Seen:** the kernel panicked in `VMCache::Delete()` (page still wired, 128 KiB cache) when Netfarer exited on SIGTERM. A diagnostic kernel (`BEACON_WIREDIAG`, which logs and releases wires left at team exit) showed the leaked pages: always in a "powervr buffer" area, only a few pages per buffer, each "still wired 1, mappings none, area wired ranges no". Reproduced with vkcube plus a preload that forks and execs `/bin/true` every 200 ms. vkcube also failed right away with a GPU job reset and `VK_ERROR` after the first forks. Without the fork loop, vkcube showed no leak.
+* **Why:**
+  * Mesa allocates most PowerVR buffers `POWERVR_BUFFER_UNCACHED`. For those, powervr_jh7110 maps the buffer's uncached DDR alias into the team with `vm_map_physical_memory_vecs()`. That is a `CACHE_TYPE_DEVICE` area, `B_FULL_LOCK`, *without* `B_SHARED_AREA`. Clones made by `vm_clone_area()` get `B_SHARED_AREA`, so cached buffers were never affected.
+  * On `fork()`, `vm_copy_area()` treats every non-`B_SHARED_AREA` writable area as private and calls `vm_copy_on_write_area()`. That puts an anonymous cache on top of the device cache and write-protects the PTEs.
+  * The parent's next write to the buffer faults and gets a private RAM page. The CPU writes there from then on, while the GPU keeps reading the real buffer (the job resets). `map_page()` wires the new page because the area is `B_FULL_LOCK`.
+  * The area keeps `cache_type == CACHE_TYPE_DEVICE`. So at exit `UnmapPages()` / `VMTranslationMap::PageUnmapped()` skip page accounting, those wired counts never drop, and deleting the anonymous cache panics.
+  * This is a stock Haiku VM bug. It hits any `vm_map_physical_memory*()` or userland `map_physical_memory()` mapping in a team that forks (MMIO included). Areas cloned from a device area were already shared, but the child's copy was left unmapped. A device cache can't fault pages in: `VMDeviceCache::Read()` panics.
+* **Fix:**
+  1. `vm_copy_area()` (`src/system/kernel/vm/vm.cpp`) treats areas with a device cache as shared. It also maps the child's copy right away, page by page from the source's translation map, because the source may consist of several physical runs. No page accounting is involved, the same as for `vm_clone_area()` of a device area.
+  2. powervr_jh7110 (`driver.cpp`, `create_buffer()`) also passes `B_SHARED_AREA` for its physical maps, so the driver is right even on a kernel without fix 1.
+  No public ABI change: `B_SHARED_AREA` is kernel-internal and already set on all clones.
+* **For other projects:** never let fork/COW logic touch physical (device) mappings. If an unmap path skips page accounting for device areas, any anonymous page that ends up under such an area leaks.
+
+### riscv64: a failed fork() panics in FreePageTable() — confirmed cause (board, 2026-12-07); fork_team fix confirmed (test-forkfix-2026-12-07: 252 forks racing buffer deletes, 27 areas skipped, no failure); destructor guard defensive, not exercised
+* **Seen:** `vm_page_fault: unhandled page fault in kernel space at 0xffffffdc00000000` in `FreePageTable()`, from `~RISCV64VMTranslationMap`, `~VMAddressSpace`, `fork_team()`. Test: threads creating and deleting PowerVR buffers while the main thread forks.
+* **Why:**
+  * `fork_team()` (`src/system/kernel/team.cpp`) lists the parent's areas with `get_next_area_info()` and then `vm_copy_area()`s each one. When another thread deletes an area in between, the copy fails and the whole fork fails.
+  * The half-built child address space is then deleted. No page was ever mapped in it, so its translation map still has `fPageTable == 0`.
+  * `~RISCV64VMTranslationMap` calls `FreePageTable()` unconditionally, which walks physical page 0 (the physmap base) as a page table. `GetPageTableSize()` already checks for 0; the destructor didn't. This is stock Haiku code.
+* **Fix:**
+  * The destructor (`src/system/kernel/arch/riscv64/RISCV64VMTranslationMap.cpp`) returns early when `fPageTable == 0`.
+  * `fork_team()` skips an area whose copy failed because the area no longer exists (checked again with `get_area_info()`), logging "fork: area N vanished, skipped". The result is the same as forking just after the deletion. Every other error still fails the fork through the existing cleanup.
+
+### Mesa's Haiku EGL ignored OpenGL ES requests (every context was desktop GL), so WebGL failed on Zink/PowerVR — confirmed (board, 2026-12-07: esprobe + Netfarer WebGL 1 at ~47-55 fps, err 0; mesa -110 / hpkg_v12b via override: 15-min soak clean)
+* **Seen:** Netfarer (Firefox 160) refused WebGL on the JH7110 GPU. Zink on PowerVR gives desktop GL 2.1 with GLSL 1.20, and WebGL on desktop GL needs GLSL 1.50 (`WebGLContextValidate.cpp`). Firefox can make WebGL contexts through EGL as OpenGL ES (`MOZ_WEBGL_FORCE_EGL=1`, pref `gfx.egl.prefer-gles.enabled`), where that check does not apply. But Mesa's Haiku EGL handed back a desktop GL context anyway.
+* **Why (Mesa 26.2.8, `src/egl/drivers/haiku/egl_haiku.cpp`, `src/gallium/frontends/hgl/hgl.c`), with the RenkuOS/haiku-pi Haiku patches:**
+  1. `hgl_create_context()` always asked the state tracker for `API_OPENGL_COMPAT` 1.0. The `EGL_OPENGL_ES_API` binding and `EGL_CONTEXT_MAJOR_VERSION` were never passed down.
+  2. Every EGL config had `EGL_RENDERABLE_TYPE` = `EGL_OPENGL_BIT` only. So `eglChooseConfig()` with `EGL_OPENGL_ES2_BIT` found nothing.
+  3. `eglMakeCurrent()` on a pbuffer crashed: `update_size()` dereferenced the window-system context, which pbuffers don't have. Firefox's headless WebGL context is a 16x16 pbuffer.
+  4. When the state tracker could not create a context, `eglCreateContext()` returned `EGL_NO_CONTEXT` with the error still `EGL_SUCCESS`.
+* **Fix:**
+  * `hgl_create_context_api()` takes an ES major/minor. 0 means desktop GL, as before; 1 means `API_OPENGLES`, 2 or more `API_OPENGLES2`. egl_haiku passes the version for ES contexts.
+  * Configs advertise the display's client APIs (`disp->ClientAPIs`).
+  * `update_size()` returns early without a window-system context.
+  * A failed create sets `EGL_BAD_MATCH`.
+  * Desktop GL apps (GLTeapot, SDL2 GL games) take the old path unchanged. Package: mesa 26.2.8-109 (hpkg_v12, built on -107), and -110 (hpkg_v12b) with the terminate fixes below. Diff: `bugs/netfarer-webgl_2026-12-07/mesa_gles_egl_haiku.diff`.
+* **What Zink on PowerVR gives as ES:** OpenGL ES 2.0, GLSL ES 1.0.16, float and half-float textures, standard derivatives, uint indices, VAOs, instancing, draw buffers, depth textures, anisotropic filtering, `GL_MAX_SAMPLES` 4. ES 3.0 isn't offered (needs more of desktop GL 3.x in the PowerVR Vulkan driver), so no WebGL 2. Full GL 3.2 is post-0.7.
+* **For other projects:** in an EGL platform driver, pass the bound API and the requested version to the state tracker, advertise ES in `EGL_RENDERABLE_TYPE`, and make pbuffers survive the window-system paths.
+
+### Mesa hgl never unregistered destroyed drawables from the state tracker — fix in mesa -109/-110 (hpkg_v12b); no failure in the S2 soak, but no direct test of the leak (pending a counter)
+* **Why:** `hgl_destroy_st_framebuffer()` (`src/gallium/frontends/hgl/hgl.c`) freed the framebuffer without calling `st_api_destroy_drawable()`, which the dri and wgl frontends do. The state tracker kept each destroyed surface in its drawable table, and contexts could keep a framebuffer pointing at freed memory. Lookups match ID plus pointer, so mostly this is a leak that grows with surface churn: every WebGL context brings a pbuffer. A reused address could also make it a use-after-free.
+* **Fix:** call `st_api_destroy_drawable(&buffer->base)` first, the same as dri/wgl.
+
+### Netfarer: WebGL antialiasing (MSAA) silently off with libglvnd — confirmed cause (board, 2026-12-07: msaaprobe); not fixed (Firefox side, post-0.7)
+* **Seen:** WebGL contexts asking for `antialias: true` render without AA. Firefox logs an incomplete multisample framebuffer (0x8CD6) and falls back.
+* **Why:** libglvnd's `eglGetProcAddress()` returns a dispatch stub for *any* name, including extensions no driver has. Firefox loads `glRenderbufferStorageMultisample` as `EXT_SYMBOL3(..., ANGLE, APPLE, EXT)` and takes the first name that resolves. So it gets the dead ANGLE stub, and the 4x renderbuffer is never allocated. Zink/PowerVR does support 4x (`EXT_multisampled_render_to_texture`; msaaprobe with the real entry point gets a complete framebuffer).
+* **Fix (later):** in Firefox's GLContext symbol loading, check the extension string before taking a suffixed name. Not done for 0.7: no AA in WebGL, nothing broken.
+* **For other projects:** with glvnd, a non-NULL `eglGetProcAddress()` result proves nothing. Check the extension string.
+
+### Netfarer: parent died in WebGL context churn — confirmed (board, 2026-12-07: cause caught by soak S1 under tcatch; fixed in mesa -110: reinitprobe 20/20 terminate/initialize rounds, Netfarer soak S2 15 min (30 reloads, 6 get.webgl.org hops) clean, YouTube + SIGTERM exit in 7 s, Doom/GLTeapot/vkcube unchanged)
+* **Seen:** 1 failure in 3 runs on 2026-12-07 (run 3; run D and the 60-context run C were clean). The iframe WebGL context was torn down and recreated every 15 s and the page reloaded every 30 s; the parent died when the page navigated away. The content process logged "WebGL actor Initialize failed". There was no crash dialog: release `MOZ_CRASH` traps silently and a team debugger was not attached. Soak S1 with `tcatch` attached caught it: SIGSEGV in the CanvasRenderer thread, in `eglCreatePbufferSurface()` → `haiku_create_pbuffer_surface()` → `hgl_create_st_framebuffer()`, reading `display->fscreen`.
+* **Why:** Firefox calls `eglTerminate()` when its last WebGL context goes away and `eglInitialize()` again for the next one. In Mesa's Haiku EGL driver (`egl_haiku.cpp`):
+  1. `haiku_display_destroy()` freed the driver data but left `disp->DriverData` pointing at it. The next `haiku_initialize()` took the stale pointer as "already initialized" and bumped a ref count in freed memory, and the next pbuffer used a freed `hgl_display`. Whether it crashed depended on what had reused the memory.
+  2. `haiku_terminate()` never released the display's non-current contexts and surfaces, and never freed the configs. Each terminate/initialize cycle added another full set of configs. egl_dri2 and egl_wgl do both.
+  3. With 1 fixed, the second `eglInitialize()` created a new zink screen and crashed in zink's queue thread. That is the runtime_loader TLS bug below: destroying the screen unloads the PowerVR Vulkan ICD, and the reloaded ICD's new threads lose their first TLS writes.
+  4. The driver also advertised `EGL_KHR_reusable_sync` with no `CreateSyncKHR` hook, so `eglCreateSyncKHR()` called NULL. Firefox doesn't use it.
+* **Fix (mesa 26.2.8-110, hpkg_v12b):**
+  * `disp->DriverData = NULL` after the free.
+  * `_eglReleaseDisplayResources()` in terminate and `_eglCleanupDisplay()` in destroy, as egl_dri2/egl_wgl do.
+  * `KHR_reusable_sync` is no longer advertised.
+  * One zink `pipe_screen` is kept for the life of the process and reused by the next `eglInitialize()`. One display at a time uses it; others get their own as before. This avoids the ICD unload and reload and saves the Vulkan start-up on every WebGL re-initialization: reinitprobe's 20 rounds took ~3 s in all. `HAIKU_EGL_NO_SCREEN_CACHE=1` turns the cache off.
+* **For other projects:** an EGL driver's terminate must clear `disp->DriverData`, release the display's resources and free its configs. Expect terminate/initialize cycles in a single process; browsers do them all the time.
+
+### runtime_loader: threads lose their first TLS writes after a TLS library was unloaded (stock Haiku bug) — confirmed cause (board, 2026-12-07: tcatch stack in zink's queue thread; code read); stock bug reproduced (board, 2026-12-07: tlsrepro FAIL, 20 of 20 threads); fix goes into the 0.7 RC image, pending there (repro: `bugs/netfarer-webgl_2026-12-07/tlsrepro`); Mesa no longer hits it (zink screen cache)
+* **Seen:** after an EGL terminate/initialize cycle, zink's new `zcfq0` thread crashed at address 0. `simple_mtx_init()` uses `util_call_once_data()` on Haiku (no futexes). That stores the function in a `thread_local` and calls it through `pthread_once()`, and the stored pointer read back as NULL, although the write and the read use the same `__tls_get_addr()` slot.
+* **Why:** `src/system/runtime_loader/elf_tls.cpp`, `DynamicThreadVector`:
+  * Each thread's DTV has a generation counter. `operator[]` compares it with the global generation, and a DSO's blocks are thrown away when that DSO was registered later than the thread's generation (its slot was reused).
+  * `TLSBlockTemplates::Unregister()` (on `dlclose()` of a TLS library) bumps the global generation.
+  * A thread's *first* dynamic-TLS access has no Generation yet, so it skips the check. `_ResizeVector()` then creates the Generation with counter **0**, not the current generation.
+  * On the thread's second access, 0 < generation, so every block of a DSO loaded after any TLS unload is destroyed, including the block the thread just wrote. A fresh zero block comes back.
+  * Net effect: in any process that has unloaded a TLS library, every thread started afterwards loses its first writes to the TLS of libraries loaded after that unload. In Netfarer: EGL terminate → zink screen destroy → `vkDestroyInstance()` → the Vulkan loader `dlclose()`s the PowerVR ICD → reload → crash. Anything that unloads and reloads add-ons (media, translators, Vulkan/GL drivers) can hit it.
+* **Fix:** `_ResizeVector()` starts a new Generation at the current global generation (`TLSBlockTemplates::Get().GetGeneration(-1)`). A brand-new vector holds no stale blocks. One line, no ABI change. Diff: `bugs/netfarer-webgl_2026-12-07/runtime_loader_tls_generation.diff`.
+* **Test:** `tlsrepro` (no GPU) does `dlopen()`/`dlclose()` of one TLS library, then `dlopen()`s a second, and in each of 20 new threads writes the second library's `thread_local` and reads it back. Stock: FAIL (threads lose the write); fixed: PASS.
+* **For other projects:** a lazily created DTV must start at the current generation, not 0. Any DTV generation scheme with lazy creation is worth checking for this.
+
+### Emilia Pinball window opens lower right; menu banner clipped — pending (built 2026-12-07, board check open)
+Seen on a 1920x1080 screen: the window appears at the lower right, and the
+first letter of the "https://pinball.sf.net 0.3..." line at the bottom of
+the menu is cut off. Causes: `TextureUtil::initGrx()` calls
+`SDL_CreateWindowAndRenderer(0, 0, ...)` and then `SDL_SetWindowSize()`; the
+window keeps the position chosen for a 0x0 window, so it grows down and right.
+The menu font is 0.06 x 0.8 wide per character on a 1.6-wide screen, i.e. 33
+characters; the banner is 35, so `printRowCenter()` starts it off screen on
+both sides. Fix (games/patches/emilia-pinball-beacon-window-banner.patch,
+0.3.20241114-102): `SDL_SetWindowPosition(SDL_WINDOWPOS_CENTERED, ...)` after
+the resize when not fullscreen, and drop the `https://` from the banner.
+
+### OpenTTD asks about the automated survey on first run — confirmed in source (2026-12-07)
+`network.participate_survey` defaults to "ask", which opens the "Participate
+in automated survey?" window on the first visit to the main menu. Beacon
+changes the default to "no" in `src/table/settings/network_private_settings.ini`
+(games/patches/openttd-14.1-survey-default-no.patch, openttd 14.1-102), so no
+prompt and nothing is sent; users can opt in under Settings. Checked: the
+survey (on exit and in the crash handler) only transmits when the setting is
+"yes"; the content service, multiplayer coordinator and TURN relay are used
+only on request; there is no update check.
+
+### Games as a top-level Deskbar menu — build-checked (2026-12-07)
+A folder directly in `data/deskbar/menu/` (system or user, from any package)
+becomes a top-level Deskbar menu, like Haiku's Applications, Demos, Desktop
+applets and Preferences; packagefs merges the folder across packages. Beacon's
+games packages (pkg_v11) put their relative symlinks in
+`data/deskbar/menu/Games/` (4 levels below the package root, so targets are
+`../../../../apps/...`). Haiku's own menus also carry a `SYS:NAME` attribute
+for a localised name (`src/data/directory_attrs/deskbar-*.rdef`); Games has
+none yet, so it reads "Games" in every language. Board check pending.
+
+### BEOS:ICON takes only HVIF (or Icon-O-Matic data), not PNG — confirmed in source (2026-12-07); game icons build-checked, board check pending
+`BIconUtils::GetVectorIcon()` (`src/libs/icon/IconUtils.cpp`) passes the
+`BEOS:ICON` / `VICN` data to `FlatIconImporter` ('ncif' HVIF) and then to
+`MessageImporter` (Icon-O-Matic 'IMSG'). There is no PNG path. If both fail,
+it falls back to the 8-bit CMAP8 `BEOS:L:STD_ICON` (32x32) and
+`BEOS:M:STD_ICON` (16x16), which are palette-reduced and scaled up at 64 px.
+So the games' raster icons (each project's own 16/32/64 px frames) were turned
+into HVIF without redrawing (`games/icons_v1/tools/pix2hvif.py`):
+* each frame becomes a level-of-detail layer of pixel squares. A shape is
+  visible when `scale >= min && (scale <= max || max >= 4)`, with byte/63.75
+  and scale = size/64. The layers are (0,16), (16,33) and (33,255), so 16, 32
+  and 64 px each get their own frame, drawn pixel for pixel, and no integer
+  size falls between layers;
+* painter's order (enclosing regions drawn first with their holes filled) so
+  scaled sizes show no seams;
+* HVIF allows 255 styles, paths and shapes, and 255 points per path. Outlines
+  of one colour share a path through zero-width bridges, routed horizontally
+  then vertically: AGG adds nothing for horizontal edges and handles vertical
+  ones exactly, so a bridge and its way back cancel. A diagonal bridge could
+  leave hairlines, and so does forgetting to close the first outline before
+  bridging (seen in the cairo preview).
+Also noted: Haiku's `data/artwork/icons/*` files (the old placeholder
+`Prefs_Joystick` included) are Icon-O-Matic 'IMSG' data, not HVIF. They work
+as `BEOS:ICON` only through the MessageImporter fallback. Applying icons to
+a package keeps every other resource and attribute: `xres -o <exe> <saved
+resources> -a VICN:101:BEOS:ICON <icon>` and `addattr -f <icon> -c VICN
+BEOS:ICON` (`games/icons_v1/apply-game-icons.py`, pkg_v12).
+
+### Netfarer: slow first launch on a fresh profile — measured (board, 2026-12-07: probes C1–C3, E1–E6, E5 cold after reboot); 0.2-7 candidate built, not installed (pending maintainer)
+* **Where the time goes** (YouTube, test-rc1, `bugs/netfarer-coldstart_2026-12-07/`):
+  * The first launch after boot spends about 14 s paging Netfarer in from SD (window at about 20–23 s against 6 s warm). The package can't fix that.
+  * YouTube's own JS sets the floor: the masthead appears at about 36 s and the full page at about 42 s even on a warm profile (E4b). Content process CPU is 48–80 s.
+  * On a fresh profile, uBlock Origin compiling its bundled lists (about 6 MB) costs about 55 CPU-seconds and about 18 s to the full page (E1 against C3). Remote Settings first sync costs about 15 parent CPU-seconds (E2).
+  * Firefox prelaunches 3 content processes and preloads about:newtab. Cutting that to 1 and no preload saves CPU but no time to page (E6), so it isn't in 0.2-7.
+* **0.2-7** (`local-build/nf-0.2-7_v1/dist`, sha256 9f6fbdad…):
+  * uBO `suspendUntilListsAreLoaded=false`, autoUpdate off.
+  * Studies, Normandy, Nimbus, ML, Suggest, backup and usage upload off via prefs.
+  * Activity Stream extras off via policies (prefs don't stick, since AS re-sets its defaults).
+* **Results:**
+  * Fresh profile on a warm cache: full page 60 → 48 s.
+  * Cold after reboot (E5): window 23 s, still blank at 42 s, search box about 60 s, full page about 78 s.
+  * About 30 s to usable YouTube is not reachable by package changes on this CPU.
+* **Remaining levers:**
+  * Trim or precompile the uBO lists (maintainer decision).
+  * Ship a pre-seeded profile (startupCache, uBO cache).
+  * JIT and SD read speed.
+
+### App hangs on launch when a launcher script started via a symlink exec()s it (BRoster::Launch) — root cause found, libbe fix built and VM-tested (2026-12-07), board check pending
+* **Symptom:** JFTekWar -102 started from Deskbar never opened a window.
+  * The main thread was stuck in SDL's `StartBeLooper`, waiting for `be_app->IsLaunching()` to turn false.
+  * The roster listed the team under the launcher script's path (`apps/JFTekWar/TekWar`) but with the binary's signature.
+  * Started over ssh it was fine, and a race made one board run look "fixed".
+* **Not SDL-specific; upstream Haiku has it too.** Reproduced in the x86_64 nightly under QEMU (setup in `~/beacon/games/tekwar/deskbar_v1`):
+  * A script `sleep 2; exec /boot/system/apps/StyledEdit`, started through a symlink, never shows a window.
+  * The same script started directly works, and so does the same script without `exec`.
+* **Root cause:**
+  1. Deskbar entries are symlinks. `BRoster::_TranslateRef()` resolves the link in `docRef` but sets `appRef` to the link itself. So in `_LaunchApp()`, `isScript = wasDocument && *docRef == appRef` comes out false for a script started through a symlink.
+  2. The shell team is therefore pre-registered. The registrar creates the app looper port and `set_port_owner()`s it to the team, and Launch queues `B_ARGV_RECEIVED` and `B_READY_TO_RUN` in it.
+  3. When the script then exec()s a BApplication, `exec_team()` runs `delete_owned_ports()`, and the port and the queued messages are gone.
+  4. The new BApplication finds itself pre-registered (registrar `InfoFor(team)`). It adopts the dead port id, does not post `B_READY_TO_RUN` itself (only non-pre-registered apps do), and waits forever.
+  5. If the exec happens before the registrar creates the port, it works, hence the race.
+* **Fix (libbe, `src/kits/app/Roster.cpp`, `_LaunchApp`):** also treat it as a script when `docRef` equals the link-resolved `appRef`. The script team is then not pre-registered, exactly as for a script started directly, and the exec'd app registers itself and posts its own `B_READY_TO_RUN`.
+  * 17 lines; original saved in `~/beacon/local-build/save-2026-12-07-roster/Roster.cpp.orig`.
+  * libbe.so builds for riscv64 and x86_64.
+* **VM test** (patched x86_64 libbe in `~/config/non-packaged/lib`, with a small `be_roster->Launch(entry_ref)` tool):
+  * The symlink-started signed SDL test hangs with the system libbe and works with the patched one, 3/3.
+  * The symlinked StyledEdit exec script now opens its window.
+  * A direct script launch and a normal app launch (DeskCalc) are unchanged.
+* **Workaround in packages (independent of the fix):** launchers run the game as a child (`"$here/Game" "$@"` then `exit $?`), not `exec`.
+  * JFTekWar 103 (coordinator hotfix) and 104, and ROTT pkg_v3, use it.
+  * Chocolate Doom and other `exec` launchers should switch too. The image is safe once the libbe fix ships, but packages installed on older Beacon/Haiku are not.
+* **To test on the board:** an image with the new libbe; start a script launcher that still uses exec from Deskbar.
+
+### OpenTTD from Deskbar never opens: a menu symlink to the binary makes argv[0] the menu path — confirmed (RC2 board, 2026-12-07); fix built (openttd 14.1-107, pkg_v17), board check pending
+* **Symptom:** Games > OpenTTD did nothing. Running the menu symlink by hand printed "Error: No available language packs" and exited 1. Opening `/boot/system/apps/OpenTTD/OpenTTD` directly worked.
+* **Cause:** OpenTTD finds `lang/`, `baseset/`, `ai/` and `game/` in SP_BINARY_DIR, which `ChangeWorkingDirectoryToExecutable()` (`src/fileio.cpp`) takes from the dirname of argv[0], not from the real executable. A program started through a symlink gets the link's path as argv[0], here `data/deskbar/menu/Games`. The build sets no GLOBAL_DATA_DIR or SHARED_DIR, so nothing else finds the data.
+* **Fix:** a launcher script `apps/OpenTTD/OpenTTD launcher` (`games/notes/launchers/openttd-launch.sh`). It resolves its own path with `readlink -f`, changes to that folder, runs `"$here/OpenTTD" "$@"` as a child (no exec; see the entry above) and ends with `exit $?`. The Deskbar entry points at the script. The script gets its file type from mimeset and the icon from apply-game-icons.py; the binary keeps APP_SIG and its resources. No `-c` is needed: the config stays in the personal folder, and the working folder (the binary's folder) is only scanned once, because duplicate search paths are dropped. Rebuilt from pkg_v16 by `games/notes/repack-openttd-launcher.py`; `make-games-packages.py` has the same change.
+* **General rule:** any game that finds its data from argv[0] needs a launcher, or must look up its real path itself (`B_APP_IMAGE_SYMBOL` / `get_next_image_info`) rather than trust argv[0].
+
+### Midi Kit soft synth crashes: BSoftSynth calls fluidlite from two threads without a lock (stock Haiku bug) — confirmed (board crash, 2026-12-07); libmidi fix built, board-tested from a non-packaged copy (run 4: music, song changes, clean exit); goes into the RC2 image
+* **Symptom:** Taradino (ROTT) crashed with a debugger alert during a song change.
+  * syslog: `Thread "Soft Synth control" entered the debugger: Segment violation`, PC in `libmidi.so fluid_dsp_float_interpolate_4th_order`.
+* **Cause:** libmidi's `BSoftSynth` (`src/kits/midi/SoftSynth.cpp`) wraps fluidlite, which has no locking.
+  * The BSoundPlayer thread renders with `fluid_synth_write_float()`, while `NoteOn`, `ControlChange`, `ProgramChange` and the rest call fluidlite directly from the caller's thread.
+  * A voice that is turned off meanwhile gets `voice->sample = NULL`, and the renderer dereferences it. Voices are turned off by "all sound off" (CC 120) and by voice stealing at full polyphony.
+  * Every Midi Kit user can hit it: OpenTTD (bemidi), JFTekWar's Haiku MIDI driver, SDL2_mixer native MIDI. CC 120 from another thread made it happen at once.
+* **Fix (libmidi, `SoftSynth.cpp` only; header, class layout and exports unchanged):** a file-static `pthread_mutex_t`, taken around every fluid_* call.
+  * Covered: NoteOn/Off, CC, ProgramChange, PitchBend, AllNotesOff, gain, reverb, and deleting the synth.
+  * The render callback holds it only for `fluid_synth_write_float()`.
+  * It is never held while the sound player starts or stops, because `BSoundPlayer::Stop()` waits for the callback, which takes the lock.
+  * A second file-static mutex makes the lazy `_Init()` run once when two threads hit it.
+  * `EnableReverb()` and `Volume()` no longer touch a NULL synth.
+  * Built with `jam -q libmidi.so`; dynamic exports identical.
+  * Originals, the old libmidi.so and the diff are in `~/beacon/local-build/backup-softsynth-2026-12-07/`.
+* **Also, independent of the fix:** Beacon's SDL2_mixer (2.8.1-101) never sends CC 120. Its silence path uses all notes off (CC 123) and note-offs, which only start the release, and CC 120 inside songs is sent as CC 123.
+* **Board check (run 4, 2026-12-07):** ROTT with this libmidi loaded from `~/rott_dbg/lib4` through LIBRARY_PATH. Music plays, there are song changes (menu, level, menu), and quitting through the menu exits cleanly. No crash in the syslog.
+  * Not yet run from an image. The rare voice-stealing crash cannot be proven absent by a short run.
+
+### SDL2_mixer native MIDI on Haiku played no music — fixed in sdl2_mixer 2.8.1-101 (board, 2026-12-07: maintainer hears ROTT music; note timing checked in the log)
+* **Symptom:** ROTT (Taradino, SDL2_mixer MIDI) had no music on the board. Sound effects worked.
+* **Cause (upstream `native_midi_haiku.cpp`):**
+  1. Timidity is tried first and fails, because there is no timidity.cfg.
+  2. Native MIDI sends the whole song at once through legacy `BMidi::Spray*` (midi2 endpoints via midi_server), with the event times, which are MIDI *ticks*, used as milliseconds.
+  3. A looping song is re-sent in a busy loop with stale time stamps (the player thread spun, and a priority-120 MidiGlue consumer flooded).
+  4. `native_midi_active()` reports false as soon as everything is queued, so SDL_mixer stops the song again.
+* **Fix (Beacon rewrite of `native_midi_haiku.cpp`, same interface, exported API unchanged):**
+  * One thread waits for each event, converting ticks with the file's division and its tempo changes (SMPTE division too), and calls `BMidiSynth` directly, like Beacon's JFAudioLib Haiku driver.
+  * Loops, pause, resume, stop and volume work; pause and stop send note-offs.
+  * The soft synth (and its soundfont) is started with the first song, not at `Mix_OpenAudio`.
+  * At library unload the synth is deleted. A synth left running kept a quitting game stuck in exit(), with libmidi2's "Endpoint … has not been Release()d" messages.
+  * `music.c`: on Haiku native MIDI is the default (`SDL_NATIVE_MUSIC` defaults to on there), so Timidity is not tried; `SDL_NATIVE_MUSIC=0` brings it back.
+  * `BEACON_MIDI_DEBUG=1` prints note-ons/s, tick, tempo and division once a second.
+  * Patch: `docs/beacon/games/patches/sdl2_mixer-2.8.1-beacon-haiku-native-midi.patch`.
+
+### SDL2 relative mouse mode on Haiku: no motion with the pointer outside the window — fixed in libsdl2 2.32.10-103 (board, 2026-12-07)
+* **Symptom:** after a game captured the mouse (`SDL_SetRelativeMouseMode`) while the pointer was outside its window (e.g. started from Deskbar, then keys only), the mouse did nothing.
+* **Cause:** `HAIKU_SetRelativeMouseMode()` sets the view's `B_POINTER_EVENTS` mask only when `SDL_GetMouseFocus()` is set. SDL core calls it *before* it gives the window the mouse focus.
+  * Haiku's SDL also has no `WarpMouse`, so the pointer was never brought into the window.
+* **Fix (`src/video/haiku/SDL_bvideo.cc`):**
+  * Fall back to the keyboard focus.
+  * On capture, move the pointer to the window centre (where relative motion is measured from) and hide it; on release, show it.
+  * Add `HAIKU_WarpMouse`.
+  * Exports and NEEDED unchanged.
+  * Patch: `docs/beacon/games/patches/libsdl2-2.32.10-beacon-relative-mouse-capture.patch`.
+* **Board check (run 4):** pointer outside the window, focus given: captured, pointer hidden, motion arrives. ESC menu: released, pointer visible.
+
+### Cross builds: CMake build trees carry RPATH /boot/system/lib, which overrides LIBRARY_PATH — confirmed (board, 2026-12-07)
+* Binaries and libraries straight from a cross build tree have `RPATH [/boot/system/lib:]`, so test libraries in LIBRARY_PATH were silently ignored and the system copies loaded (check with `listimage <team>`).
+* `cmake --install` strips it; staged libraries are fine.
+* For programs packaged from the build tree (Taradino), configure with `-DCMAKE_SKIP_RPATH=ON`.
+
+### File data lost on a hard lockup / power cut: the per-device page writer never writes a small tail of modified pages — root cause confirmed, kernel fix built and VM-tested (2026-12-07), board check pending
+* **Seen (Orange Pi RV, test-rc1, hard lockup about 16:05, power cycle):**
+  * Files written 7–30 minutes before had the right size and metadata, but stale contents. These were the ROTT data in `~/config/non-packaged/data/rott/` (old Netfarer profile blocks, zeros, a WAD with the correct header but the wrong sha) and `~/config/settings/JFTekWar/tekwar.ini`.
+  * Files moved by rename were fine.
+  * Evidence: `bugs/rott-lockup_2026-12-07/`.
+* **Cause (`src/system/kernel/vm/vm_page_writer.cpp`, upstream commit 3bfaa91290 "Per-KDiskDevice modified queues and page writers", April 2026):**
+  * `_PageWriter()` waits 3 s when its queue holds fewer than `kNumPages` (256 pages, 1 MiB). Since that commit, a timeout does `continue` instead of writing.
+  * So the writer only writes when ≥256 pages are queued, when a writer is over quota, or under memory pressure. Before the commit it wrote every 3 s.
+  * Whatever is left under 1 MiB per disk (the tail of every burst, every small file) stays dirty in RAM until `sync`, unmount or memory pressure, for as long as the system runs.
+  * BFS journals the metadata (size, block runs) right away. After a crash, files therefore have the right size over blocks that were never written: old contents of freed blocks, or zeros.
+  * Stock Haiku bug, not Beacon-specific; it hits every platform.
+  * It probably also explains the "syslog is fresh each boot" impression: syslog_daemon appends (`O_APPEND`, rotates at 512 kB), but its appended pages never reached the disk. After the fixed reboot, the old syslog showed stale binary blocks.
+* **Fix (Beacon, `vm_page_writer.cpp` only, kernel-internal, no ABI change):**
+  * `PAGES_DIRTY_EXPIRE_INTERVAL` = 30 s (like Linux `dirty_expire_centisecs`).
+  * When the writer's idle wait times out with pages still queued, it remembers when it first saw them. Once 30 s have passed, it writes out the whole queue (`flushExpired`), then starts a new period.
+  * If nothing is writable (busy/wired pages) or a whole run fails, it backs off for another period instead of spinning.
+  * Bulk/over-quota behaviour is unchanged.
+  * Worst-case age of unwritten file data: about 33 s.
+  * Diff: `local-build/save-2026-12-07-writeback/vm_page_writer-expire.diff`; original saved alongside.
+* **VM test (x86_64 QEMU, 64 MB BFS scratch disk, write libroot copy + seq.txt + small.ini, then hard QMP quit ~105 s later):**
+  * Stock kernel: libroot copy has the correct size, but the last 110 of its 324 pages are not on disk (wrong sha), the same symptom as on the board.
+  * Patched kernel: the debug trace showed `run 256 ... left 112`, then 30 s later `expired, 112 pages` → `run 112 ... left 0`. After the hard kill, all 324 pages, seq.txt and small.ini are on disk.
+  * Files: `bugs/rott-lockup_2026-12-07/writeback_v1/` (`disk_after_stock_crash.raw`, `disk_after_fixed_crash_v2.raw`).
+* **SD cost:**
+  * Bulk writes: none extra; they were already written at once.
+  * Small/trickle writes are now written within ~33 s instead of never. An idle desktop showed one 4 KiB page (syslog) per ~33 s on the boot disk, about 120 B/s or ~10 MB/day.
+  * A file rewritten continuously is written at most once per period.
+* **Test gotchas:**
+  * The x86_64 anyboot image boots its kernel from the embedded floppy boot archive, not from `haiku.hpkg`. Swapping the hpkg doesn't change the kernel; make the disk a normal install (`writembr`).
+  * The loader takes the first `haiku-*.hpkg`/`haiku.hpkg` it finds; move the old one out.
+  * The current tree's kernel panics in `boot_splash_set_stage()` under the Nov 19 loader. Boot with on-screen debug output.
+  * Separately, `@nightly-anyboot` fails on x86_64: haiku-floppyboot.tgz is too big. `@nightly-raw` fails on x86_64 in `ffmpeg_image` (ffmpeg6 `const AVInputFormat**`).
+* **Board check:** riscv64 kernel `local-build/save-2026-12-07-writeback/kernel_riscv64-writeback` (sha256 `6684516a…`). In a test image, write a few small files, wait 60 s, cut power, and check their sha after boot.
+
+### SDL message boxes hidden behind full-screen SDL windows, so the app looks hung — fixed in libsdl2 2.32.10-105 (VM, 2026-12-07); a separate stall after the box is still open
+* **Seen (Orange Pi RV, ROTT lockup session):**
+  * Taradino's main thread was blocked in an alert (`AlertSem`, `bugs/rott-lockup_2026-12-07/stack1.txt`), with nothing visible on screen.
+  * The maintainer clicked ROTT again, and up to three Taradino instances piled up.
+* **Cause:**
+  * `HAIKU_ShowMessageBox()` (`src/video/haiku/SDL_bmessagebox.cc`) uses a `BAlert`. Its default feel, `B_MODAL_APP_WINDOW_FEEL`, keeps it in front of its own app only.
+  * SDL's full-screen window is an ordinary `B_NORMAL_WINDOW_FEEL` window resized to the screen (`SDL_BWin::_SetFullScreen`).
+  * With more than one full-screen SDL app, or after another window is activated, the box can sit behind a full-screen window. The caller waits in `BAlert::Go()` and looks hung.
+* **Fix:**
+  * `SetFeel(B_FLOATING_ALL_WINDOW_FEEL)` in the message box constructor. The box floats above all windows; the caller is blocked in `Go()` anyway, so app modality added nothing.
+  * ABI unchanged: libsdl2 -105's exported symbols, NEEDED and SONAME are identical to -104.
+  * Patch: `docs/beacon/games/patches/libsdl2-2.32.10-beacon-messagebox-in-front.patch`.
+* **VM test (x86_64 QEMU, stock nightly, 3 full-screen SDL2 apps with renderer and audio, each showing an SDL message box after 12/16/20 s; `bugs/rott-lockup_2026-12-07/msgbox_vm_v1/`):**
+  * Unpatched build of the same tree: the first box can be dismissed, but the next one stays on screen and clicks don't reach it.
+  * Patched build: each box shows in front and all three dismiss one after another.
+* **Still open:**
+  * After their boxes are dismissed, the apps don't resume or exit: no further frames, the 3 processes stay alive, SIGTERM is ignored.
+  * The unpatched and the stock HaikuPorts SDL behave the same, so this is not a regression of -105.
+  * Next step: a stack of the main thread after `Go()` returns.
+* **Board check:** a game that hits an SDL error box while full-screen (e.g. Taradino without data) must show the box in front.
+
+### Programs that exit with audio open and without SDL_Quit() hang forever in exit() (libmedia deadlock) — SDL workaround in libsdl2 2.32.10-106 (VM-tested 2026-12-07, not in a pkg set yet); libmedia fix prepared, not applied
+* **Seen (VM):** after their message boxes, the test apps (fullscreen SDL2, audio open) never went away. This is not the message box: an app with no box that returns from `main()` without `SDL_Quit()` hangs the same way. With `SDL_Quit()`, or with only `SDL_QuitSubSystem(SDL_INIT_AUDIO)`, it exits.
+* **Stacks (Debugger CLI, `bugs/rott-lockup_2026-12-07/stall_vm_v1/`):**
+  * The main thread is in `exit()` → `__cxa_finalize` → `BPrivate::media::MediaRosterUndertaker::~MediaRosterUndertaker()` → `wait_for_thread()` on the media roster thread.
+  * The `_BMediaRoster_` thread is in `BLooper::Quit()` → `~BMediaRosterEx` → `~TimeSourceObjectManager` → `BMediaNode::Release()` → `BMediaRoster::Roster()` → `mutex_lock(sInitLocker)`.
+* **Cause (stock Haiku, `src/kits/media/MediaRoster.cpp`):**
+  * The undertaker holds `sInitLocker` while it waits for the roster thread.
+  * The roster thread needs that lock to release the time source still held for the app's `BSoundPlayer`, so it deadlocks.
+  * It hits any program that exits while a media node is alive. SDL apps hit it when they exit without `SDL_Quit()` (or via `exit()` in an error path).
+  * Taradino's error path calls `SDL_Quit()` after its box, so ROTT itself is not affected that way.
+* **SDL workaround (libsdl2 -106, `src/audio/haiku/SDL_haikuaudio.cc`):**
+  * A static object whose destructor calls `SDL_AudioQuit()`, a no-op if audio is not running.
+  * libSDL2 depends on libmedia, so this destructor is registered later and runs before the undertaker. It is registered with `__dso_handle`, so it is safe across dlclose.
+  * The class is in an anonymous namespace. Exported symbols, NEEDED and SONAME are identical to -105.
+  * Patch: `docs/beacon/games/patches/libsdl2-2.32.10-beacon-audio-exit-hang.patch`.
+* **VM test (x86_64 build of the same tree):**
+  * No `SDL_Quit`: exits (it hung before).
+  * With `SDL_Quit`: exits.
+  * 3 fullscreen apps with message boxes and no `SDL_Quit`: all show their box, then exit. No processes left.
+* **Proper fix (prepared, not applied while the RC2 build runs; needs jam, untested):** release `sInitLocker` before `wait_for_thread()` in the undertaker. Patch: `~/beacon/games/sdlbox_v2/libmedia/libmedia-undertaker-deadlock.patch`.
+* **Package:** `~/beacon/games/sdlbox_v2/pkg_v2/libsdl2-2.32.10-106-riscv64.hpkg` (sha256 `485ce8f0…`). It is built from pkg_v15's -105 with only the library swapped and the version/description changed. Not in any pkg set.

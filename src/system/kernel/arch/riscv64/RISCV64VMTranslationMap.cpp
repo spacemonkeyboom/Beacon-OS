@@ -181,6 +181,12 @@ RISCV64VMTranslationMap::~RISCV64VMTranslationMap()
 	// Can't delete currently used page table
 	ASSERT_ALWAYS(::Satp() != Satp());
 
+	// Beacon (2026-12-07): the root table is allocated on the first Map();
+	// an address space deleted before that (a failed fork) has none, and
+	// FreePageTable(0) would walk physical page 0 as a page table.
+	if (fPageTable == 0)
+		return;
+
 	vm_page_reservation reservation = {};
 	FreePageTable(&reservation, fPageTable / B_PAGE_SIZE, fIsKernel);
 	vm_page_unreserve_pages(&reservation);

@@ -32,6 +32,14 @@ target desktop {
 		no_safemode
 	}
 
+	# Beacon: video wallpaper (src/apps/videowallpaper). Exits at once
+	# unless ~/config/settings/Beacon/video_wallpaper says "enabled true".
+	job x-vnd.Beacon-VideoWallpaper {
+		launch /system/apps/VideoWallpaper --login
+		on initial_volumes_mounted
+		no_safemode
+	}
+
 	job user-bootscript {
 		launch /bin/sh ~/config/settings/boot/UserBootscript
 	}

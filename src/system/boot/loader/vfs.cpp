@@ -692,6 +692,20 @@ register_boot_file_system(BootVolume& bootVolume)
 }
 
 
+/*!	Beacon: puts the candidates that platform_get_boot_partitions() moved
+	out of gPartitions back, mounted or not, so later scans and the kernel's
+	boot volume lookup still find them.
+*/
+static void
+_ReturnBootPartitions(NodeList& bootPartitions)
+{
+	while (Node* partition = bootPartitions.Head()) {
+		bootPartitions.Remove(partition);
+		gPartitions.Add(partition);
+	}
+}
+
+
 /*! Gets the boot device, scans all of its partitions, gets the
 	boot partition, and mounts its file system.
 
@@ -727,8 +741,11 @@ get_boot_file_system(stage2_args* args, BootVolume& _bootVolume)
 			error = partition->Mount(&fileSystem, true);
 			if (error != B_OK) {
 				// this partition doesn't contain any known file system; we
-				// don't need it anymore
-				gPartitions.Remove(partition);
+				// don't need it anymore.
+				// Beacon: the platform moved it into bootPartitions, so it
+				// must be removed from there; removing it from gPartitions
+				// crashed the loader (GitHub issue #1).
+				bootPartitions.Remove(partition);
 				delete partition;
 				continue;
 			}
@@ -739,8 +756,11 @@ get_boot_file_system(stage2_args* args, BootVolume& _bootVolume)
 				continue;
 
 			sBootDevice = device;
+			_ReturnBootPartitions(bootPartitions);
 			return B_OK;
 		}
+
+		_ReturnBootPartitions(bootPartitions);
 	}
 
 	return B_ERROR;

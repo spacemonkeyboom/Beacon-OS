@@ -1,0 +1,45 @@
+--- /tmp/claude-1000/s/641081069044/scratchpad/WCD.orig	2026-12-07 00:18:15.804343709 -0500
++++ WirelessConfigDialog.cpp	2026-12-07 00:18:15.784343526 -0500
+@@ -166,6 +166,16 @@
+ 		BString password;
+ 		if (message.FindString("password", &password) == B_OK)
+ 			fPassword->SetText(password);
++
++		// Beacon: remember the network unless the user unticks this. The
++		// box used to start unticked, so a network joined from the Deskbar
++		// menu was never stored (no keystore entry, no wireless_networks)
++		// and was not joined again after a restart. Keep the user's choice
++		// when the dialog is shown again after an error.
++		bool persistent = true;
++		if (message.FindBool("persistent", &persistent) != B_OK)
++			persistent = true;
++		fPersist->SetValue(persistent ? B_CONTROL_ON : B_CONTROL_OFF);
+ 	}
+ 
+ 	void
+--- main_haiku.cpp.orig	2026-12-07 00:18:15.784343526 -0500
++++ main_haiku.cpp	2026-12-07 00:18:15.796343635 -0500
+@@ -745,8 +745,22 @@
+ 		keyStore.AddKey(kWPASupplicantKeyring, key);
+ 	}
+ 
+-	if (interface == NULL)
++	if (interface == NULL) {
++		// Beacon: joined through IEEE80211_IOC_HAIKU_JOIN (OpenBSD wlan
++		// drivers: the kernel's net80211 does the WPA handshake). This used
++		// to return here, so the password went into the keystore but the
++		// network was never added to net_server's stored networks
++		// (wireless_networks) and was not joined again after a restart.
++		// Same change as the later upstream fork (github.com/haiku/
++		// wpa_supplicant, present at 025a7eb).
++		network.cipher = 0;
++		network.group_cipher = 0;
++		network.key_mode = 0;
++
++		BNetworkRoster::Default().AddPersistentNetwork(network);
++
+ 		return;
++	}
+ 
+ 	switch (interface->pairwise_cipher) {
+ 		case WPA_CIPHER_NONE:

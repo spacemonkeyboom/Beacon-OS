@@ -1489,6 +1489,16 @@ ieee80211_end_scan(struct ifnet *ifp)
 	if (ic->ic_opmode == IEEE80211_M_STA)
 		ieee80211_clean_inactive_nodes(ic, IEEE80211_INACT_SCAN);
 
+#ifdef __HAIKU__
+	/* Beacon: tell userland that scan results are ready
+	 * (B_NETWORK_WLAN_SCANNED). net_server joins stored networks only
+	 * when it sees this, and BNetworkDevice::Scan(true) waits for it;
+	 * the OpenBSD glue never sent it, so a stored network was never
+	 * joined again after a restart. Sent from a task: we may hold Giant
+	 * and be in the driver's interrupt/bus path here. */
+	ieee80211_haiku_scan_done(ic);
+#endif
+
 	ni = RBT_MIN(ieee80211_tree, &ic->ic_tree);
 
 #ifndef IEEE80211_STA_ONLY

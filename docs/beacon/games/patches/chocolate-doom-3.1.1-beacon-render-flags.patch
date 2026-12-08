@@ -1,0 +1,53 @@
+--- a/src/i_video.c
++++ b/src/i_video.c
+@@ -145,6 +145,14 @@
+ 
+ int force_software_renderer = false;
+ 
++// Beacon: per-run overrides chosen by the launcher (GPU present or not).
++// They are not config variables, so they are never saved to the cfg file.
++//   -swrender      use SDL's software renderer for this run
++//   -nosmoothscale skip the upscaled intermediate texture for this run
++static boolean beacon_swrender = false;
++static boolean beacon_nosmooth = false;
++static boolean beacon_novsync = false;   // -novsync: no vsync this run
++
+ // Time to wait for the screen to settle on startup before starting the
+ // game (ms)
+ 
+@@ -796,7 +804,8 @@
+ 
+     SDL_RenderClear(renderer);
+ 
+-    if (smooth_pixel_scaling && !force_software_renderer)
++    if (smooth_pixel_scaling && !force_software_renderer && !beacon_swrender
++        && !beacon_nosmooth)
+     {
+         // Render this intermediate texture into the upscaled texture
+         // using "nearest" integer scaling.
+@@ -1277,12 +1286,12 @@
+     }
+ 
+     // Turn on vsync if we aren't in a -timedemo
+-    if (!singletics && mode.refresh_rate > 0)
++    if (!singletics && !beacon_novsync && mode.refresh_rate > 0)
+     {
+         renderer_flags |= SDL_RENDERER_PRESENTVSYNC;
+     }
+ 
+-    if (force_software_renderer)
++    if (force_software_renderer || beacon_swrender)
+     {
+         renderer_flags |= SDL_RENDERER_SOFTWARE;
+         renderer_flags &= ~SDL_RENDERER_PRESENTVSYNC;
+@@ -1419,6 +1428,10 @@
+     byte *doompal;
+     char *env;
+ 
++    beacon_swrender = M_ParmExists("-swrender");
++    beacon_nosmooth = M_ParmExists("-nosmoothscale");
++    beacon_novsync = M_ParmExists("-novsync");
++
+     // Pass through the XSCREENSAVER_WINDOW environment variable to 
+     // SDL_WINDOWID, to embed the SDL window into the Xscreensaver
+     // window.

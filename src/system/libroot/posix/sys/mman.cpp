@@ -136,11 +136,16 @@ mmap(void* address, size_t length, int protection, int flags, int fd,
 		areaProtection |= B_OVERCOMMITTING_AREA;
 
 	// create a name for this area based on calling image
+	// Beacon (2026-12-07): without waiting for the runtime loader's lock.
+	// Allocators (mozjemalloc, ...) call mmap() with their own lock held,
+	// and dlopen() runs initialisers that malloc() with the loader lock
+	// held: the blocking lookup deadlocked Netfarer. When the lock is busy
+	// the area is just called "mmap area".
 	void* addr = __builtin_return_address(0);
-	char* imageName;
+	char imageName[B_OS_NAME_LENGTH];
 	char areaName[B_OS_NAME_LENGTH];
-	status_t status = __gRuntimeLoader->get_nearest_symbol_at_address(
-		addr, NULL, NULL, &imageName, NULL, NULL, NULL, NULL);
+	status_t status = __gRuntimeLoader->get_image_name_at_address_nonblocking(
+		addr, imageName, sizeof(imageName));
 	if (status == B_OK)
 		snprintf(areaName, sizeof(areaName), "%s mmap area", imageName);
 	else

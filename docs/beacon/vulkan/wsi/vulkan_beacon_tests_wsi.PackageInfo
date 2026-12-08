@@ -1,0 +1,24 @@
+name			vulkan_beacon_tests
+version			1.4.367-101
+architecture	riscv64
+summary			"vulkaninfo, vkcube, vkcube_beacon, Sascha Willems samples and GLTeapot for testing the PowerVR GPU (Beacon)"
+description		"vulkaninfo (Khronos Vulkan-Tools 1.4.367), vkcube_beacon (Beacon's minimal offscreen Vulkan cube shown in a BWindow; --headless N, --clear N) Haiku's GLTeapot built against libglvnd, stock vkcube (Vulkan-Tools 1.4.367 cube with a Haiku window platform, --wsi haiku) and four Sascha Willems Vulkan samples (triangle, gears, computenbody, occlusionquery; apps/vulkan-samples, run with -rp /boot/system/apps/vulkan-samples) presenting through the Haiku Vulkan WSI."
+packager		"Beacon <https://github.com/spacemonkeyboom/Beacon-OS>"
+vendor			"Beacon"
+copyrights		{ "2015-2026 The Khronos Group Inc." "2026 Beacon" "Haiku, Inc." "2016-2026 Sascha Willems" }
+licenses		{ "Apache v2" "MIT" }
+urls			{ "https://github.com/KhronosGroup/Vulkan-Tools" "https://github.com/SaschaWillems/Vulkan" "https://github.com/spacemonkeyboom/Beacon-OS" }
+provides {
+	vulkan_beacon_tests = 1.4.367
+	cmd:vulkaninfo
+	cmd:vkcube_beacon
+	cmd:vkcube
+}
+requires {
+	haiku >= r1~beta6_hrev60441
+	lib:libvulkan >= 1
+	vulkan_loader >= 1.4.367-101
+	mesa_powervr >= 26.2.8-101
+	lib:libGL >= 1
+	lib:libstdc++ >= 6
+}

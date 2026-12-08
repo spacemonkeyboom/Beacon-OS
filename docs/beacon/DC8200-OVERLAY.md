@@ -284,6 +284,11 @@ driver got three ioctls (`dc8200_overlay_ioctl.h`, version 2):
   aligned. The pool stays allocated until the driver unloads, and is
   leaked on unload if it was ever handed out. A client's clone can outlive
   its file descriptor, so these pages must never return to the allocator.
+  Since 2026-12-05 the pool (and the stage-1 picture) comes from the
+  boot-reserved Beacon DMA pool first ([DMA-POOL.md](DMA-POOL.md)): after
+  hours of Netfarer a fresh 12 MiB `B_32_BIT_CONTIGUOUS` run no longer
+  existed (`vm_page_allocate_page_run(): Failed to allocate run of length
+  3060`). `create_area` stays as the fallback.
 * `CONFIGURE {flags, buffer, src crop, dst rect, key_low, key_high,
   background}`: the stage-1 programming sequence, plus a source crop.
   `src_x` must be a multiple of 128 px for 4:2:0 and `src_y` must be even.

@@ -11,6 +11,7 @@ SubDir HAIKU_TOP src add-ons kernel drivers graphics dc8200_overlay ;
 SubDirC++Flags -fno-rtti ;
 
 UsePrivateKernelHeaders ;
+UsePrivateHeaders drivers ;	# Beacon: beacon_dma_pool.h
 
 KernelAddon dc8200_overlay :
 	dc8200_overlay.cpp

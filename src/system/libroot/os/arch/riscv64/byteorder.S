@@ -13,9 +13,18 @@
 .text
 
 /* float __swap_float(float value)
+ *
+ * Beacon: riscv64 Haiku uses the LP64D ABI, so a float argument and result
+ * travel in fa0, not a0. The old code swapped whatever was in a0 and
+ * returned fa0 untouched, so B_HOST_TO_BENDIAN_FLOAT() and friends were a
+ * no-op. Translators write TranslatorBitmap bounds with that macro while
+ * BBitmapStream swaps them with swap_data(), so JPEG/GIF/BMP decodes into a
+ * BBitmap got garbage bounds, a tiny bitmap, and a crash in memcpy (Tracker
+ * died on a JPEG wallpaper). Move the bits to a0, swap 64 bits, keep the
+ * high word, move back.
  */
 FUNCTION(__swap_float):
-		// Assumes single precision
+		fmv.x.w	a0, fa0
 	1:	auipc   a4, %pcrel_hi(__bswap64_c1)
 		ld      a4, %pcrel_lo(1b)(a4)
 		slli    a5, a0, 8
@@ -35,14 +44,18 @@ FUNCTION(__swap_float):
 		slli    a0, a5, 32
 		srli    a5, a5, 32
 		or      a0, a0, a5
+		srli    a0, a0, 32
+		fmv.w.x	fa0, a0
 		ret
 FUNCTION_END(__swap_float)
 
 
 /* double __swap_double(double value)
+ *
+ * Beacon: same as above, the value is in fa0 (LP64D).
  */
 FUNCTION(__swap_double):
-		// Assumes double is int64 on RV64
+		fmv.x.d	a0, fa0
 	1:	auipc   a4, %pcrel_hi(__bswap64_c1)
 		ld      a4, %pcrel_lo(1b)(a4)
 		slli    a5, a0, 8
@@ -62,6 +75,7 @@ FUNCTION(__swap_double):
 		slli    a0, a5, 32
 		srli    a5, a5, 32
 		or      a0, a0, a5
+		fmv.d.x	fa0, a0
 		ret
 FUNCTION_END(__swap_double)
 

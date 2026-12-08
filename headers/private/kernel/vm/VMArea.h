@@ -44,8 +44,13 @@ struct VMAreaWiredRange : SinglyLinkedListLinkImpl<VMAreaWiredRange> {
 	bool					writable;
 	bool					implicit;	// range created automatically
 	VMAreaUnwiredWaiterList	waiters;
+	addr_t					caller;
+		// Beacon (2026-12-07): who wired it (the lock_memory_etc() or
+		// vm_wire_page() caller), for BEACON_WIREDIAG leak reports
 
 	VMAreaWiredRange()
+		:
+		caller(0)
 	{
 	}
 
@@ -55,7 +60,8 @@ struct VMAreaWiredRange : SinglyLinkedListLinkImpl<VMAreaWiredRange> {
 		base(base),
 		size(size),
 		writable(writable),
-		implicit(implicit)
+		implicit(implicit),
+		caller(0)
 	{
 	}
 
@@ -66,6 +72,7 @@ struct VMAreaWiredRange : SinglyLinkedListLinkImpl<VMAreaWiredRange> {
 		this->size = size;
 		this->writable = writable;
 		this->implicit = implicit;
+		this->caller = 0;
 	}
 
 	bool IntersectsWith(addr_t base, size_t size) const
@@ -144,6 +151,16 @@ public:
 			void				Wire(VMAreaWiredRange* range);
 			void				Unwire(VMAreaWiredRange* range);
 			VMAreaWiredRange*	Unwire(addr_t base, size_t size, bool writable);
+
+			// Beacon: BEACON_WIREDIAG leak reports (team teardown only)
+			VMAreaWiredRange*	FirstWiredRange() const
+									{ return fWiredRanges.Head(); }
+			VMAreaWiredRange*	NextWiredRange(VMAreaWiredRange* range) const
+									{ return fWiredRanges.GetNext(range); }
+			void				ForgetWiredRanges()
+									{ new(&fWiredRanges) VMAreaWiredRangeList; }
+				// does not touch the ranges: a leaked one may live on the
+				// kernel stack of a thread that is gone
 
 			bool				AddWaiterIfWired(VMAreaUnwiredWaiter* waiter);
 			bool				AddWaiterIfWired(VMAreaUnwiredWaiter* waiter,

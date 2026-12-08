@@ -1,0 +1,12 @@
+diff
+--- a/base/Private.h	2024-11-14 02:49:54.000000000 -0500
++++ b/base/Private.h	2026-12-06 22:37:46.142504502 -0500
+@@ -36,7 +36,7 @@
+ 
+ 
+ 
+-#ifndef unix
++#if !defined(unix) && !defined(__HAIKU__) // Beacon: Haiku is POSIX
+ #undef  RZR_PATCHES   
+ #define RZR_PATCHES   
+ #endif

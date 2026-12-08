@@ -2744,10 +2744,97 @@ vm_change_clones_to_null_areas(area_id areaId)
 	\param alreadyRemoved \c true, if the area was already removed from the global
 		areas map (and thus had its ID deallocated.)
 */
+#ifdef BEACON_WIREDIAG
+#include <elf.h>
+/*!	Beacon (2026-12-07), diagnostic kernels only (BEACON_WIREDIAG): a wire
+	still held when a team's address space goes away panics later in
+	VMCache::Delete() ("page still has mappings"). Report it loudly, with
+	the wiring caller, and release it so the system keeps running. This is
+	NOT a fix: release kernels keep the stock behaviour.
+*/
+static void
+wirediag_symbol(addr_t address, char* buffer, size_t size)
+{
+	const char* symbol = NULL;
+	const char* image = NULL;
+	addr_t base = 0;
+	bool exact = false;
+	if (address != 0 && elf_debug_lookup_symbol_address(address, &base,
+			&symbol, &image, &exact) == B_OK && symbol != NULL) {
+		snprintf(buffer, size, "<%s> %s + %#" B_PRIxADDR, image, symbol,
+			address - base);
+	} else
+		snprintf(buffer, size, "%#" B_PRIxADDR, address);
+}
+
+
+static void
+wirediag_report_area(VMArea* area)
+{
+	dprintf("WIREDIAG LEAK team %" B_PRId32 ": area %" B_PRId32
+		" \"%s\" %#" B_PRIxADDR " size %#" B_PRIxSIZE " wiring %d "
+		"protection %#" B_PRIx32 " cache %p (%s, ref %" B_PRId32 ") still has "
+		"wired ranges:\n", area->address_space->ID(), area->id, area->name, area->Base(),
+		area->Size(), area->wiring, area->protection, area->cache,
+		area->cache->temporary ? "temporary" : "not temporary",
+		area->cache->RefCount());
+	for (VMAreaWiredRange* range = area->FirstWiredRange(); range != NULL;
+			range = area->NextWiredRange(range)) {
+		char symbol[160];
+		wirediag_symbol(range->caller, symbol, sizeof(symbol));
+		dprintf("WIREDIAG LEAK   range %#" B_PRIxADDR " size %#" B_PRIxSIZE
+			" %s %s caller %s\n", range->base, range->size,
+			range->writable ? "writable" : "read-only",
+			range->implicit ? "lock_memory" : "vm_wire_page", symbol);
+	}
+}
+
+
+/*!	After the area is unmapped: pages of its top cache, which only this area
+	still uses, that are still wired. Called with the cache chain locked.
+*/
+static void
+wirediag_check_pages(VMArea* area, VMCache* topCache)
+{
+	if (topCache->RefCount() > 2 || topCache->areas.First() != area
+		|| topCache->areas.GetNext(area) != NULL) {
+		return;
+	}
+	for (VMCachePagesTree::Iterator it = topCache->pages.GetIterator();
+			vm_page* page = it.Next();) {
+		if (page->WiredCount() == 0)
+			continue;
+		dprintf("WIREDIAG LEAK team %" B_PRId32 ": area %" B_PRId32
+			" \"%s\" %#" B_PRIxADDR " size %#" B_PRIxSIZE " wiring %d: page "
+			"%p (phys %#" B_PRIxPHYSADDR ") cache %p offset %#" B_PRIx64
+			" still wired %d, mappings %s, area wired ranges %s; releasing\n",
+			area->address_space->ID(), area->id, area->name, area->Base(), area->Size(), area->wiring,
+			page, (phys_addr_t)page->physical_page_number * B_PAGE_SIZE,
+			topCache, (uint64)page->cache_offset * B_PAGE_SIZE,
+			page->WiredCount(), page->mappings.IsEmpty() ? "none" : "some",
+			area->IsWired() ? "yes" : "no");
+		bool hadNoMappings = page->mappings.IsEmpty();
+		while (page->WiredCount() > 0)
+			page->DecrementWiredCount();
+		if (hadNoMappings)
+			atomic_add(&gMappedPagesCount, -1);
+	}
+}
+#endif	// BEACON_WIREDIAG
+
+
 static void
 delete_area(VMAddressSpace* addressSpace, VMArea* area,
 	bool deletingAddressSpace, bool alreadyRemoved)
 {
+#ifdef BEACON_WIREDIAG
+	if (area->IsWired()) {
+		VMCache* cache = vm_area_get_locked_cache(area);
+		wirediag_report_area(area);
+		area->ForgetWiredRanges();
+		vm_area_put_locked_cache(cache);
+	}
+#endif
 	ASSERT(!area->IsWired());
 
 	if (area->id >= 0 && !alreadyRemoved)
@@ -2772,6 +2859,10 @@ delete_area(VMAddressSpace* addressSpace, VMArea* area,
 
 		area->address_space->TranslationMap()->UnmapArea(area,
 			deletingAddressSpace, ignoreTopCachePageFlags);
+#ifdef BEACON_WIREDIAG
+		if (deletingAddressSpace)
+			wirediag_check_pages(area, topCache);
+#endif
 	}
 
 	if (!area->cache->temporary)
@@ -3013,7 +3104,13 @@ vm_copy_area(team_id team, const char* name, void** _address,
 
 		cacheLocker.SetTo(cache, true);	// already locked
 
-		sharedArea = (source->protection & B_SHARED_AREA) != 0;
+		sharedArea = (source->protection & B_SHARED_AREA) != 0
+			|| source->cache_type == CACHE_TYPE_DEVICE;
+			// Beacon (2026-12-07): physical memory mappings must never become
+			// copy-on-write. vm_copy_on_write_area() would put an anonymous
+			// cache on top of the device cache: writes then go to private
+			// pages, and since the area stays CACHE_TYPE_DEVICE, unmapping
+			// never drops those pages' wired counts (VMCache::Delete() panic).
 
 		page_num_t oldWiredPages = wiredPages;
 		wiredPages = 0;
@@ -3105,6 +3202,43 @@ vm_copy_area(team_id team, const char* name, void** _address,
 		// The new area uses the old area's cache, but vm_map_cache()
 		// hasn't acquired a ref. So we have to do that now.
 		cache->AcquireRefLocked();
+	}
+
+	if (source->cache_type == CACHE_TYPE_DEVICE) {
+		// Beacon (2026-12-07): a device cache has no pages to fault in (its
+		// Read() panics), so map the copy now, page by page from the
+		// source's translation map: the source may be built from several
+		// physical runs (vm_map_physical_memory_vecs()). As in
+		// vm_clone_area(), no page accounting is involved: unmapping a
+		// CACHE_TYPE_DEVICE area doesn't look at pages either.
+		target->cache_type = CACHE_TYPE_DEVICE;
+		target->SetMemoryType(source->MemoryType());
+
+		VMTranslationMap* sourceMap = source->address_space->TranslationMap();
+		VMTranslationMap* targetMap = targetAddressSpace->TranslationMap();
+		vm_page_reservation reservation;
+		vm_page_reserve_pages(&reservation,
+			targetMap->MaxPagesNeededToMap(target->Base(),
+				target->Base() + (target->Size() - 1)),
+			targetAddressSpace == VMAddressSpace::Kernel()
+				? VM_PRIORITY_SYSTEM : VM_PRIORITY_USER);
+		for (addr_t offset = 0; offset < source->Size();
+				offset += B_PAGE_SIZE) {
+			phys_addr_t physicalAddress;
+			uint32 flags;
+			sourceMap->Lock();
+			status_t queryStatus = sourceMap->Query(source->Base() + offset,
+				&physicalAddress, &flags);
+			sourceMap->Unlock();
+			if (queryStatus != B_OK || (flags & PAGE_PRESENT) == 0)
+				continue;
+			targetMap->Lock();
+			targetMap->Map(target->Base() + offset, physicalAddress,
+				get_area_page_protection(target, target->Base() + offset),
+				target->MemoryType(), &reservation);
+			targetMap->Unlock();
+		}
+		vm_page_unreserve_pages(&reservation);
 	}
 
 	// If the source area is writable, we need to move it one layer up as well.
@@ -3483,6 +3617,13 @@ vm_delete_areas(struct VMAddressSpace* addressSpace, bool deletingAddressSpace)
 
 	addressSpace->WriteLock();
 
+#ifdef BEACON_WIREDIAG
+	if (deletingAddressSpace) {
+		dprintf("WIREDIAG team %" B_PRId32 ": deleting its areas\n",
+			addressSpace->ID());
+	}
+#endif
+
 	// remove all reserved areas in this address space
 	addressSpace->UnreserveAllAddressRanges(0);
 
@@ -3576,6 +3717,11 @@ reserve_boot_loader_ranges(kernel_args* args)
 status_t
 vm_init(kernel_args* args)
 {
+#ifdef BEACON_WIREDIAG
+	dprintf("WIREDIAG: diagnostic kernel: leaked page wires at team teardown "
+		"are reported and released (not for release)\n");
+#endif
+
 	status_t err = 0;
 
 	TRACE(("vm_init: entry\n"));
@@ -4932,6 +5078,7 @@ vm_wire_page(team_id team, addr_t address, bool writable,
 {
 	addr_t pageAddress = ROUNDDOWN((addr_t)address, B_PAGE_SIZE);
 	info->range.SetTo(pageAddress, B_PAGE_SIZE, writable, false);
+	info->range.caller = (addr_t)__builtin_return_address(0);
 
 	// compute the page protection that is required
 	bool isUser = IS_USER_ADDRESS(address);
@@ -5077,8 +5224,9 @@ vm_unwire_page(VMPageWiringInfo* info)
 		into memory").
 	\return \c B_OK on success, another error code otherwise.
 */
-status_t
-lock_memory_etc(team_id team, void* address, size_t numBytes, uint32 flags)
+static status_t
+lock_memory_internal(team_id team, void* address, size_t numBytes,
+	uint32 flags, addr_t caller)
 {
 	addr_t lockBaseAddress = ROUNDDOWN((addr_t)address, B_PAGE_SIZE);
 	addr_t lockEndAddress = ROUNDUP((addr_t)address + numBytes, B_PAGE_SIZE);
@@ -5134,6 +5282,7 @@ lock_memory_etc(team_id team, void* address, size_t numBytes, uint32 flags)
 			error = B_NO_MEMORY;
 			break;
 		}
+		range->caller = caller;
 
 		// Lock the area's top cache. This is a requirement for VMArea::Wire().
 		VMCacheChainLocker cacheChainLocker(vm_area_get_locked_cache(area));
@@ -5228,9 +5377,18 @@ lock_memory_etc(team_id team, void* address, size_t numBytes, uint32 flags)
 
 
 status_t
+lock_memory_etc(team_id team, void* address, size_t numBytes, uint32 flags)
+{
+	return lock_memory_internal(team, address, numBytes, flags,
+		(addr_t)__builtin_return_address(0));
+}
+
+
+status_t
 lock_memory(void* address, size_t numBytes, uint32 flags)
 {
-	return lock_memory_etc(B_CURRENT_TEAM, address, numBytes, flags);
+	return lock_memory_internal(B_CURRENT_TEAM, address, numBytes, flags,
+		(addr_t)__builtin_return_address(0));
 }
 
 

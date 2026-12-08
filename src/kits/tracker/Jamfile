@@ -101,6 +101,7 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 
 			:
 			be localestub shared translation
+			media	# Beacon: video thumbnails (Thumbnails.cpp)
 			[ TargetLibstdc++ ] [ TargetLibsupc++ ]
 			[ MultiArchDefaultGristFiles libcolumnlistview.a ]
 			[ MultiArchDefaultGristFiles libshortcuts_shared.a ]

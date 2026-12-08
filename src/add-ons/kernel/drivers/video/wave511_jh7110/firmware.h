@@ -38,6 +38,10 @@ status_t wave511_firmware_load();
 status_t wave511_firmware_load_chagall(const char* path);
 const char* wave511_firmware_find_chagall();
 bool wave511_firmware_running();
+bool wave511_firmware_started();	// chagall.bin was handed to the VCPU once
+// Resets a wedged VPU and starts chagall.bin again (2026-12-06). `stopped`
+// tells whether the VPU can no longer touch memory, also on failure.
+status_t wave511_firmware_recover(bool& stopped);
 
 
 #endif	/* WAVE511_JH7110_FIRMWARE_H */

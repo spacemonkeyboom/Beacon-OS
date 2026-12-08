@@ -11,10 +11,23 @@ SubDir HAIKU_TOP src add-ons kernel drivers video wave511_jh7110 ;
 SubDirC++Flags -fno-rtti ;
 
 UsePrivateKernelHeaders ;
+UsePrivateHeaders drivers ;	# Beacon: fdt_clock_reset.h (jh7110_clock_reset)
+UseLibraryHeaders [ FDirName libfdt ] ;	# JH7110S check for the VCE clock
+
+local libFDTSources =
+	fdt.c
+	fdt_ro.c
+	fdt_strerror.c
+;
 
 KernelAddon wave511_jh7110 :
 	kernel_interface.cpp
 	syscrg.cpp
 	firmware.cpp
 	decode.cpp
+
+	$(libFDTSources)
 ;
+
+SEARCH on [ FGristFiles $(libFDTSources) ]
+	= [ FDirName $(HAIKU_TOP) src libs libfdt ] ;

@@ -1,0 +1,430 @@
+diff -ruN Vulkan-Tools-1.4.367/cube/cube.c Vulkan-Tools-1.4.367-haiku_v1/cube/cube.c
+--- Vulkan-Tools-1.4.367/cube/cube.c	2026-10-30 12:15:41.000000000 -0400
++++ Vulkan-Tools-1.4.367-haiku_v1/cube/cube.c	2026-12-04 23:59:41.828861440 -0500
+@@ -37,6 +37,11 @@
+ #if defined(VK_USE_PLATFORM_SCREEN_QNX)
+ #include <errno.h>
+ #endif
++#if defined(__HAIKU__)
++// Beacon: Haiku windows through Mesa's Haiku view surfaces (cube_haiku.cpp)
++#define VK_USE_PLATFORM_HAIKU_BEACON 1
++#include "cube_haiku.h"
++#endif
+ #if defined(VK_USE_PLATFORM_XLIB_KHR)
+ #include "xlib_loader.h"
+ #endif
+@@ -58,6 +63,9 @@
+ #include "cube_functions.h"
+ 
+ #include <vulkan/vulkan.h>
++#if defined(VK_USE_PLATFORM_HAIKU_BEACON)
++#include <vulkan/vk_haiku_surface.h>
++#endif
+ 
+ #include "linmath.h"
+ #include "object_type_string_helper.h"
+@@ -307,6 +315,7 @@
+     WSI_PLATFORM_WAYLAND,
+     WSI_PLATFORM_DIRECTFB,
+     WSI_PLATFORM_DISPLAY,
++    WSI_PLATFORM_HAIKU,
+     WSI_PLATFORM_INVALID,  // Sentinel just to indicate invalid user input
+ } WSI_PLATFORM;
+ 
+@@ -339,6 +348,9 @@
+ #if defined(VK_USE_PLATFORM_DISPLAY_KHR)
+     if (strcmp(str, "display") == 0) return WSI_PLATFORM_DISPLAY;
+ #endif
++#if defined(VK_USE_PLATFORM_HAIKU_BEACON)
++    if (strcmp(str, "haiku") == 0) return WSI_PLATFORM_HAIKU;
++#endif
+     return WSI_PLATFORM_INVALID;
+ };
+ 
+@@ -378,6 +390,10 @@
+         case (WSI_PLATFORM_DIRECTFB):
+             return "directfb";
+ #endif
++#if defined(VK_USE_PLATFORM_HAIKU_BEACON)
++        case (WSI_PLATFORM_HAIKU):
++            return "haiku";
++#endif
+ #if defined(VK_USE_PLATFORM_DISPLAY_KHR)
+         case (WSI_PLATFORM_DISPLAY):
+             return "display";
+@@ -445,6 +461,9 @@
+     struct wl_keyboard *keyboard;
+     int pending_width, pending_height;
+ #endif
++#if defined(VK_USE_PLATFORM_HAIKU_BEACON)
++    void *haiku_view;
++#endif
+ #if defined(VK_USE_PLATFORM_DIRECTFB_EXT)
+     IDirectFB *dfb;
+     IDirectFBSurface *directfb_window;
+@@ -2660,6 +2679,11 @@
+         demo->dfb->Release(demo->dfb);
+     }
+ #endif
++#if defined(VK_USE_PLATFORM_HAIKU_BEACON)
++    if (demo->wsi_platform == WSI_PLATFORM_HAIKU) {
++        cube_haiku_destroy_window();
++    }
++#endif
+ #if defined(VK_USE_PLATFORM_SCREEN_QNX)
+     if (demo->wsi_platform == WSI_PLATFORM_QNX) {
+         screen_destroy_event(demo->screen_event);
+@@ -3374,6 +3398,25 @@
+     return vkCreateDisplayPlaneSurfaceKHR(demo->inst, &create_info, NULL, &demo->surface);
+ }
+ 
++#endif
++#if defined(VK_USE_PLATFORM_HAIKU_BEACON)
++static void demo_run_haiku(struct demo *demo) {
++    while (!demo->quit) {
++        if (cube_haiku_quit_requested()) break;
++        demo->pause = cube_haiku_paused();
++        if (demo->pause) {
++            cube_haiku_wait_unpause();
++            continue;
++        }
++        demo_draw(demo);
++        demo->curFrame++;
++        if (demo->frameCount != INT32_MAX && demo->curFrame == demo->frameCount) {
++            demo->quit = true;
++        }
++    }
++}
++#endif
++#if defined(VK_USE_PLATFORM_DISPLAY_KHR)
+ static void demo_run_display(struct demo *demo) {
+     while (!demo->quit) {
+         demo_draw(demo);
+@@ -3921,6 +3964,16 @@
+         }
+     }
+ #endif
++#if defined(VK_USE_PLATFORM_HAIKU_BEACON)
++    if (demo->wsi_platform == WSI_PLATFORM_HAIKU || demo->wsi_platform == WSI_PLATFORM_AUTO) {
++        for (uint32_t i = 0; i < demo->enabled_extension_count; i++) {
++            if (strcmp(demo->extension_names[i], VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME) == 0) {
++                demo->wsi_platform = WSI_PLATFORM_HAIKU;
++                return;
++            }
++        }
++    }
++#endif
+ #if defined(VK_USE_PLATFORM_DISPLAY_KHR)
+     if (demo->wsi_platform == WSI_PLATFORM_DISPLAY || demo->wsi_platform == WSI_PLATFORM_AUTO) {
+         bool display_extension_available = false;
+@@ -4037,6 +4090,13 @@
+                 demo->extension_names[demo->enabled_extension_count++] = VK_EXT_DIRECTFB_SURFACE_EXTENSION_NAME;
+             }
+ #endif
++#if defined(VK_USE_PLATFORM_HAIKU_BEACON)
++            if (!strcmp(VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME, instance_extensions[i].extensionName) &&
++                (demo->wsi_platform == WSI_PLATFORM_AUTO || demo->wsi_platform == WSI_PLATFORM_HAIKU)) {
++                platformSurfaceExtFound = true;
++                demo->extension_names[demo->enabled_extension_count++] = VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME;
++            }
++#endif
+ #if defined(VK_USE_PLATFORM_DISPLAY_KHR)
+             if (!strcmp(VK_KHR_DISPLAY_EXTENSION_NAME, instance_extensions[i].extensionName) &&
+                 (demo->wsi_platform == WSI_PLATFORM_AUTO || demo->wsi_platform == WSI_PLATFORM_DISPLAY)) {
+@@ -4581,6 +4641,17 @@
+     }
+ 
+ #endif
++#if defined(VK_USE_PLATFORM_HAIKU_BEACON)
++    if (demo->wsi_platform == WSI_PLATFORM_HAIKU) {
++        VkHaikuSurfaceCreateInfoMESA haiku_createInfo = {0};
++        haiku_createInfo.sType = VK_STRUCTURE_TYPE_HAIKU_SURFACE_CREATE_INFO_MESA;
++        haiku_createInfo.view = demo->haiku_view;
++        VkHeadlessSurfaceCreateInfoEXT headless_createInfo = {0};
++        headless_createInfo.sType = VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT;
++        headless_createInfo.pNext = &haiku_createInfo;
++        err = vkCreateHeadlessSurfaceEXT(demo->inst, &headless_createInfo, NULL, &demo->surface);
++    }
++#endif
+ #if defined(VK_USE_PLATFORM_DISPLAY_KHR)
+     if (demo->wsi_platform == WSI_PLATFORM_DISPLAY) {
+         err = demo_create_display_surface(demo);
+@@ -4848,6 +4919,12 @@
+         }
+         strncat(available_wsi_platforms, "display", max_str_len);
+ #endif
++#if defined(VK_USE_PLATFORM_HAIKU_BEACON)
++        if (strlen(available_wsi_platforms) > 0) {
++            strncat(available_wsi_platforms, "|", max_str_len);
++        }
++        strncat(available_wsi_platforms, "haiku", max_str_len);
++#endif
+ #if defined(VK_USE_PLATFORM_WIN32_KHR)
+         if (strlen(available_wsi_platforms) > 0) {
+             strncat(available_wsi_platforms, "|", max_str_len);
+@@ -5115,7 +5192,7 @@
+         }
+     }
+ }
+-#elif defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__QNX__) || defined(__GNU__)
++#elif defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__QNX__) || defined(__GNU__) || defined(__HAIKU__)
+ int main(int argc, char **argv) {
+     struct demo demo;
+ 
+@@ -5153,6 +5230,12 @@
+             demo_create_screen_window(&demo);
+             break;
+ #endif
++#if defined(VK_USE_PLATFORM_HAIKU_BEACON)
++        case (WSI_PLATFORM_HAIKU):
++            demo.haiku_view = cube_haiku_create_window(demo.width, demo.height, APP_SHORT_NAME);
++            if (demo.haiku_view == NULL) ERR_EXIT("Could not open a window", "Haiku");
++            break;
++#endif
+ #if defined(VK_USE_PLATFORM_DISPLAY_KHR)
+         case (WSI_PLATFORM_DISPLAY):
+             // select physical device because display surface creation needs a gpu to be selected.
+@@ -5202,6 +5285,11 @@
+             demo_run_display(&demo);
+             break;
+ #endif
++#if defined(VK_USE_PLATFORM_HAIKU_BEACON)
++        case (WSI_PLATFORM_HAIKU):
++            demo_run_haiku(&demo);
++            break;
++#endif
+ #if defined(VK_USE_PLATFORM_SCREEN_QNX)
+         case (WSI_PLATFORM_QNX):
+             demo_run(&demo);
+diff -ruN Vulkan-Tools-1.4.367/cube/cube_functions.h Vulkan-Tools-1.4.367-haiku_v1/cube/cube_functions.h
+--- Vulkan-Tools-1.4.367/cube/cube_functions.h	2026-10-30 12:15:41.000000000 -0400
++++ Vulkan-Tools-1.4.367-haiku_v1/cube/cube_functions.h	2026-12-04 23:57:29.859678067 -0500
+@@ -70,6 +70,9 @@
+ #if defined(VK_USE_PLATFORM_SCREEN_QNX)
+ PFN_vkCreateScreenSurfaceQNX vkCreateScreenSurfaceQNX;
+ #endif
++#if defined(VK_USE_PLATFORM_HAIKU_BEACON)
++PFN_vkCreateHeadlessSurfaceEXT vkCreateHeadlessSurfaceEXT;
++#endif
+ 
+ // Instance functions
+ PFN_vkCreateDebugUtilsMessengerEXT vkCreateDebugUtilsMessengerEXT;
+@@ -252,6 +255,9 @@
+ #if defined(VK_USE_PLATFORM_SCREEN_QNX)
+     LOAD_INSTANCE_FUNCTION(instance, vkCreateScreenSurfaceQNX);
+ #endif
++#if defined(VK_USE_PLATFORM_HAIKU_BEACON)
++    LOAD_INSTANCE_FUNCTION(instance, vkCreateHeadlessSurfaceEXT);
++#endif
+     LOAD_INSTANCE_FUNCTION(instance, vkCreateDebugUtilsMessengerEXT);
+     LOAD_INSTANCE_FUNCTION(instance, vkCreateDevice);
+     LOAD_INSTANCE_FUNCTION(instance, vkDestroyDebugUtilsMessengerEXT);
+diff -ruN Vulkan-Tools-1.4.367/cube/cube_haiku.cpp Vulkan-Tools-1.4.367-haiku_v1/cube/cube_haiku.cpp
+--- Vulkan-Tools-1.4.367/cube/cube_haiku.cpp	1969-12-31 19:00:00.000000000 -0500
++++ Vulkan-Tools-1.4.367-haiku_v1/cube/cube_haiku.cpp	2026-12-04 23:59:09.327619751 -0500
+@@ -0,0 +1,153 @@
++/*
++ * SPDX-License-Identifier: MIT
++ * Beacon: the Haiku window of stock vkcube. The cube renders on the main
++ * thread; a BApplication runs in its own thread, and the window's view is
++ * handed to Vulkan as a Mesa Haiku view surface (vk_haiku_surface.h).
++ */
++#include "cube_haiku.h"
++
++#include <Application.h>
++#include <OS.h>
++#include <View.h>
++#include <Window.h>
++
++static int32 sQuit = 0;
++static int32 sPaused = 0;
++static sem_id sUnpause = -1;
++static BWindow *sWindow = NULL;
++static thread_id sAppThread = -1;
++
++class CubeView : public BView {
++public:
++	CubeView(BRect frame)
++		: BView(frame, "vkcube", B_FOLLOW_ALL, B_WILL_DRAW | B_FRAME_EVENTS)
++	{
++		// app_server must not erase what Vulkan draws
++		SetViewColor(B_TRANSPARENT_COLOR);
++	}
++
++	void AttachedToWindow()
++	{
++		MakeFocus(true);
++	}
++
++	void KeyDown(const char *bytes, int32 numBytes)
++	{
++		switch (bytes[0]) {
++			case B_ESCAPE:
++			case 'q':
++			case 'Q':
++				atomic_set(&sQuit, 1);
++				release_sem(sUnpause);
++				break;
++			case B_SPACE:
++				if (atomic_get_and_set(&sPaused, !atomic_get(&sPaused)) != 0)
++					release_sem(sUnpause);
++				break;
++			default:
++				BView::KeyDown(bytes, numBytes);
++		}
++	}
++};
++
++class CubeWindow : public BWindow {
++public:
++	CubeWindow(BRect frame, const char *title)
++		: BWindow(frame, title, B_TITLED_WINDOW, B_QUIT_ON_WINDOW_CLOSE)
++	{
++	}
++
++	bool QuitRequested()
++	{
++		// the render thread notices and cleans up; the window goes with it
++		atomic_set(&sQuit, 1);
++		release_sem(sUnpause);
++		return false;
++	}
++};
++
++class CubeApp : public BApplication {
++public:
++	CubeApp() : BApplication("application/x-vnd.Beacon-vkcube") {}
++
++	bool QuitRequested()
++	{
++		// "hey vkcube quit" and the Deskbar's Quit
++		atomic_set(&sQuit, 1);
++		release_sem(sUnpause);
++		return false;
++	}
++};
++
++static sem_id sAppReady = -1;
++
++// The BApplication lives in its own thread (as SDL does on Haiku): the
++// render loop keeps the main thread.
++static status_t
++app_thread(void *)
++{
++	CubeApp *app = new CubeApp();
++	release_sem(sAppReady);
++	app->Run();
++	delete app;
++	return B_OK;
++}
++
++void *
++cube_haiku_create_window(int width, int height, const char *title)
++{
++	sUnpause = create_sem(0, "vkcube unpause");
++	sAppReady = create_sem(0, "vkcube app ready");
++	sAppThread = spawn_thread(app_thread, "vkcube app", B_NORMAL_PRIORITY, NULL);
++	if (sAppThread < 0 || resume_thread(sAppThread) != B_OK)
++		return NULL;
++	acquire_sem(sAppReady);
++	delete_sem(sAppReady);
++
++	BRect frame(100, 100, 100 + width - 1, 100 + height - 1);
++	sWindow = new CubeWindow(frame, title);
++	CubeView *view = new CubeView(sWindow->Bounds());
++	sWindow->AddChild(view);
++	sWindow->Show();
++	// wait until the window runs, so its view has its size
++	if (sWindow->Lock())
++		sWindow->Unlock();
++	return view;
++}
++
++bool
++cube_haiku_quit_requested(void)
++{
++	return atomic_get(&sQuit) != 0;
++}
++
++bool
++cube_haiku_paused(void)
++{
++	return atomic_get(&sPaused) != 0;
++}
++
++void
++cube_haiku_wait_unpause(void)
++{
++	acquire_sem_etc(sUnpause, 1, B_RELATIVE_TIMEOUT, 100000);
++}
++
++void
++cube_haiku_destroy_window(void)
++{
++	if (sWindow != NULL && sWindow->Lock())
++		sWindow->Quit();
++	sWindow = NULL;
++	if (sAppThread >= 0) {
++		// CubeApp::QuitRequested() refuses; quit the looper directly
++		if (be_app != NULL && be_app->Lock()) {
++			be_app->Quit();
++			be_app->Unlock();
++		}
++		status_t status;
++		wait_for_thread(sAppThread, &status);
++		sAppThread = -1;
++	}
++	delete_sem(sUnpause);
++}
+diff -ruN Vulkan-Tools-1.4.367/cube/cube_haiku.h Vulkan-Tools-1.4.367-haiku_v1/cube/cube_haiku.h
+--- Vulkan-Tools-1.4.367/cube/cube_haiku.h	1969-12-31 19:00:00.000000000 -0500
++++ Vulkan-Tools-1.4.367-haiku_v1/cube/cube_haiku.h	2026-12-04 23:58:07.557181510 -0500
+@@ -0,0 +1,27 @@
++/*
++ * SPDX-License-Identifier: MIT
++ * Beacon: the Haiku window of stock vkcube (Mesa's Haiku view surfaces).
++ */
++#ifndef CUBE_HAIKU_H
++#define CUBE_HAIKU_H
++
++#include <stdbool.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Opens a titled window of the given client size; returns its BView, or NULL. */
++void *cube_haiku_create_window(int width, int height, const char *title);
++/* The window was closed, or Esc / Q was pressed. */
++bool cube_haiku_quit_requested(void);
++/* Space toggles a pause. */
++bool cube_haiku_paused(void);
++void cube_haiku_wait_unpause(void);
++void cube_haiku_destroy_window(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff -ruN Vulkan-Tools-1.4.367/cube/gettime.h Vulkan-Tools-1.4.367-haiku_v1/cube/gettime.h
+--- Vulkan-Tools-1.4.367/cube/gettime.h	2026-10-30 12:15:41.000000000 -0400
++++ Vulkan-Tools-1.4.367-haiku_v1/cube/gettime.h	2026-12-04 23:59:16.587899481 -0500
+@@ -26,7 +26,7 @@
+ 
+ #include <windows.h>
+ 
+-#elif defined(__unix__) || defined(__linux) || defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__ANDROID__) || defined(__EPOC32__) || defined(__QNX__) || defined(__APPLE__)
++#elif defined(__unix__) || defined(__linux) || defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__ANDROID__) || defined(__EPOC32__) || defined(__QNX__) || defined(__APPLE__) || defined(__HAIKU__)
+ 
+ #include <time.h>
+ 
+@@ -51,7 +51,7 @@
+         return count.QuadPart / (freq.QuadPart / ns_in_s);
+     }
+ 
+-#elif defined(__unix__) || defined(__linux) || defined(__linux__) || defined(__ANDROID__) || defined(__QNX__) || defined(__APPLE__)
++#elif defined(__unix__) || defined(__linux) || defined(__linux__) || defined(__ANDROID__) || defined(__QNX__) || defined(__APPLE__) || defined(__HAIKU__)
+     struct timespec currTime;
+     clock_gettime(CLOCK_MONOTONIC, &currTime);
+     return (uint64_t)currTime.tv_sec * ns_in_s + (uint64_t)currTime.tv_nsec;

@@ -1,0 +1,18 @@
+--- a/src/video/haiku/SDL_bmessagebox.cc
++++ b/src/video/haiku/SDL_bmessagebox.cc
+@@ -303,6 +303,15 @@
+ 		SetLook(B_TITLED_WINDOW_LOOK);
+ 		SetFlags(Flags() | B_CLOSE_ON_ESCAPE);
+ 
++		// Beacon: BAlert's default feel (B_MODAL_APP_WINDOW_FEEL) keeps the box
++		// in front of its own app only, and an SDL fullscreen window is a
++		// normal window covering the whole screen. With a second SDL app
++		// fullscreen (or another window activated) the box ended up behind it,
++		// the app looked hung (its main thread waits in Go()) and users
++		// started it again. Float the box above all windows instead; the
++		// caller is blocked in Go() anyway, so app modality adds nothing.
++		SetFeel(B_FLOATING_ALL_WINDOW_FEEL);
++
+ 		// MessageBox TextView settings.
+ 		fMessageBoxTextView = TextView();
+ 		fMessageBoxTextView->SetWordWrap(false);

@@ -1,0 +1,34 @@
+--- a/src/Pinball.cpp	2026-12-07 14:48:25.121182712 -0500
++++ b/src/Pinball.cpp	2026-12-07 14:48:25.125182810 -0500
+@@ -510,7 +510,16 @@
+ MenuItem* createMenus(Engine * engine) {
+   // Create the meny
+   MenuSub* menu = new MenuSub("main menu", engine);
+-  menu->setBottomText(PACKAGE_URL " " PACKAGE_VERSION);
++  // Beacon: the menu font fits 33 characters across; "https://pinball.sf.net
++  // 0.3.x" is 35, so printRowCenter() clipped its first and last letters.
++  // Show the address without the scheme.
++  {
++    const char* url = PACKAGE_URL;
++    if (strncmp(url, "https://", 8) == 0) url += 8;
++    else if (strncmp(url, "http://", 7) == 0) url += 7;
++    string bottom = string(url) + " " + PACKAGE_VERSION;
++    menu->setBottomText(bottom.c_str());
++  }
+ 
+   MenuSub* menuresume = new MenuSub("play", engine);
+   menuresume->setAction(EM_MENU_RESUME);
+--- a/base/TextureUtil.cpp	2026-12-07 14:48:25.125182810 -0500
++++ b/base/TextureUtil.cpp	2026-12-07 14:48:25.129182907 -0500
+@@ -188,6 +188,11 @@
+   #endif
+   SDL_CreateWindowAndRenderer(0, 0, window_flags, &m_window, &sdlRenderer);
+   SDL_SetWindowSize(m_window, config->getWidth(), config->getHeight());
++  // Beacon: the window is created at 0x0 and then resized, which leaves it
++  // off-centre (lower right on Haiku); centre it once it has its real size.
++  if (m_window != NULL && !config->useFullScreen()) {
++    SDL_SetWindowPosition(m_window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
++  }
+   SDL_SetRenderDrawColor(sdlRenderer, 0, 0, 0, 255);
+   SDL_RenderClear(sdlRenderer);
+   SDL_RenderPresent(sdlRenderer);

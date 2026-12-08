@@ -1808,6 +1808,41 @@ bwfm_chip_tcm_rambase(struct bwfm_softc *sc)
 }
 
 /* BCDC protocol implementation */
+#ifdef __HAIKU__
+/*
+ * Beacon: the BCDC request id is a 16-bit field in the command header
+ * (BWFM_BCDC_DCMD_ID_SET/GET), but OpenBSD keeps the counter in an int and
+ * matches the reply with the full value (ctl->reqid != ID_GET(flags)). After
+ * 65536 firmware commands the id no longer fits: the firmware echoes the low
+ * 16 bits, no reply matches any more, and every command waits 1 s and fails
+ * ("timeout waiting for txctl response", "tx failed") until the driver is
+ * reloaded. Seen on the Orange Pi RV after ~36 h of uptime: the Deskbar's
+ * SIOCGIFMEDIA poll sends a "sta_info" query every 2 s. Linux brcmfmac keeps
+ * a u16 reqid (bcdc.c); do the same and wrap.
+ */
+static int
+bwfm_proto_bcdc_next_reqid(struct bwfm_softc *sc)
+{
+	int reqid = sc->sc_bcdc_reqid & 0xffff;
+
+	sc->sc_bcdc_reqid = (reqid + 1) & 0xffff;
+	return reqid;
+}
+
+/* Beacon: firmware-command failures used to fill the syslog (7936 pairs of
+ * lines in 4.4 h). Log the first 20, then one in 100 with the total. */
+static int
+bwfm_proto_bcdc_log_failure(struct bwfm_softc *sc)
+{
+	static unsigned int failures;
+
+	failures++;
+	if (failures <= 20 || failures % 100 == 0)
+		return failures;
+	return 0;
+}
+#endif
+
 int
 bwfm_proto_bcdc_query_dcmd(struct bwfm_softc *sc, int ifidx,
     int cmd, char *buf, size_t *len)
@@ -1816,7 +1851,11 @@ bwfm_proto_bcdc_query_dcmd(struct bwfm_softc *sc, int ifidx,
 	size_t size = sizeof(dcmd->hdr) + *len;
 	int ret = 1, reqid;
 
+#ifdef __HAIKU__
+	reqid = bwfm_proto_bcdc_next_reqid(sc);
+#else
 	reqid = sc->sc_bcdc_reqid++;
+#endif
 
 	if (*len > sizeof(dcmd->buf))
 		return ret;
@@ -1831,7 +1870,11 @@ bwfm_proto_bcdc_query_dcmd(struct bwfm_softc *sc, int ifidx,
 	memcpy(&dcmd->buf, buf, *len);
 
 	if (bwfm_proto_bcdc_txctl(sc, reqid, (char *)dcmd, &size)) {
+#ifdef __HAIKU__
+		/* the failure was logged by bwfm_proto_bcdc_txctl() */
+#else
 		DPRINTF(("%s: tx failed\n", DEVNAME(sc)));
+#endif
 		return ret;
 	}
 
@@ -1856,7 +1899,11 @@ bwfm_proto_bcdc_set_dcmd(struct bwfm_softc *sc, int ifidx,
 	size_t size = sizeof(dcmd->hdr) + len;
 	int ret = 1, reqid;
 
+#ifdef __HAIKU__
+	reqid = bwfm_proto_bcdc_next_reqid(sc);
+#else
 	reqid = sc->sc_bcdc_reqid++;
+#endif
 
 	if (len > sizeof(dcmd->buf))
 		return ret;
@@ -1871,7 +1918,11 @@ bwfm_proto_bcdc_set_dcmd(struct bwfm_softc *sc, int ifidx,
 	memcpy(&dcmd->buf, buf, len);
 
 	if (bwfm_proto_bcdc_txctl(sc, reqid, (char *)dcmd, &size)) {
+#ifdef __HAIKU__
+		/* the failure was logged by bwfm_proto_bcdc_txctl() */
+#else
 		DPRINTF(("%s: txctl failed\n", DEVNAME(sc)));
+#endif
 		return ret;
 	}
 
@@ -1940,8 +1991,20 @@ bwfm_proto_bcdc_txctl(struct bwfm_softc *sc, int reqid, char *buf, size_t *len)
 		}
 		if (timeout) {
 			TAILQ_REMOVE(&sc->sc_bcdc_rxctlq, ctl, next);
+#ifdef __HAIKU__
+			{
+				unsigned int n = bwfm_proto_bcdc_log_failure(sc);
+				if (n != 0)
+					printf("%s: timeout waiting for txctl response "
+					    "(cmd %u, reqid %d; %u failed commands so far)\n",
+					    DEVNAME(sc), (unsigned int)letoh32(
+					    ((struct bwfm_proto_bcdc_dcmd *)ctl->buf)->hdr.cmd),
+					    reqid, n);
+			}
+#else
 			DPRINTF(("%s: timeout waiting for txctl response\n",
 			    DEVNAME(sc)));
+#endif
 			free(ctl->buf, M_TEMP, ctl->len);
 			free(ctl, M_TEMP, sizeof(*ctl));
 			return 1;

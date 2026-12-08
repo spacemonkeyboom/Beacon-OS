@@ -1,0 +1,934 @@
+diff -ruN mesa-26.2.8-wsi_v3/src/egl/drivers/haiku/egl_haiku.cpp mesa-26.2.8-wsi_v4/src/egl/drivers/haiku/egl_haiku.cpp
+--- mesa-26.2.8-wsi_v3/src/egl/drivers/haiku/egl_haiku.cpp	2026-12-06 23:04:31.008273400 -0500
++++ mesa-26.2.8-wsi_v4/src/egl/drivers/haiku/egl_haiku.cpp	2026-12-07 01:42:32.914459581 -0500
+@@ -57,6 +57,7 @@
+ #include <Bitmap.h>
+ #include <OS.h>
+ #include <fcntl.h>
++#include <pthread.h>
+ #include <unistd.h>
+ 
+ /* Beacon: the PowerVR driver's interface (POWERVR_SYNC_MEMORY) */
+@@ -198,6 +199,25 @@
+     * by the view as bitmaps of the same areas */
+    struct haiku_shared_frame frames[HAIKU_SHARED_FRAMES];
+    BBitmap *shown;
++
++   /* Beacon: pipelined presentation of shared frames. eglSwapBuffers()
++    * hands the frame and its fence to the presenter thread and goes on
++    * with the next frame while the GPU renders; the presenter waits for
++    * the fence and shows the frame. Three color buffers turn: the one
++    * rendered into (back), the last one handed over (front) and the one
++    * shown before it (spare, free again once the front one is shown).
++    * HAIKU_EGL_SYNC_PRESENT=1: the earlier synchronous swap. */
++   bool pipelined;
++   pthread_t presenter;
++   bool presenter_running;
++   pthread_mutex_t present_lock;
++   pthread_cond_t present_cond;
++   struct haiku_shared_frame *present_frame;
++   struct pipe_fence_handle *present_fence;
++   bool present_quit;
++   struct pipe_resource *spare;
++   struct pipe_screen *screen;
++   BitmapHook *hook;
+ };
+ 
+ // #pragma mark EGLSurface
+@@ -217,7 +237,8 @@
+       struct haiku_shared_frame *frame = &hgl_surf->frames[i];
+       if (frame->texture == NULL || frame->bitmap == hgl_surf->shown)
+          continue;
+-      bool used = false;
++      bool used = frame == hgl_surf->present_frame
++         || (!force && frame->texture == hgl_surf->spare);
+       for (int j = 0; buffer != NULL && j < ST_ATTACHMENT_COUNT; j++)
+          used |= buffer->textures[j] == frame->texture;
+       if (used || (!force
+@@ -242,6 +263,66 @@
+    return NULL;
+ }
+ 
++/*!	Beacon: the presenter thread of a pipelined surface: waits for the
++	fence of the frame it was handed, then shows the frame.
++*/
++static void *
++haiku_presenter(void *cookie)
++{
++   struct haiku_egl_surface *hgl_surf = (struct haiku_egl_surface *)cookie;
++   pthread_mutex_lock(&hgl_surf->present_lock);
++   while (true) {
++      while (hgl_surf->present_frame == NULL && !hgl_surf->present_quit)
++         pthread_cond_wait(&hgl_surf->present_cond, &hgl_surf->present_lock);
++      if (hgl_surf->present_frame == NULL)
++         break;
++      struct haiku_shared_frame *frame = hgl_surf->present_frame;
++      struct pipe_fence_handle *fence = hgl_surf->present_fence;
++      hgl_surf->present_fence = NULL;
++      pthread_mutex_unlock(&hgl_surf->present_lock);
++
++      if (getenv("HAIKU_EGL_DEBUG_PRESENT"))
++         fprintf(stderr, "present: waiting for fence %p\n", fence);
++      if (fence != NULL) {
++         hgl_surf->screen->fence_finish(hgl_surf->screen, NULL, fence,
++                                        OS_TIMEOUT_INFINITE);
++         hgl_surf->screen->fence_reference(hgl_surf->screen, &fence, NULL);
++      }
++      // the GPU wrote it; stale lines out before it is shown
++      haiku_sync_frame(frame->bitmap);
++      if (hgl_surf->hook != NULL)
++         hgl_surf->hook->SetBitmap(frame->bitmap);
++      static int dbg = -1;
++      if (dbg < 0)
++         dbg = getenv("HAIKU_EGL_DEBUG_PRESENT") != NULL;
++      if (dbg) {
++         const uint32_t *px = (const uint32_t *)frame->bitmap->Bits();
++         BRect r = frame->bitmap->Bounds();
++         int w = r.IntegerWidth() + 1, h = r.IntegerHeight() + 1;
++         fprintf(stderr, "present: frame %d bitmap %p %dx%d center %08x\n",
++                 (int)(frame - hgl_surf->frames), frame->bitmap, w, h,
++                 px[(h / 2) * (frame->bitmap->BytesPerRow() / 4) + w / 2]);
++      }
++
++      pthread_mutex_lock(&hgl_surf->present_lock);
++      hgl_surf->shown = frame->bitmap;
++      hgl_surf->present_frame = NULL;
++      pthread_cond_broadcast(&hgl_surf->present_cond);
++   }
++   pthread_mutex_unlock(&hgl_surf->present_lock);
++   return NULL;
++}
++
++
++//!	Waits until the presenter has shown what it was handed. Lock held.
++static void
++haiku_wait_presented(struct haiku_egl_surface *hgl_surf)
++{
++   while (hgl_surf->present_frame != NULL)
++      pthread_cond_wait(&hgl_surf->present_cond, &hgl_surf->present_lock);
++}
++
++
+ /*!	A color buffer the GPU renders into and the view shows as it is: a
+ 	linear texture in an area of this team, imported into the GPU
+ 	(VK_EXT_external_memory_host), and a bitmap on the same area. NULL
+@@ -260,7 +341,11 @@
+       return NULL;
+    }
+ 
++   if (hgl_surf->pipelined)
++      pthread_mutex_lock(&hgl_surf->present_lock);
+    haiku_release_frames(hgl_surf, buffer);
++   if (hgl_surf->pipelined)
++      pthread_mutex_unlock(&hgl_surf->present_lock);
+    struct haiku_shared_frame *frame = NULL;
+    for (int i = 0; frame == NULL && i < HAIKU_SHARED_FRAMES; i++) {
+       if (hgl_surf->frames[i].texture == NULL)
+@@ -363,6 +448,18 @@
+    if (hgl_dpy->read_back && getenv("HAIKU_EGL_READ_BACK") == NULL) {
+       wgl_surf->fb->create_color = haiku_create_color;
+       wgl_surf->fb->create_color_cookie = wgl_surf;
++
++      // Beacon: pipelined presentation (see haiku_egl_surface)
++      wgl_surf->screen = hgl_dpy->disp->fscreen->screen;
++      wgl_surf->hook = (BitmapHook *)native_window;
++      pthread_mutex_init(&wgl_surf->present_lock, NULL);
++      pthread_cond_init(&wgl_surf->present_cond, NULL);
++      if (getenv("HAIKU_EGL_SYNC_PRESENT") == NULL
++         && pthread_create(&wgl_surf->presenter, NULL, haiku_presenter,
++               wgl_surf) == 0) {
++         wgl_surf->presenter_running = true;
++         wgl_surf->pipelined = true;
++      }
+    }
+ 
+    return &wgl_surf->base;
+@@ -419,6 +516,21 @@
+       struct pipe_screen *screen = hgl_dpy->disp->fscreen->screen;
+       screen->fence_reference(screen, &hgl_surf->throttle_fence, NULL);
+ 
++      // Beacon: the presenter shows what it has, then ends
++      if (hgl_surf->presenter_running) {
++         pthread_mutex_lock(&hgl_surf->present_lock);
++         hgl_surf->present_quit = true;
++         pthread_cond_broadcast(&hgl_surf->present_cond);
++         pthread_mutex_unlock(&hgl_surf->present_lock);
++         pthread_join(hgl_surf->presenter, NULL);
++         hgl_surf->presenter_running = false;
++      }
++      if (hgl_surf->hook != NULL) {
++         pthread_mutex_destroy(&hgl_surf->present_lock);
++         pthread_cond_destroy(&hgl_surf->present_cond);
++      }
++      pipe_resource_reference(&hgl_surf->spare, NULL);
++
+       // Unset bitmap to release ownership. Bitmap will be deleted later
+       // when destroying framebuffer.
+       BitmapHook *bitmapHook = (BitmapHook*)hgl_surf->fb->winsysContext;
+@@ -607,12 +719,92 @@
+ 
+    _mesa_glthread_finish(st->ctx);
+ 
++   // Beacon: the depth/stencil buffer is undefined after a swap (EGL spec,
++   // section 3.10.1: only the colour buffer may be preserved), as in the
++   // DRI frontend's __DRI2_FLUSH_INVALIDATE_ANCILLARY. Without this, a
++   // frame that never clears depth (SDL's 2D renderer: Doom, ...) made
++   // the next frame load and store the whole depth buffer on the GPU.
++   // HAIKU_EGL_KEEP_ANCILLARY=1 turns it off.
++   static int keep_ancillary = -1;
++   if (keep_ancillary < 0)
++      keep_ancillary = getenv("HAIKU_EGL_KEEP_ANCILLARY") != NULL;
++   if (!keep_ancillary && st->pipe->invalidate_resource != NULL
++      && buffer->textures[ST_ATTACHMENT_DEPTH_STENCIL] != NULL) {
++      st->pipe->invalidate_resource(st->pipe,
++         buffer->textures[ST_ATTACHMENT_DEPTH_STENCIL]);
++   }
++
+    struct haiku_shared_frame *frame = haiku_find_frame(hgl_surf, backBuffer);
+    if (backBuffer != NULL && hgl_dpy->read_back && frame == NULL)
+       haiku_copy_to_staging(hgl_surf, screen, st->pipe, backBuffer);
+ 
+    struct pipe_fence_handle *new_fence = NULL;
++   static bigtime_t sFlushTime, sWaitTime, sPreTime;
++   static int sTimed;
++   bigtime_t t0 = system_time();
+    st_context_flush(st, ST_FLUSH_FRONT, &new_fence, NULL, NULL);
++   bigtime_t t1 = system_time();
++   sFlushTime += t1 - t0;
++
++   // Beacon: pipelined: hand the frame over, render the next one meanwhile
++   if (getenv("HAIKU_EGL_DEBUG_PRESENT"))
++      fprintf(stderr, "swap: back %p front %p spare %p frame %p\n",
++              backBuffer, frontBuffer, hgl_surf->spare, frame);
++   if (backBuffer != NULL && frame != NULL && hgl_surf->pipelined) {
++      pthread_mutex_lock(&hgl_surf->present_lock);
++      // the frame handed over last time is shown: the spare is free
++      haiku_wait_presented(hgl_surf);
++      sWaitTime += system_time() - t1;
++      if (getenv("HAIKU_EGL_FPS") != NULL && ++sTimed == 100) {
++         fprintf(stderr, "egl_haiku: per swap: flush %.2f ms, wait for the "
++                 "previous frame %.2f ms\n", sFlushTime / 100000.0,
++                 sWaitTime / 100000.0);
++         sTimed = 0;
++         sFlushTime = sWaitTime = 0;
++      }
++      hgl_surf->present_frame = frame;
++      hgl_surf->present_fence = new_fence;
++      pthread_cond_broadcast(&hgl_surf->present_cond);
++
++      // back -> front (being presented), front -> spare (shown until
++      // then), spare -> back (no longer shown, GPU done with it)
++      struct pipe_resource *next = hgl_surf->spare;
++      hgl_surf->spare = frontBuffer;
++      frontBuffer = backBuffer;
++      if (next != NULL && (next->width0 != frontBuffer->width0
++            || next->height0 != frontBuffer->height0
++            || next->format != frontBuffer->format)) {
++         pipe_resource_reference(&next, NULL);
++      }
++      if (next == NULL) {
++         // a third buffer (the state tracker does not ask for a new back
++         // buffer by itself): a shared frame like the others
++         struct pipe_resource templ;
++         memset(&templ, 0, sizeof(templ));
++         templ.target = frontBuffer->target;
++         templ.format = frontBuffer->format;
++         templ.width0 = frontBuffer->width0;
++         templ.height0 = frontBuffer->height0;
++         templ.depth0 = 1;
++         templ.array_size = 1;
++         templ.bind = frontBuffer->bind;
++         templ.usage = frontBuffer->usage;
++         pthread_mutex_unlock(&hgl_surf->present_lock);
++         next = haiku_create_color(buffer, &templ);
++         if (next == NULL)
++            next = screen->resource_create(screen, &templ);
++         pthread_mutex_lock(&hgl_surf->present_lock);
++      }
++      backBuffer = next;
++      haiku_release_frames(hgl_surf, buffer);
++      pthread_mutex_unlock(&hgl_surf->present_lock);
++
++      p_atomic_inc(&buffer->base.stamp);
++      update_size(buffer);
++      st_context_invalidate_state(st, ST_INVALIDATE_FB_STATE);
++      return EGL_TRUE;
++   }
++
+    if (hgl_surf->throttle_fence) {
+       screen->fence_finish(screen, NULL, hgl_surf->throttle_fence,
+                            OS_TIMEOUT_INFINITE);
+diff -ruN mesa-26.2.8-wsi_v3/src/imagination/pco/pco_data.h mesa-26.2.8-wsi_v4/src/imagination/pco/pco_data.h
+--- mesa-26.2.8-wsi_v3/src/imagination/pco/pco_data.h	2026-11-25 09:53:34.000000000 -0500
++++ mesa-26.2.8-wsi_v4/src/imagination/pco/pco_data.h	2026-12-07 01:18:27.312859371 -0500
+@@ -126,6 +126,14 @@
+    struct {
+       bool color_write_enable;
+    } meta_present;
++
++   /* Beacon: the pipeline's multisample state is static and trivial (one
++    * sample, full sample mask, no alpha-to-coverage, no alpha-to-one), so
++    * the run-time checks for them are left out. Without them, a shader
++    * that does not discard is an opaque object for the ISP instead of a
++    * punch-through one with ISP feedback (which cost about 15 ns per
++    * pixel at 1080p on the BXE-4-32). */
++   bool trivial_ms;
+ } pco_fs_data;
+ 
+ /** PCO compute shader-specific data. */
+diff -ruN mesa-26.2.8-wsi_v3/src/imagination/pco/pco_nir.c mesa-26.2.8-wsi_v4/src/imagination/pco/pco_nir.c
+--- mesa-26.2.8-wsi_v3/src/imagination/pco/pco_nir.c	2026-12-05 01:02:08.925644691 -0500
++++ mesa-26.2.8-wsi_v4/src/imagination/pco/pco_nir.c	2026-12-07 01:18:27.312859371 -0500
+@@ -1001,7 +1001,7 @@
+ 
+    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+ 
+-      if (!internal)
++      if (!internal && !data->fs.trivial_ms)
+          NIR_PASS(_, nir, pco_nir_lower_alpha_to_coverage);
+ 
+       NIR_PASS(_, nir, nir_lower_blend, &data->fs.blend_opts);
+diff -ruN mesa-26.2.8-wsi_v3/src/imagination/pco/pco_nir_pvfio.c mesa-26.2.8-wsi_v4/src/imagination/pco/pco_nir_pvfio.c
+--- mesa-26.2.8-wsi_v3/src/imagination/pco/pco_nir_pvfio.c	2026-11-25 09:53:34.000000000 -0500
++++ mesa-26.2.8-wsi_v4/src/imagination/pco/pco_nir_pvfio.c	2026-12-07 01:18:27.312859371 -0500
+@@ -544,7 +544,9 @@
+       has_depth_feedback = true;
+    }
+ 
+-   if (!state->has_sample_check) {
++   /* Beacon: with one sample and a full static sample mask the hardware
++    * only runs the shader for covered pixels; no check needed */
++   if (!state->has_sample_check && !state->fs->trivial_ms) {
+       b->cursor = nir_after_instr(&state->last_discard_store->instr);
+ 
+       nir_def *smp_msk = nir_ishl(b, nir_imm_int(b, 1), nir_load_sample_id(b));
+@@ -560,6 +562,13 @@
+       state->has_discards = true;
+    }
+ 
++   /* Beacon: nothing to feed back: an opaque object needs no feedback */
++   if (!state->has_discards && !has_depth_feedback) {
++      state->fs->uses.discard = false;
++      state->fs->uses.depth_feedback = false;
++      return false;
++   }
++
+    /* Insert isp feedback instruction before the first store,
+     * or if there are no stores, at the end.
+     */
+@@ -844,7 +853,7 @@
+    /* TODO: instead of doing multiple passes, probably better to just cache all
+     * the stores
+     */
+-   if (!shader->info.internal) {
++   if (!shader->info.internal && !fs->trivial_ms) {
+       progress |= nir_shader_intrinsics_pass(shader,
+                                              lower_alpha_to_one,
+                                              nir_metadata_control_flow,
+diff -ruN mesa-26.2.8-wsi_v3/src/imagination/vulkan/pvr_arch_pipeline.c mesa-26.2.8-wsi_v4/src/imagination/vulkan/pvr_arch_pipeline.c
+--- mesa-26.2.8-wsi_v3/src/imagination/vulkan/pvr_arch_pipeline.c	2026-11-25 09:53:34.000000000 -0500
++++ mesa-26.2.8-wsi_v4/src/imagination/vulkan/pvr_arch_pipeline.c	2026-12-07 01:18:37.405070878 -0500
+@@ -29,6 +29,7 @@
+ #include <assert.h>
+ #include <stdbool.h>
+ #include <stdint.h>
++#include <stdlib.h>
+ #include <string.h>
+ #include <vulkan/vulkan.h>
+ 
+@@ -2709,6 +2710,21 @@
+       if (state->ms)
+          data->fs.uses.alpha_to_coverage = state->ms->alpha_to_coverage_enable;
+ 
++      /* Beacon: see pco_fs_data::trivial_ms */
++      data->fs.trivial_ms =
++         !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) &&
++         !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_SAMPLE_MASK) &&
++         !BITSET_TEST(state->dynamic,
++                      MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE) &&
++         !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_ONE_ENABLE) &&
++         (!state->ms ||
++          (state->ms->rasterization_samples <= VK_SAMPLE_COUNT_1_BIT &&
++           !state->ms->sample_shading_enable &&
++           (state->ms->sample_mask & 1) &&
++           !state->ms->alpha_to_coverage_enable &&
++           !state->ms->alpha_to_one_enable)) &&
++         getenv("PVR_BEACON_FULL_MS_CHECKS") == NULL;
++
+       if (BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_CB_COLOR_WRITE_ENABLES) ||
+           (state->cb && state->cb->color_write_enables !=
+                            BITFIELD_MASK(MESA_VK_MAX_COLOR_ATTACHMENTS))) {
+diff -ruN mesa-26.2.8-wsi_v3/src/imagination/vulkan/pvr_physical_device.c mesa-26.2.8-wsi_v4/src/imagination/vulkan/pvr_physical_device.c
+--- mesa-26.2.8-wsi_v3/src/imagination/vulkan/pvr_physical_device.c	2026-12-05 01:29:29.015079822 -0500
++++ mesa-26.2.8-wsi_v4/src/imagination/vulkan/pvr_physical_device.c	2026-12-07 01:18:53.393407327 -0500
+@@ -199,7 +199,12 @@
+       .KHR_vertex_attribute_divisor = true,
+       .KHR_workgroup_memory_explicit_layout = true,
+       .EXT_border_color_swizzle = true,
+-      .EXT_color_write_enable = true,
++      /* Beacon: zink makes the colour write enables dynamic in every
++       * pipeline when this is there, and pvr then reads the tile back in
++       * every fragment shader (translucent objects, ~3x slower 2D at
++       * 1080p). PVR_BEACON_COLOR_WRITE_ENABLE=1 brings it back. */
++      .EXT_color_write_enable = !DETECT_OS_HAIKU ||
++                                os_get_option("PVR_BEACON_COLOR_WRITE_ENABLE") != NULL,
+       .EXT_custom_border_color = true,
+       .EXT_debug_marker = true,
+       .EXT_depth_clamp_zero_one = true,
+@@ -405,7 +410,8 @@
+       .uniformBufferStandardLayout = true,
+ 
+       /* VK_EXT_color_write_enable */
+-      .colorWriteEnable = true,
++      .colorWriteEnable = !DETECT_OS_HAIKU ||
++                          os_get_option("PVR_BEACON_COLOR_WRITE_ENABLE") != NULL,
+ 
+       /* Vulkan 1.3 / VK_EXT_extended_dynamic_state */
+       .extendedDynamicState = true,
+diff -ruN mesa-26.2.8-wsi_v3/src/imagination/vulkan/winsys/haiku/pvr_haiku.h mesa-26.2.8-wsi_v4/src/imagination/vulkan/winsys/haiku/pvr_haiku.h
+--- mesa-26.2.8-wsi_v3/src/imagination/vulkan/winsys/haiku/pvr_haiku.h	2026-12-06 23:01:31.941143758 -0500
++++ mesa-26.2.8-wsi_v4/src/imagination/vulkan/winsys/haiku/pvr_haiku.h	2026-12-07 01:46:36.576365188 -0500
+@@ -72,6 +72,9 @@
+ struct pvr_haiku_winsys_compute_ctx {
+    struct pvr_winsys_compute_ctx base;
+    int32_t handle;
++   /* Beacon: the last job, for asynchronous submits */
++   bool has_last;
++   uint32_t last_sequence;
+ };
+ 
+ struct pvr_haiku_sync {
+@@ -79,6 +82,13 @@
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    bool signaled;
++   /* Beacon: asynchronous submits. A pending sync is signaled once the job
++    * (context, sequence) of the device file fd has completed
++    * (POWERVR_WAIT). */
++   bool pending;
++   int fd;
++   int32_t context;
++   uint32_t sequence;
+ };
+ 
+ extern const struct vk_sync_type pvr_haiku_sync_type;
+@@ -193,5 +203,10 @@
+ bool pvr_haiku_sync_is_haiku(const struct vk_sync *sync);
+ void pvr_haiku_sync_signal_now(struct vk_sync *sync);
+ VkResult pvr_haiku_sync_wait(struct vk_sync *sync, uint64_t abs_timeout_ns);
++void pvr_haiku_sync_set_pending(struct vk_sync *sync, int fd, int32_t context,
++                                uint32_t sequence);
++VkResult pvr_haiku_wait_job(int fd, int32_t context, uint32_t sequence,
++                            int64_t timeout_us, bool *_timed_out);
++bool pvr_haiku_async_submits(void);
+ 
+ #endif /* PVR_HAIKU_H */
+diff -ruN mesa-26.2.8-wsi_v3/src/imagination/vulkan/winsys/haiku/pvr_haiku_job.c mesa-26.2.8-wsi_v4/src/imagination/vulkan/winsys/haiku/pvr_haiku_job.c
+--- mesa-26.2.8-wsi_v3/src/imagination/vulkan/winsys/haiku/pvr_haiku_job.c	2026-12-04 23:15:49.641739591 -0500
++++ mesa-26.2.8-wsi_v4/src/imagination/vulkan/winsys/haiku/pvr_haiku_job.c	2026-12-07 01:49:16.458757629 -0500
+@@ -9,9 +9,23 @@
+  * command streams and static states. Jobs are submitted synchronously: the
+  * winsys waits for the CPU syncs of a submit, queues its jobs, waits for
+  * the last one and then signals the submit's syncs.
++ *
++ * Beacon (2026-12-07): asynchronous. The jobs are queued and the submit's
++ * syncs left pending on the last one (pvr_haiku_sync.c), so the CPU goes on
++ * with the next frame while the GPU renders. The kernel driver orders the
++ * jobs of a queue but nothing across queues and contexts: waits on the
++ * syncs of other submits stay CPU waits, and a geometry job waits for the
++ * last render that used the same HWRT data (Mesa alternates two of them).
++ * PVR_HAIKU_SYNC_SUBMIT=1: synchronous as before.
+  */
+ 
++#include <errno.h>
++#include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
++#include <sys/ioctl.h>
++
++#include <OS.h>
+ 
+ #include "pvr_device_info.h"
+ #include "pvr_haiku.h"
+@@ -21,6 +35,9 @@
+ #include "vk_log.h"
+ 
+ #define PVR_HAIKU_JOB_TIMEOUT 10000000 /* us: well above any job */
++#define ROGUE_FWIF_NUM_RTDATAS_HAIKU 2 /* ROGUE_FWIF_NUM_RTDATAS */
++
++static int64_t pvr_haiku_cpu_wait_ns; /* Beacon: PVR_HAIKU_JOBLOG */
+ 
+ struct pvr_haiku_winsys_free_list {
+    struct pvr_winsys_free_list base;
+@@ -28,21 +45,57 @@
+    struct pvr_haiku_winsys_free_list *parent;
+ };
+ 
++/* Beacon: the last job that used something, for asynchronous submits */
++struct pvr_haiku_job_point {
++   bool valid;
++   int32_t context;
++   uint32_t sequence;
++};
++
+ struct pvr_haiku_winsys_rt_dataset {
+    struct pvr_winsys_rt_dataset base;
+    int32_t handle;
++   struct pvr_haiku_job_point last[ROGUE_FWIF_NUM_RTDATAS_HAIKU];
+ };
+ 
+ struct pvr_haiku_winsys_render_ctx {
+    struct pvr_winsys_render_ctx base;
+    int32_t handle;
++   struct pvr_haiku_job_point last;
+ };
+ 
+ struct pvr_haiku_winsys_transfer_ctx {
+    struct pvr_winsys_transfer_ctx base;
+    int32_t handle;
++   struct pvr_haiku_job_point last;
+ };
+ 
++/* Waits for a job point, if there is one, and forgets it. */
++static VkResult pvr_haiku_wait_point(struct pvr_winsys *ws,
++                                     struct pvr_haiku_job_point *point)
++{
++   if (!point->valid)
++      return VK_SUCCESS;
++   bool timed_out;
++   const int64_t t0 = os_time_get_nano();
++   VkResult result = pvr_haiku_wait_job(ws->render_fd, point->context,
++                                        point->sequence, -1, &timed_out);
++   pvr_haiku_cpu_wait_ns += os_time_get_nano() - t0;
++   point->valid = false;
++   return result;
++}
++
++static void pvr_haiku_signal(struct pvr_winsys *ws, struct vk_sync *sync,
++                             int32_t context, uint32_t sequence)
++{
++   if (sync == NULL)
++      return;
++   if (pvr_haiku_async_submits())
++      pvr_haiku_sync_set_pending(sync, ws->render_fd, context, sequence);
++   else
++      pvr_haiku_sync_signal_now(sync);
++}
++
+ #define to_haiku_free_list(list) \
+    container_of((list), struct pvr_haiku_winsys_free_list, base)
+ #define to_haiku_rt_dataset(dataset) \
+@@ -69,7 +122,10 @@
+    /* the runtime turns timeline points into binary syncs of our type */
+    if (!pvr_haiku_sync_is_haiku(sync))
+       return vk_error(NULL, VK_ERROR_UNKNOWN);
+-   return pvr_haiku_sync_wait(sync, OS_TIMEOUT_INFINITE);
++   const int64_t t0 = os_time_get_nano();
++   VkResult result = pvr_haiku_sync_wait(sync, OS_TIMEOUT_INFINITE);
++   pvr_haiku_cpu_wait_ns += os_time_get_nano() - t0;
++   return result;
+ }
+ 
+ static VkResult pvr_haiku_create_context(struct pvr_winsys *ws,
+@@ -102,6 +158,48 @@
+                    sizeof(handle), VK_ERROR_UNKNOWN);
+ }
+ 
++/* Beacon: PVR_HAIKU_JOBLOG=1 prints, once a second, how many submits of
++ * each kind ran and how long the CPU waited for them (submit to done). */
++static int pvr_haiku_job_log_state = -1;
++
++static bool pvr_haiku_job_log_enabled(void)
++{
++   if (pvr_haiku_job_log_state < 0)
++      pvr_haiku_job_log_state = getenv("PVR_HAIKU_JOBLOG") != NULL;
++   return pvr_haiku_job_log_state;
++}
++
++static void pvr_haiku_job_log(const struct powervr_job *jobs, uint32_t count,
++                              int64_t t0)
++{
++   static int64_t start, ns[4];
++   static uint32_t n[4];
++   if (!t0)
++      return;
++   const int64_t now = os_time_get_nano();
++   /* 0 render without fragment, 1 render, 2 transfer, 3 other */
++   unsigned kind = 3;
++   if (jobs[0].type == POWERVR_JOB_GEOMETRY)
++      kind = count > 2 ? 1 : 0;
++   else if (jobs[0].type == POWERVR_JOB_TRANSFER)
++      kind = 2;
++   n[kind]++;
++   ns[kind] += now - t0;
++   if (!start)
++      start = now;
++   if (now - start >= 1000000000ll) {
++      fprintf(stderr, "pvr_haiku: per s: render %u (%.1f ms), geom-only %u "
++              "(%.1f ms), transfer %u (%.1f ms), other %u (%.1f ms), "
++              "waits before submits %.1f ms\n",
++              n[1], ns[1] / 1e6, n[0], ns[0] / 1e6, n[2], ns[2] / 1e6,
++              n[3], ns[3] / 1e6, pvr_haiku_cpu_wait_ns / 1e6);
++      pvr_haiku_cpu_wait_ns = 0;
++      memset(n, 0, sizeof(n));
++      memset(ns, 0, sizeof(ns));
++      start = now;
++   }
++}
++
+ /* Queues the jobs of one context and waits for the last of them. */
+ static VkResult pvr_haiku_submit_and_wait(struct pvr_winsys *ws,
+                                           int32_t context,
+@@ -112,14 +210,31 @@
+    struct powervr_wait wait;
+    VkResult result;
+ 
++   const int64_t t0 = pvr_haiku_job_log_enabled() ? os_time_get_nano() : 0;
++
+    memset(&submit, 0, sizeof(submit));
+    submit.jobs = jobs;
+    submit.count = count;
+-   /* Returns VK_ERROR_OUT_OF_DEVICE_MEMORY to match pvrsrv. */
+-   result = pvr_haiku_ioctl(ws->render_fd, POWERVR_SUBMIT_JOBS, &submit,
+-                            sizeof(submit), VK_ERROR_OUT_OF_DEVICE_MEMORY);
+-   if (result != VK_SUCCESS)
+-      return result;
++   /* Beacon: B_WOULD_BLOCK: the queue holds as many jobs as the driver
++    * takes (asynchronous submits): try again once some have run */
++   for (int tries = 0;; tries++) {
++      if (ioctl(ws->render_fd, POWERVR_SUBMIT_JOBS, &submit,
++                sizeof(submit)) == 0) {
++         break;
++      }
++      if (errno == B_WOULD_BLOCK && tries < 10000) {
++         os_time_sleep(1000);
++         continue;
++      }
++      /* Returns VK_ERROR_OUT_OF_DEVICE_MEMORY to match pvrsrv. */
++      return vk_errorf(NULL, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                       "powervr_jh7110 ioctl %#x failed: %s",
++                       POWERVR_SUBMIT_JOBS, strerror(errno));
++   }
++   if (pvr_haiku_async_submits()) {
++      pvr_haiku_job_log(jobs, count, t0);
++      return VK_SUCCESS;
++   }
+ 
+    memset(&wait, 0, sizeof(wait));
+    wait.context = context;
+@@ -129,6 +244,7 @@
+                             VK_ERROR_DEVICE_LOST);
+    if (result != VK_SUCCESS)
+       return result;
++   pvr_haiku_job_log(jobs, count, t0);
+ 
+    if (wait.flags & POWERVR_WAIT_CONTEXT_RESET) {
+       /* rogue_context_reset_reason: 1 and 3 are this context's own lockup
+@@ -289,6 +405,10 @@
+    struct pvr_winsys *ws = rt_dataset->ws;
+    int32_t handle = dataset->handle;
+ 
++   /* Beacon: asynchronous submits: the renders that used it first */
++   for (uint32_t i = 0; i < ROGUE_FWIF_NUM_RTDATAS_HAIKU; i++)
++      pvr_haiku_wait_point(ws, &dataset->last[i]);
++
+    pvr_haiku_ioctl(ws->render_fd, POWERVR_DELETE_HWRT_DATASET, &handle,
+                    sizeof(handle), VK_ERROR_UNKNOWN);
+    vk_free(ws->alloc, dataset);
+@@ -372,6 +492,8 @@
+    struct pvr_haiku_winsys_render_ctx *haiku_ctx =
+       container_of(ctx, struct pvr_haiku_winsys_render_ctx, base);
+ 
++   /* Beacon: asynchronous submits: the context's jobs first */
++   pvr_haiku_wait_point(ctx->ws, &haiku_ctx->last);
+    pvr_haiku_delete_context(ctx->ws, haiku_ctx->handle);
+    vk_free(ctx->ws->alloc, haiku_ctx);
+ }
+@@ -459,15 +581,29 @@
+       };
+    }
+ 
++   /* Beacon: the HWRT data must be done with the render before */
++   struct pvr_haiku_winsys_rt_dataset *rt =
++      (struct pvr_haiku_winsys_rt_dataset *)dataset;
++   const uint32_t rt_index =
++      submit_info->rt_data_idx % ROGUE_FWIF_NUM_RTDATAS_HAIKU;
++   result = pvr_haiku_wait_point(ctx->ws, &rt->last[rt_index]);
++   if (result != VK_SUCCESS)
++      return result;
++
+    result = pvr_haiku_submit_and_wait(ctx->ws, haiku_ctx->handle, jobs,
+                                       count);
+    if (result != VK_SUCCESS)
+       return result;
+ 
+-   if (signal_sync_geom)
+-      pvr_haiku_sync_signal_now(signal_sync_geom);
+-   if (signal_sync_frag)
+-      pvr_haiku_sync_signal_now(signal_sync_frag);
++   const uint32_t sequence = jobs[count - 1].sequence;
++   if (pvr_haiku_async_submits()) {
++      rt->last[rt_index] = (struct pvr_haiku_job_point){
++         true, haiku_ctx->handle, sequence };
++      ((struct pvr_haiku_winsys_render_ctx *)haiku_ctx)->last =
++         rt->last[rt_index];
++   }
++   pvr_haiku_signal(ctx->ws, signal_sync_geom, haiku_ctx->handle, sequence);
++   pvr_haiku_signal(ctx->ws, signal_sync_frag, haiku_ctx->handle, sequence);
+    return VK_SUCCESS;
+ }
+ 
+@@ -504,6 +640,8 @@
+    struct pvr_haiku_winsys_transfer_ctx *haiku_ctx =
+       container_of(ctx, struct pvr_haiku_winsys_transfer_ctx, base);
+ 
++   /* Beacon: asynchronous submits: the context's jobs first */
++   pvr_haiku_wait_point(ctx->ws, &haiku_ctx->last);
+    pvr_haiku_delete_context(ctx->ws, haiku_ctx->handle);
+    vk_free(ctx->ws->alloc, haiku_ctx);
+ }
+@@ -538,8 +676,11 @@
+    if (result != VK_SUCCESS)
+       return result;
+ 
+-   if (signal_sync)
+-      pvr_haiku_sync_signal_now(signal_sync);
++   if (pvr_haiku_async_submits()) {
++      ((struct pvr_haiku_winsys_transfer_ctx *)haiku_ctx)->last =
++         (struct pvr_haiku_job_point){ true, haiku_ctx->handle, job.sequence };
++   }
++   pvr_haiku_signal(ctx->ws, signal_sync, haiku_ctx->handle, job.sequence);
+    return VK_SUCCESS;
+ }
+ 
+@@ -606,6 +747,10 @@
+    struct pvr_haiku_winsys_compute_ctx *haiku_ctx =
+       to_pvr_haiku_winsys_compute_ctx(ctx);
+ 
++   /* Beacon: asynchronous submits: the context's jobs first */
++   struct pvr_haiku_job_point last = {
++      haiku_ctx->has_last, haiku_ctx->handle, haiku_ctx->last_sequence };
++   pvr_haiku_wait_point(ctx->ws, &last);
+    pvr_haiku_delete_context(ctx->ws, haiku_ctx->handle);
+    vk_free(ctx->ws->alloc, haiku_ctx);
+ }
+@@ -640,8 +785,13 @@
+    if (result != VK_SUCCESS)
+       return result;
+ 
+-   if (signal_sync)
+-      pvr_haiku_sync_signal_now(signal_sync);
++   if (pvr_haiku_async_submits()) {
++      struct pvr_haiku_winsys_compute_ctx *mutable_ctx =
++         (struct pvr_haiku_winsys_compute_ctx *)haiku_ctx;
++      mutable_ctx->has_last = true;
++      mutable_ctx->last_sequence = job.sequence;
++   }
++   pvr_haiku_signal(ctx->ws, signal_sync, haiku_ctx->handle, job.sequence);
+    return VK_SUCCESS;
+ }
+ 
+diff -ruN mesa-26.2.8-wsi_v3/src/imagination/vulkan/winsys/haiku/pvr_haiku_sync.c mesa-26.2.8-wsi_v4/src/imagination/vulkan/winsys/haiku/pvr_haiku_sync.c
+--- mesa-26.2.8-wsi_v3/src/imagination/vulkan/winsys/haiku/pvr_haiku_sync.c	2026-12-04 23:15:49.601738622 -0500
++++ mesa-26.2.8-wsi_v4/src/imagination/vulkan/winsys/haiku/pvr_haiku_sync.c	2026-12-07 01:45:14.590376042 -0500
+@@ -7,12 +7,25 @@
+  * synchronously and signals the job's sync once the job has completed, so
+  * nothing else is needed; timeline semaphores come from vk_sync_timeline
+  * on top of it.
++ *
++ * Beacon (2026-12-07): submits are asynchronous (PVR_HAIKU_SYNC_SUBMIT=1:
++ * as before). A submit makes its syncs pending on its last job; a wait on
++ * a pending sync waits for that job in the kernel driver (POWERVR_WAIT),
++ * then signals the sync.
+  */
+ 
+ #include <errno.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
+ #include <time.h>
++#include <unistd.h>
++
++#include <OS.h>
+ 
+ #include "pvr_haiku.h"
++#include "util/log.h"
+ #include "util/os_time.h"
+ #include "vk_log.h"
+ 
+@@ -51,9 +64,78 @@
+       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
+    haiku_sync->signaled = initial_value != 0;
++   haiku_sync->pending = false;
++   return VK_SUCCESS;
++}
++
++bool pvr_haiku_async_submits(void)
++{
++   static int async = -1;
++   if (async < 0)
++      async = getenv("PVR_HAIKU_SYNC_SUBMIT") == NULL;
++   return async;
++}
++
++/* Waits for job sequence of context (timeout_us < 0: no timeout). A context
++ * that no longer exists has nothing left to wait for. */
++VkResult pvr_haiku_wait_job(int fd, int32_t context, uint32_t sequence,
++                            int64_t timeout_us, bool *_timed_out)
++{
++   struct powervr_wait wait;
++   *_timed_out = false;
++   while (true) {
++      memset(&wait, 0, sizeof(wait));
++      wait.context = context;
++      wait.sequence = sequence;
++      wait.timeout = timeout_us < 0 ? B_INFINITE_TIMEOUT : timeout_us;
++      if (ioctl(fd, POWERVR_WAIT, &wait, sizeof(wait)) == 0)
++         break;
++      if (errno == B_INTERRUPTED)
++         continue;
++      if (errno == B_TIMED_OUT || errno == B_WOULD_BLOCK) {
++         *_timed_out = true;
++         return VK_TIMEOUT;
++      }
++      if (errno == B_BAD_VALUE)
++         return VK_SUCCESS;
++      return vk_errorf(NULL, VK_ERROR_DEVICE_LOST,
++                       "powervr_jh7110 wait failed: %s", strerror(errno));
++   }
++
++   if (wait.flags & POWERVR_WAIT_CONTEXT_RESET) {
++      /* as pvr_haiku_submit_and_wait(): reasons 1 and 3 are this context's
++       * own lockup and overrun, the others an innocent reset */
++      const bool guilty = wait.reset_reason == 1 || wait.reset_reason == 3;
++      if (!guilty) {
++         mesa_logw("powervr_jh7110: context reset with the GPU (reason %u)",
++                   wait.reset_reason);
++      } else {
++         mesa_loge("powervr_jh7110: job reset (reason %u)", wait.reset_reason);
++         if (wait.flags & POWERVR_WAIT_PAGE_FAULT) {
++            mesa_loge("powervr_jh7110: GPU page fault at 0x%llx",
++                      (unsigned long long)wait.fault_address);
++         }
++         return vk_error(NULL, VK_ERROR_DEVICE_LOST);
++      }
++   }
+    return VK_SUCCESS;
+ }
+ 
++void pvr_haiku_sync_set_pending(struct vk_sync *sync, int fd, int32_t context,
++                                uint32_t sequence)
++{
++   struct pvr_haiku_sync *haiku_sync = to_haiku_sync(sync);
++
++   pthread_mutex_lock(&haiku_sync->lock);
++   haiku_sync->signaled = false;
++   haiku_sync->pending = true;
++   haiku_sync->fd = fd;
++   haiku_sync->context = context;
++   haiku_sync->sequence = sequence;
++   pthread_cond_broadcast(&haiku_sync->cond);
++   pthread_mutex_unlock(&haiku_sync->lock);
++}
++
+ static void pvr_haiku_sync_finish(struct vk_device *device,
+                                   struct vk_sync *sync)
+ {
+@@ -69,6 +151,7 @@
+ 
+    pthread_mutex_lock(&haiku_sync->lock);
+    haiku_sync->signaled = true;
++   haiku_sync->pending = false;
+    pthread_cond_broadcast(&haiku_sync->cond);
+    pthread_mutex_unlock(&haiku_sync->lock);
+ }
+@@ -88,6 +171,7 @@
+ 
+    pthread_mutex_lock(&haiku_sync->lock);
+    haiku_sync->signaled = false;
++   haiku_sync->pending = false;
+    pthread_mutex_unlock(&haiku_sync->lock);
+    return VK_SUCCESS;
+ }
+@@ -97,7 +181,26 @@
+    struct pvr_haiku_sync *haiku_sync = to_haiku_sync(sync);
+ 
+    pthread_mutex_lock(&haiku_sync->lock);
+-   const bool signaled = haiku_sync->signaled;
++   bool signaled = haiku_sync->signaled;
++   if (!signaled && haiku_sync->pending) {
++      const int fd = haiku_sync->fd;
++      const int32_t context = haiku_sync->context;
++      const uint32_t sequence = haiku_sync->sequence;
++      pthread_mutex_unlock(&haiku_sync->lock);
++      bool timed_out;
++      VkResult result = pvr_haiku_wait_job(fd, context, sequence, 0,
++                                           &timed_out);
++      pthread_mutex_lock(&haiku_sync->lock);
++      if (!timed_out && haiku_sync->pending && haiku_sync->fd == fd &&
++          haiku_sync->context == context &&
++          haiku_sync->sequence == sequence) {
++         (void)result;
++         haiku_sync->pending = false;
++         haiku_sync->signaled = true;
++         pthread_cond_broadcast(&haiku_sync->cond);
++      }
++      signaled = haiku_sync->signaled;
++   }
+    pthread_mutex_unlock(&haiku_sync->lock);
+    return signaled;
+ }
+@@ -111,6 +214,41 @@
+ 
+    pthread_mutex_lock(&haiku_sync->lock);
+    while (!haiku_sync->signaled) {
++      if (haiku_sync->pending) {
++         /* Beacon: submitted: wait for the job in the kernel */
++         const int fd = haiku_sync->fd;
++         const int32_t context = haiku_sync->context;
++         const uint32_t sequence = haiku_sync->sequence;
++         pthread_mutex_unlock(&haiku_sync->lock);
++         int64_t timeout_us = -1;
++         if (abs_timeout_ns != OS_TIMEOUT_INFINITE) {
++            const uint64_t now = os_time_get_nano();
++            timeout_us = abs_timeout_ns > now
++                            ? (int64_t)((abs_timeout_ns - now) / 1000) : 0;
++         }
++         bool timed_out;
++         VkResult wait_result = pvr_haiku_wait_job(fd, context, sequence,
++                                                   timeout_us, &timed_out);
++         pthread_mutex_lock(&haiku_sync->lock);
++         if (timed_out) {
++            if (haiku_sync->signaled)
++               break;
++            result = VK_TIMEOUT;
++            break;
++         }
++         if (haiku_sync->pending && haiku_sync->fd == fd &&
++             haiku_sync->context == context &&
++             haiku_sync->sequence == sequence) {
++            haiku_sync->pending = false;
++            haiku_sync->signaled = true;
++            pthread_cond_broadcast(&haiku_sync->cond);
++         }
++         if (wait_result != VK_SUCCESS) {
++            result = wait_result;
++            break;
++         }
++         continue;
++      }
+       if (abs_timeout_ns == OS_TIMEOUT_INFINITE) {
+          pthread_cond_wait(&haiku_sync->cond, &haiku_sync->lock);
+          continue;
+@@ -142,7 +280,8 @@
+                                          uint64_t abs_timeout_ns)
+ {
+    if (wait_flags & VK_SYNC_WAIT_ANY) {
+-      /* polled: the syncs are signaled by the submitting thread */
++      /* polled: the syncs are signaled by the submitting thread, pending
++       * ones by the GPU (polled with a zero timeout) */
+       while (true) {
+          for (uint32_t i = 0; i < wait_count; i++) {
+             if (pvr_haiku_sync_is_signaled(waits[i].sync))

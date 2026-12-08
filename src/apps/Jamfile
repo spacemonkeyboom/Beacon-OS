@@ -59,4 +59,5 @@ HaikuSubInclude text_search ;
 HaikuSubInclude tracker ;
 HaikuSubInclude tv ;
 HaikuSubInclude webpositive ;
+HaikuSubInclude videowallpaper ;	# Beacon
 HaikuSubInclude workspaces ;

@@ -334,6 +334,9 @@ struct ieee80211com {
 	struct timeout		ic_node_cache_timeout;
 #endif
 	struct task		ic_rtm_80211info_task;
+#ifdef __HAIKU__
+	struct task		ic_haiku_scan_task; /* Beacon: B_NETWORK_WLAN_SCANNED */
+#endif
 	int			ic_des_esslen;
 	u_int8_t		ic_des_essid[IEEE80211_NWID_LEN];
 	struct ieee80211_channel *ic_des_chan;	/* desired channel */

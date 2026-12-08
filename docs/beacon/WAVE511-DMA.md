@@ -28,6 +28,13 @@ fDmaPhys = entry.address;
 
 `B_32_BIT_CONTIGUOUS` is the lock mode in `OS.h`: one physical run, below 4 GiB. dwmac passes it because this board has 8 GiB and that driver keeps the descriptor high half zero (`dwmac/README.md`). `get_memory_map` with one entry is valid only because the area is contiguous. `physical_entry` is in `KernelExport.h`. Free the area with `delete_area` (`OS.h`).
 
+Update 2026-12-05: the driver now takes its buffers from the Beacon DMA
+pool first (`headers/private/drivers/beacon_dma_pool.h`,
+[DMA-POOL.md](DMA-POOL.md)), a contiguous region below 4 GiB reserved at
+boot, because long `B_32_BIT_CONTIGUOUS` runs disappear after hours of use.
+The block's `phys` and cached `virt` are used exactly like the area above
+(same flush rules); `create_area` is the fallback.
+
 That physical address is the memory-port DDR address. Hand that value to the Wave511. Do not add `0x400000000`.
 
 ## Flush

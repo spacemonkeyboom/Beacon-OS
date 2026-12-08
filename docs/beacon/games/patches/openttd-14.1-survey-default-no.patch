@@ -1,0 +1,11 @@
+--- a/src/table/settings/network_private_settings.ini	2026-12-07 14:48:25.133183005 -0500
++++ b/src/table/settings/network_private_settings.ini	2026-12-07 14:48:25.133183005 -0500
+@@ -93,7 +93,7 @@
+ var      = network.participate_survey
+ type     = SLE_UINT8
+ flags    = SF_NOT_IN_SAVE | SF_NO_NETWORK_SYNC
+-def      = PS_ASK
++def      = PS_NO
+ min      = PS_ASK
+ max      = PS_YES
+ full     = _participate_survey

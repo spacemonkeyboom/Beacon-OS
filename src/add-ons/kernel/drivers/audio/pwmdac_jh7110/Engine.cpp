@@ -21,6 +21,8 @@
 
 #include <FindDirectory.h>
 #include <driver_settings.h>
+#include <fdt_clock_reset.h>
+#include <interrupts.h>
 #include <syscalls.h>
 
 
@@ -59,7 +61,31 @@ status_t
 jh7110_sys_reset(volatile uint32* sysCrg, uint32 index, bool assert,
 	const char* who)
 {
+	// The SYS CRG reset words hold 32 resets each and other drivers
+	// (wave511_jh7110, powervr_jh7110, dw_mmc, dwmac, ...) read-modify-
+	// write them too: go through jh7110_clock_reset, which does it under
+	// one spinlock and waits for the status bit (1 ms, like here).
+	if (are_interrupts_enabled()) {
+		fdt_clock_reset_module_info* clockReset;
+		if (get_module(JH7110_CLOCK_RESET_MODULE_NAME,
+				(module_info**)&clockReset) == B_OK) {
+			status_t status = clockReset->set_reset(
+				JH7110_CLOCK_RESET_HANDLE(JH7110_CLOCK_RESET_CONTROLLER_SYS,
+					index), assert);
+			put_module(JH7110_CLOCK_RESET_MODULE_NAME);
+			if (status != B_OK) {
+				ERROR("%s: reset %" B_PRIu32 " %s timed out (status 0x%08"
+					B_PRIx32 ")\n", who, index,
+					assert ? "assert" : "deassert",
+					sysCrg[JH7110_SYSRST_STATUS(index) / 4]);
+			}
+			return status;
+		}
+	}
+
+	// fallback (no jh7110_clock_reset module): local read-modify-write
 	uint32 mask = JH7110_RST_BIT(index);
+	cpu_status cpu = disable_interrupts();
 	uint32 value = sysCrg[JH7110_SYSRST_ASSERT(index) / 4];
 	if (assert)
 		value |= mask;
@@ -67,6 +93,7 @@ jh7110_sys_reset(volatile uint32* sysCrg, uint32 index, bool assert,
 		value &= ~mask;
 	sysCrg[JH7110_SYSRST_ASSERT(index) / 4] = value;
 	jh7110_io_fence();
+	restore_interrupts(cpu);
 
 	// 1 ms poll, status bit set = deasserted.
 	uint32 done = assert ? 0 : mask;

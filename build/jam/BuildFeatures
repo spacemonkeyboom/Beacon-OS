@@ -214,6 +214,26 @@ if [ IsPackageAvailable ffmpeg6_devel ] {
 
 	EnableBuildFeatures ffmpeg ;
 
+} else if $(TARGET_ARCH) = riscv64 && [ IsPackageAvailable ffmpeg_devel ] {
+	# Beacon: riscv64 has FFmpeg 4.3 (libavcodec 58) only. The add-on keeps
+	# its LIBAVCODEC_VERSION_MAJOR < 60 paths for it. Headers and link
+	# libraries come from HaikuPorts ffmpeg/ffmpeg_devel 4.3-2; the image
+	# ships Beacon's build of the same version and sonames (Wave511 H.264,
+	# dav1d, no OpenSSL), see docs/beacon/MEDIA-0.7-AUDIT.md.
+	local ffmpegLibs = libavformat.so libavcodec.so libavfilter.so libswscale.so
+		libavutil.so libswresample.so ;
+
+	ExtractBuildFeatureArchives ffmpeg :
+		file: base ffmpeg
+			runtime: lib
+		file: devel ffmpeg_devel
+			depends: base
+			libraries: $(developLibDir)/$(ffmpegLibs)
+			headers: $(developHeadersDir)
+		;
+
+	EnableBuildFeatures ffmpeg ;
+
 } else {
 	unavailableBuildFeatures += ffmpeg ;
 }

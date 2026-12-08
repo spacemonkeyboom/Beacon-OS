@@ -1,0 +1,119 @@
+--- a/rott/rt_cfg.c
++++ b/rott/rt_cfg.c
+@@ -76,6 +76,9 @@
+ boolean usemouselook = 1; // Beacon: mouse look on by default
+ int inverse_mouse = 1; // set  to -1 to invert mouse
+ boolean sdl_fullscreen = 0; // Beacon: windowed by default
++// Beacon: resolution chosen in the menu, saved for the next start (0 = current)
++int savedscreenwidth = 0;
++int savedscreenheight = 0;
+ 
+ boolean joystickenabled = 0;
+ boolean joypadenabled = 0;
+@@ -1626,8 +1629,10 @@
+ 	SafeWriteString(file, "\n;\n");
+ 	SafeWriteString(file, "; Screen Resolution, supported resolutions: \n");
+ 	SafeWriteString(file, "; 320x200 and 640x400\n");
+-	WriteParameter(file, "ScreenWidth      ", iGLOBAL_SCREENWIDTH);
+-	WriteParameter(file, "ScreenHeight     ", iGLOBAL_SCREENHEIGHT);
++	WriteParameter(file, "ScreenWidth      ",
++				   savedscreenwidth ? savedscreenwidth : iGLOBAL_SCREENWIDTH);
++	WriteParameter(file, "ScreenHeight     ",
++				   savedscreenheight ? savedscreenheight : iGLOBAL_SCREENHEIGHT);
+ 
+ 	// Write out ViewSize
+ 
+--- a/rott/rt_menu.c
++++ b/rott/rt_menu.c
+@@ -923,14 +923,15 @@
+ 	"DETAIL LEVELS",	  "VIOLENCE LEVEL",		"SCREEN SIZE"
+ };
+ CP_MenuNames ExtOptionsNames[] = { "MOUSE LOOK", "INVERT MOUSE", "CROSSHAIR",
+-								   "FULLSCREEN", "ADLIB MUSIC" };
+-CP_iteminfo ExtOptionsItems = { 20, MENU_Y,			 5,			  0,
++								   "FULLSCREEN", "HIGH RES (RESTART)",
++								   "ADLIB MUSIC" };
++CP_iteminfo ExtOptionsItems = { 20, MENU_Y,			 6,			  0,
+ 								43, ExtOptionsNames, mn_largefont };
+ 
+ CP_itemtype ExtOptionsMenu[] = {
+ 	{ 1, "", 'M', { NULL } }, { 1, "", 'I', { NULL } },
+ 	{ 1, "", 'C', { NULL } }, { 1, "", 'F', { NULL } },
+-	{ 1, "", 'A', { NULL } },
++	{ 1, "", 'H', { NULL } }, { 1, "", 'A', { NULL } },
+ };
+ 
+ 
+@@ -5044,11 +5045,11 @@
+ 
+ 	if (MusicMode == 0)
+ 	{
+-		ExtOptionsMenu[4].active = CP_Inactive;
++		ExtOptionsMenu[5].active = CP_Inactive; // Beacon: ADLIB is item 5
+ 	}
+ 	if (num_music_modules < 3)
+ 	{
+-		ExtOptionsItems.amount = 4;
++		ExtOptionsItems.amount = 5; // Beacon: keep HIGH RES, drop ADLIB
+ 	}
+ 
+ 	SetAlternateMenuBuf();
+@@ -5066,6 +5067,13 @@
+ extern boolean usemouselook;
+ extern boolean iG_aimCross;
+ extern boolean sdl_fullscreen;
++extern int savedscreenwidth, savedscreenheight;
++
++// Beacon: resolution the game starts in next time
++static int NextScreenWidth(void)
++{
++	return savedscreenwidth ? savedscreenwidth : iGLOBAL_SCREENWIDTH;
++}
+ 
+ void CP_ExtOptionsMenu(void)
+ {
+@@ -5106,7 +5114,7 @@
+ 				ToggleFullScreen();
+ 				DrawExtOptionsButtons();
+ 				break;
+-			case 4:
++			case 5:
+ 				if (MusicMode > 0)
+ 				{
+ 					MusicMode = 3 - MusicMode;
+@@ -5115,6 +5123,19 @@
+ 				}
+ 				DrawExtOptionsButtons();
+ 				break;
++			case 4: // Beacon: 640x400 <-> 320x200, used after a restart
++				if (NextScreenWidth() == 640)
++				{
++					savedscreenwidth = 320;
++					savedscreenheight = 200;
++				}
++				else
++				{
++					savedscreenwidth = 640;
++					savedscreenheight = 400;
++				}
++				DrawExtOptionsButtons();
++				break;
+ 		}
+ 
+ 	} while (which >= 0);
+@@ -5157,10 +5178,14 @@
+ 					if (sdl_fullscreen == 1)
+ 						on = 1;
+ 					break;
+-				case 4:
++				case 5:
+ 					if (MusicMode == 2)
+ 						on = 1;
+ 					break;
++				case 4:
++					if (NextScreenWidth() == 640)
++						on = 1;
++					break;
+ 			}
+ 
+ 			if (on)

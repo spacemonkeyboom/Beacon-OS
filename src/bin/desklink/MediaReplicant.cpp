@@ -26,13 +26,16 @@
 #include <Entry.h>
 #include <FindDirectory.h>
 #include <IconUtils.h>
+#include <MediaRoster.h>
 #include <MenuItem.h>
+#include <ParameterWeb.h>
 #include <Path.h>
 #include <PopUpMenu.h>
 #include <Resources.h>
 #include <Roster.h>
 #include <String.h>
 #include <StringView.h>
+#include <string.h>
 #include <TextView.h>
 #include <ToolTip.h>
 #include <ToolTipManager.h>
@@ -48,6 +51,15 @@
 
 
 static const uint32 kMsgOpenMediaSettings = 'mese';
+static const uint32 kMsgSetAudioOutput = 'saou';
+	// Beacon: "Output" submenu (headphones / HDMI), see _AddOutputMenu()
+
+// A driver's output selector: a B_MULTI_MIX_MUX control named "Output"
+// becomes a discrete B_INPUT_MUX parameter "Output" in the hmulti_audio
+// node (pwmdac_jh7110: Headphones / HDMI). Items the driver cannot use
+// right now carry this suffix.
+static const char* kOutputSelectorName = "Output";
+static const char* kUnavailableSuffix = " (unavailable)";
 
 static const char* kReplicantName = "MediaReplicant";
 	// R5 name needed, Media prefs manel removes by name
@@ -137,6 +149,10 @@ private:
 
 			status_t		_DisconnectMixer();
 			status_t		_ConnectMixer();
+
+			BParameterWeb*	_OutputSelector(BDiscreteParameter** _selector);
+			void			_AddOutputMenu(BMenu* menu);
+			void			_SetAudioOutput(int32 value);
 
 			MixerControl*	fMixerControl;
 			BBitmap*		fIcon;
@@ -245,6 +261,8 @@ MediaReplicant::MouseDown(BPoint where)
 
 		menu->AddSeparatorItem();
 
+		_AddOutputMenu(menu);
+
 		BMenuItem* item;
 
 		item = new BMenuItem(B_TRANSLATE("Beep"), new BMessage(kMsgToggleBeep));
@@ -287,6 +305,14 @@ MediaReplicant::MessageReceived(BMessage* message)
 			_Launch("Media Preferences", "application/x-vnd.Haiku-Media",
 				B_SYSTEM_PREFERENCES_DIRECTORY, "Media");
 			break;
+
+		case kMsgSetAudioOutput:
+		{
+			int32 value;
+			if (message->FindInt32("value", &value) == B_OK)
+				_SetAudioOutput(value);
+			break;
+		}
 
 		case kMsgToggleBeep:
 		{
@@ -545,6 +571,137 @@ MediaReplicant::_ConnectMixer()
 		roster->StartWatching(this, fMixerControl->MuteNode(), B_MEDIA_NEW_PARAMETER_VALUE);
 
 	return B_OK;
+}
+
+
+/*!	Beacon: finds the output selector of the system audio output node
+	(the node Media preferences calls "Audio output"). Returns the node's
+	parameter web (caller deletes it) with \a _selector pointing into it, or
+	NULL if the media server is not running or the device has no selector.
+*/
+BParameterWeb*
+MediaReplicant::_OutputSelector(BDiscreteParameter** _selector)
+{
+	*_selector = NULL;
+
+	BMediaRoster* roster = BMediaRoster::CurrentRoster();
+	if (roster == NULL)
+		return NULL;
+
+	media_node node;
+	if (roster->GetAudioOutput(&node) != B_OK)
+		return NULL;
+
+	BParameterWeb* web = NULL;
+	status_t status = roster->GetParameterWebFor(node, &web);
+	roster->ReleaseNode(node);
+	if (status != B_OK || web == NULL)
+		return NULL;
+
+	for (int32 i = 0; i < web->CountParameters(); i++) {
+		BParameter* parameter = web->ParameterAt(i);
+		if (parameter->Type() != BParameter::B_DISCRETE_PARAMETER
+			|| strcmp(parameter->Kind(), B_INPUT_MUX) != 0
+			|| strcmp(parameter->Name(), kOutputSelectorName) != 0)
+			continue;
+
+		BDiscreteParameter* selector
+			= static_cast<BDiscreteParameter*>(parameter);
+		if (selector->CountItems() < 2)
+			continue;
+
+		*_selector = selector;
+		return web;
+	}
+
+	delete web;
+	return NULL;
+}
+
+
+/*!	Beacon: adds an "Output" submenu listing the outputs of the system audio
+	device, with a check mark on the current one. Nothing is added when the
+	device has no output selector (e.g. one fixed output).
+*/
+void
+MediaReplicant::_AddOutputMenu(BMenu* menu)
+{
+	BDiscreteParameter* selector;
+	BParameterWeb* web = _OutputSelector(&selector);
+	if (web == NULL)
+		return;
+
+	int32 current = -1;
+	size_t size = sizeof(current);
+	bigtime_t lastChange;
+	if (selector->GetValue(&current, &size, &lastChange) != B_OK
+		|| size != sizeof(current)) {
+		current = -1;
+	}
+
+	BMenu* outputMenu = new BMenu(B_TRANSLATE("Output"));
+	outputMenu->SetFont(be_plain_font);
+	outputMenu->SetRadioMode(false);
+
+	size_t suffixLength = strlen(kUnavailableSuffix);
+	for (int32 i = 0; i < selector->CountItems(); i++) {
+		const char* itemName = selector->ItemNameAt(i);
+		if (itemName == NULL)
+			continue;
+
+		BString label(itemName);
+		bool available = true;
+		if (label.Length() > (int32)suffixLength
+			&& label.EndsWith(kUnavailableSuffix)) {
+			label.Truncate(label.Length() - suffixLength);
+			available = false;
+		}
+
+		int32 value = selector->ItemValueAt(i);
+		BMessage* message = new BMessage(kMsgSetAudioOutput);
+		message->AddInt32("value", value);
+
+		BMenuItem* item = new BMenuItem(label.String(), message);
+		item->SetMarked(value == current);
+		item->SetEnabled(available || value == current);
+		outputMenu->AddItem(item);
+	}
+
+	delete web;
+
+	if (outputMenu->CountItems() == 0) {
+		delete outputMenu;
+		return;
+	}
+
+	outputMenu->SetTargetForItems(this);
+	menu->AddItem(outputMenu);
+	menu->AddSeparatorItem();
+}
+
+
+/*!	Beacon: switches the system audio output, like the Output pop-up in
+	Media preferences. The driver applies it on the fly (playback goes on)
+	and persists it in its settings file.
+*/
+void
+MediaReplicant::_SetAudioOutput(int32 value)
+{
+	BDiscreteParameter* selector;
+	BParameterWeb* web = _OutputSelector(&selector);
+	if (web == NULL)
+		return;
+
+	bool known = false;
+	for (int32 i = 0; i < selector->CountItems(); i++) {
+		if (selector->ItemValueAt(i) == value)
+			known = true;
+	}
+
+	if (known)
+		selector->SetValue(&value, sizeof(value), 0);
+
+	delete web;
 }
 
 

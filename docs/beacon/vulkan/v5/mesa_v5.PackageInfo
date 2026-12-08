@@ -1,0 +1,24 @@
+name			mesa
+version			26.2.8-102
+architecture	riscv64
+summary			"Mesa OpenGL/EGL driver for Haiku: Zink on the JH7110 GPU, softpipe elsewhere (riscv64 build by Beacon)"
+description		"Mesa 26.2.8 with RenkuOS' Haiku patchsets (PR 730) and the Haiku Vulkan WSI, cross-built for riscv64 by the Beacon project: the EGL vendor driver for libglvnd (add-ons/opengl/egl_vendor.d) with Zink (OpenGL on Vulkan) and softpipe. When /dev/gpu/powervr_jh7110 exists GL runs on Zink over mesa_powervr, falling back to softpipe if no Vulkan device can be used; elsewhere softpipe. GALLIUM_DRIVER=softpipe or LIBGL_ALWAYS_SOFTWARE=1 force software for one program. No LLVM."
+packager		"Beacon <https://github.com/spacemonkeyboom/Beacon-OS>"
+vendor			"Beacon"
+copyrights		{ "1999-2026 Brian Paul" "2026 The RenkuOS authors" "2026 Haiku, Inc. (haiku-pi WSI)" }
+licenses		{ "MIT" }
+urls			{ "https://www.mesa3d.org/" "https://github.com/RenkuOS/Source" "https://github.com/haiku-pi/mesa" "https://github.com/spacemonkeyboom/Beacon-OS" }
+provides {
+	mesa = 26.2.8
+	mesa_eglvnd = 26.2.8
+}
+requires {
+	haiku >= r1~beta6_hrev60441
+	libglvnd >= 1.7.0-102
+	lib:libGL >= 1
+	lib:libEGL >= 1
+	lib:libstdc++ >= 6
+	lib:libz >= 1
+	lib:libzstd >= 1
+	lib:libexpat >= 1
+}

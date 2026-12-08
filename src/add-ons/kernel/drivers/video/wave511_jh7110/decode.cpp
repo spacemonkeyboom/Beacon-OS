@@ -59,6 +59,7 @@
 #include "decode.h"
 
 #include "firmware.h"
+#include "syscrg.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -70,6 +71,8 @@
 #include <OS.h>
 
 #include <arch/user_memory.h>
+#include <beacon_dma_pool.h>
+#include <util/AutoLock.h>
 
 
 #define INFO(x...)	dprintf("wave511_jh7110: " x)
@@ -217,8 +220,13 @@ static const uint32 DEC_PIC_NORMAL = 0;
 static const uint32 SEQ_CHANGE_ENABLE_ALL_AVC = (1u << 16) | (1u << 18)
 	| (1u << 19) | (1u << 21) | (1u << 23) | (1u << 29);
 
-// Instance 0, codec mode W_AVC_DEC.
+// Beacon 0.7: HEVC adds the profile-change bit (5) to the same set.
+static const uint32 SEQ_CHANGE_ENABLE_ALL_HEVC = SEQ_CHANGE_ENABLE_ALL_AVC
+	| (1u << 5);
+
+// Instance 0, codec mode W_AVC_DEC or (Beacon 0.7) W_HEVC_DEC.
 static const uint32 kInstanceId = 0;
+static const uint32 W_HEVC_DEC = 0x00;
 static const uint32 W_AVC_DEC = 0x02;
 
 static const size_t WAVE521DEC_WORKBUF_SIZE = 1784 * 1024;
@@ -457,12 +465,52 @@ interleave_rows_to_user(uint8* dst, size_t dstStride, const uint8* cb,
 
 
 struct dma_area {
-	area_id		id;
+	area_id		id;			// >= 0: valid (kPooledArea for a pool block)
 	uint8*		virt;
 	phys_addr_t	phys;
 	size_t		size;
 	size_t		used;
+	bool		pooled;		// block of the boot-reserved Beacon DMA pool
 };
+
+
+// Beacon DMA pool (2026-12-05): a contiguous region below 4 GiB the kernel
+// reserves at boot (src/system/kernel/vm/beacon_dma_pool.cpp,
+// docs/beacon/DMA-POOL.md). Every DMA buffer comes from it first, so a
+// stream no longer depends on finding a fresh 23 MiB run in memory that
+// hours of browsing have fragmented. No pool (other SoC, disabled, or it
+// is full): create_area(B_32_BIT_CONTIGUOUS) as before.
+static const area_id kPooledArea = 0x7fffffff;	// not a real area id
+static mutex sPoolLock = MUTEX_INITIALIZER("wave511 dma pool");
+static beacon_dma_pool_module_info* sPool = NULL;
+static bool sPoolTried = false;
+
+
+static beacon_dma_pool_module_info*
+dma_pool()
+{
+	MutexLocker _(sPoolLock);
+	if (!sPoolTried) {
+		sPoolTried = true;
+		if (get_module(BEACON_DMA_POOL_MODULE_NAME, (module_info**)&sPool)
+				!= B_OK) {
+			sPool = NULL;
+			INFO("dma: no Beacon DMA pool; using contiguous areas\n");
+		}
+	}
+	return sPool;
+}
+
+
+static void
+dma_pool_release()
+{
+	MutexLocker _(sPoolLock);
+	if (sPool != NULL)
+		put_module(BEACON_DMA_POOL_MODULE_NAME);
+	sPool = NULL;
+	sPoolTried = false;
+}
 
 
 // Every DMA area this driver holds, for the syslog (2026-12-04: a board
@@ -486,6 +534,15 @@ dma_log_failure(const char* name, size_t size, status_t status)
 		"memory %" B_PRIu64 " KiB, maybe fragmented)\n", name, size / 1024,
 		strerror(status), atomic_get64(&sDmaBytes) / 1024,
 		atomic_get(&sDmaAreas), freeKiB);
+	beacon_dma_pool_module_info* pool = dma_pool();
+	if (pool != NULL) {
+		beacon_dma_pool_stats stats;
+		pool->get_stats(&stats);
+		ERROR("dma: pool %" B_PRIuSIZE " KiB, used %" B_PRIuSIZE " KiB in %"
+			B_PRIu32 " blocks, largest free %" B_PRIuSIZE " KiB\n",
+			stats.total / 1024, stats.used / 1024, stats.blocks,
+			stats.largest_free / 1024);
+	}
 }
 
 
@@ -493,6 +550,29 @@ static status_t
 dma_create(dma_area& a, const char* name, size_t size)
 {
 	size = (size + B_PAGE_SIZE - 1) & ~(size_t)(B_PAGE_SIZE - 1);
+	a.pooled = false;
+
+	beacon_dma_pool_module_info* pool = dma_pool();
+	if (pool != NULL) {
+		beacon_dma_block block;
+		if (pool->alloc(size, 0, name, &block) == B_OK) {
+			if (memory_port_address(block.phys, block.size)) {
+				a.id = kPooledArea;
+				a.virt = (uint8*)block.virt;
+				a.phys = block.phys;
+				a.size = block.size;
+				a.used = 0;
+				a.pooled = true;
+				atomic_add64(&sDmaBytes, (int64)a.size);
+				atomic_add(&sDmaAreas, 1);
+				return B_OK;
+			}
+			pool->free(&block);
+		}
+		INFO("dma: %s: %" B_PRIuSIZE " KiB not in the DMA pool, trying a "
+			"contiguous area\n", name, size / 1024);
+	}
+
 	void* virt = NULL;
 	// One run below 4 GiB. Not B_UNCACHED_MEMORY: the riscv64 memory-type
 	// hook does not change the page, so coherence is by Flush64 only.
@@ -538,12 +618,20 @@ static void
 dma_delete(dma_area& a)
 {
 	if (a.id >= 0) {
-		delete_area(a.id);
+		if (a.pooled) {
+			beacon_dma_block block = { a.phys, a.virt, a.size };
+			// sPool cannot go away while a block is held: it is only
+			// released at driver unload, after every block was freed.
+			if (sPool != NULL)
+				sPool->free(&block);
+		} else
+			delete_area(a.id);
 		atomic_add64(&sDmaBytes, -(int64)a.size);
 		atomic_add(&sDmaAreas, -1);
 	}
 	a.id = -1;
 	a.size = 0;
+	a.pooled = false;
 }
 
 
@@ -616,6 +704,13 @@ dma_put(dma_area& a)
 {
 	if (a.id < 0)
 		return;
+	// A pool block goes straight back to the pool: the pool is the
+	// reservation, and parking it would only hide it from the other
+	// pool users (the DC8200 overlay).
+	if (a.pooled) {
+		dma_delete(a);
+		return;
+	}
 	if (sDmaCacheBytes + a.size <= kDmaCacheMaxBytes) {
 		for (uint32 i = 0; i < kDmaCacheSlots; i++) {
 			if (sDmaCache[i].size == 0) {
@@ -646,7 +741,23 @@ struct session {
 	uint32				bsOptionSet;
 	dma_area*			evict;		// kEvictBytes, for WAVE511_TF_EVICT_L2
 	uint32				timeouts;	// DEC_PIC timeouts seen (version 3)
+	bool				hevc;		// Beacon 0.7: W_HEVC_DEC instance
+										// (zero-initialised = H.264)
 };
+
+
+static inline uint32
+codec_mode(const session& s)
+{
+	return s.hevc ? W_HEVC_DEC : W_AVC_DEC;
+}
+
+
+static inline uint32
+seq_change_mask(const session& s)
+{
+	return s.hevc ? SEQ_CHANGE_ENABLE_ALL_HEVC : SEQ_CHANGE_ENABLE_ALL_AVC;
+}
 
 
 static status_t
@@ -667,7 +778,7 @@ static void
 issue(session& s, bool instance, uint32 command)
 {
 	if (instance) {
-		wr(s.regs, W5_CMD_INSTANCE_INFO, (W_AVC_DEC << 16)
+		wr(s.regs, W5_CMD_INSTANCE_INFO, (codec_mode(s) << 16)
 			| (kInstanceId & 0xffff));
 		wr(s.regs, W5_VPU_BUSY_STATUS, 1);
 	}
@@ -1464,7 +1575,9 @@ wave511_get_info(wave511_info* info)
 	memset(info, 0, sizeof(*info));
 	info->version = WAVE511_IOCTL_VERSION;
 	info->min_version = WAVE511_IOCTL_MIN_VERSION;
-	info->features = WAVE511_FEATURE_FRAME_PLANES;
+	info->features = WAVE511_FEATURE_FRAME_PLANES
+		| WAVE511_FEATURE_SEEK_KEEPS_RING | WAVE511_FEATURE_PTS_BACKPRESSURE
+		| WAVE511_FEATURE_RECOVER;
 	info->firmware_running = wave511_firmware_running() ? 1 : 0;
 	if (!info->firmware_running)
 		return B_OK;
@@ -1876,7 +1989,7 @@ wave511_run_decode_test(wave511_decode_test* req)
 		wr(s.regs, W5_CMD_DEC_USER_MASK, 0);
 		wr(s.regs, W5_COMMAND_OPTION, DEC_PIC_NORMAL);
 		wr(s.regs, W5_CMD_DEC_TEMPORAL_ID_PLUS1, 0);
-		wr(s.regs, W5_CMD_SEQ_CHANGE_ENABLE_FLAG, SEQ_CHANGE_ENABLE_ALL_AVC);
+		wr(s.regs, W5_CMD_SEQ_CHANGE_ENABLE_FLAG, seq_change_mask(s));
 		wr(s.regs, W5_CMD_DEC_FORCE_FB_LATENCY_PLUS1, 0);
 		status = send_command(s, W5_DEC_ENC_PIC, true, "DEC_PIC");
 		if (status != B_OK) {
@@ -2090,6 +2203,9 @@ static const int kFlushRetries = 20;
 static const int kDestroyRetries = 10;
 static const uint32 kMaxStreamLoop = 4096;
 static const uint32 W5_FLUSH_INSTANCE = 0x10;
+// W5_RET_DEC_DECODED_INDEX: -1 = no picture (no frame buffer / no data),
+// -2 = access unit skipped (wave5-vpuapi.h DECODED_IDX_FLAG_SKIP).
+static const int32 kDecodedIndexSkip = -2;
 
 
 struct stream_frame_ref {
@@ -2148,10 +2264,17 @@ struct stream_state {
 	uint64				fed, consumed;
 	bigtime_t			decodeUs, copyUs, flushUs;
 	uint32				openFlags;	// WAVE511_OPEN_* (version 7)
+	uint32				flushes;	// FLUSH done (2026-12-06 counters)
+	uint32				ptsFull;	// FEEDs refused: PTS FIFO full
+	uint32				skipped;	// DEC_PIC results with index -2
+	bigtime_t			lastCall;	// end of the last stream ioctl
+	bigtime_t			maxIdle;	// longest gap between stream ioctls
 };
 
 
 static stream_state sStream;
+static uint32 sRecoveries;	// VPU resets after a hang since boot
+static void stream_log_timing(const stream_state& st, const char* when);
 static mutex sStreamLock = MUTEX_INITIALIZER("wave511 stream");
 static int32 sStreamClaimed;
 
@@ -2205,18 +2328,27 @@ stream_set_rd(stream_state& st, uint32 rdPtr)
 }
 
 
+// Empty ring with both pointers at `at` (the ring start for a new
+// instance, the firmware's read pointer after FLUSH_INSTANCE).
 static void
-stream_reset_ring(stream_state& st)
+stream_reset_ring_at(stream_state& st, uint32 at)
 {
-	st.ring.rd = st.ring.start;
-	st.ring.wr = st.ring.start;
+	st.ring.rd = at;
+	st.ring.wr = at;
 	st.ring.eos = false;
 	st.starved = false;
-	st.lastWr = st.ring.start;
+	st.lastWr = at;
 	st.lastEos = false;
 	st.ptsHead = st.ptsCount = 0;
 	st.emptyResults = 0;
 	st.seqNo = 0;
+}
+
+
+static void
+stream_reset_ring(stream_state& st)
+{
+	stream_reset_ring_at(st, st.ring.start);
 }
 
 
@@ -2379,7 +2511,23 @@ stream_teardown(stream_state& st)
 {
 	if (!st.active)
 		return;
+	stream_log_timing(st, "close");
 	stream_destroy_instance(st);
+	if (st.keepDma) {
+		// 2026-12-06: reset the VPU and start the firmware again instead
+		// of keeping it busy until reboot. Once the VPU is stopped it no
+		// longer touches the stream's buffers, so they can go back.
+		bool stopped = false;
+		status_t recovered = wave511_firmware_recover(stopped);
+		sRecoveries++;
+		if (stopped) {
+			INFO("stream: VPU reset after a hang (recovery %" B_PRIu32 "): "
+				"%s; the stream's DMA areas are released\n", sRecoveries,
+				recovered == B_OK ? "firmware running again"
+					: strerror(recovered));
+			st.keepDma = false;
+		}
+	}
 	if (st.keepDma) {
 		// The firmware may still DMA into the areas and still hold
 		// instance 0: keep both and keep the VPU marked busy until the
@@ -2415,7 +2563,8 @@ stream_open(stream_state& st, const wave511_stream_open& req)
 		| WAVE511_OPEN_PLAIN_COPY;
 	if (req.version < WAVE511_IOCTL_MIN_VERSION
 		|| req.version > WAVE511_IOCTL_VERSION
-		|| req.codec != WAVE511_CODEC_H264
+		|| (req.codec != WAVE511_CODEC_H264
+			&& req.codec != WAVE511_CODEC_HEVC)
 		|| (req.version < 7 ? req.flags != 0
 			: (req.flags & ~kOpenFlags) != 0)
 		|| req.max_width > kMaxPicDim || req.max_height > kMaxPicDim
@@ -2424,6 +2573,19 @@ stream_open(stream_state& st, const wave511_stream_open& req)
 			|| req.ring_kib > kMaxRingKib)))
 		return B_BAD_VALUE;
 	stream_teardown(st);
+	if (st.wedged) {
+		// An earlier recovery did not stop the VPU: try once more. The
+		// areas of that stream stay allocated (their handles are gone).
+		bool stopped = false;
+		status_t recovered = wave511_firmware_recover(stopped);
+		sRecoveries++;
+		INFO("stream: recovery %" B_PRIu32 " of a wedged VPU at open: %s "
+			"(stopped %d)\n", sRecoveries, strerror(recovered), stopped);
+		if (stopped) {
+			st.wedged = false;
+			atomic_set(&sDecodeBusy, 0);
+		}
+	}
 	if (st.wedged)
 		return B_NOT_ALLOWED;
 	if (!wave511_firmware_running()) {
@@ -2439,6 +2601,7 @@ stream_open(stream_state& st, const wave511_stream_open& req)
 		return B_BUSY;
 	stream_init_state(st);
 	st.active = true;
+	st.s.hevc = req.codec == WAVE511_CODEC_HEVC;
 	st.openFlags = req.flags;
 	st.maxW = req.max_width != 0 ? req.max_width : kMaxPicDim;
 	st.maxH = req.max_height != 0 ? req.max_height : kMaxPicDim;
@@ -2521,6 +2684,14 @@ stream_feed(stream_state& st, wave511_stream_feed& req)
 		return B_BAD_VALUE;
 
 	bs_ring& r = st.ring;
+	// PTS FIFO full: take nothing (back-pressure, 2026-12-06). It used to
+	// drop the oldest entry, which shifted every later picture's PTS: a
+	// 1 MiB ring holds ~80 720p access units, more than kPtsSlots.
+	if ((req.flags & WAVE511_FEED_PTS) != 0 && st.ptsCount >= kPtsSlots) {
+		st.ptsFull++;
+		req.ring_free = ring_free(r);
+		return B_OK;
+	}
 	const uint8* src = (const uint8*)req.data;
 	uint32 done = 0;
 	while (done < req.size) {
@@ -2711,7 +2882,7 @@ stream_pic_issue(stream_state& st)
 	wr(s.regs, W5_CMD_DEC_USER_MASK, 0);
 	wr(s.regs, W5_COMMAND_OPTION, DEC_PIC_NORMAL);
 	wr(s.regs, W5_CMD_DEC_TEMPORAL_ID_PLUS1, 0);
-	wr(s.regs, W5_CMD_SEQ_CHANGE_ENABLE_FLAG, SEQ_CHANGE_ENABLE_ALL_AVC);
+	wr(s.regs, W5_CMD_SEQ_CHANGE_ENABLE_FLAG, seq_change_mask(s));
 	wr(s.regs, W5_CMD_DEC_FORCE_FB_LATENCY_PLUS1, 0);
 	status_t status = send_command(s, W5_DEC_ENC_PIC, true, "DEC_PIC");
 	if (status != B_OK)
@@ -2720,6 +2891,35 @@ stream_pic_issue(stream_state& st)
 	st.starved = false;
 	st.issued = system_time();
 	return B_OK;
+}
+
+
+// Decode timing for the syslog (2026-12-04, VCE clock work): average time
+// from DEC_PIC issue to its result (an upper bound of the VPU time: it
+// also holds the time until the caller asks for the result) and average
+// flush + copy-out per fetched frame, with the VCE clock set at attach.
+static const uint32 kStreamTimingEvery = 600;	// frames, ~20 s at 30 fps
+
+
+static void
+stream_log_timing(const stream_state& st, const char* when)
+{
+	if (st.decoded == 0)
+		return;
+	uint64 decUs100 = (uint64)st.decodeUs * 100 / st.decoded;
+	uint64 copyUs100 = st.fetched != 0
+		? (uint64)st.copyUs * 100 / st.fetched : 0;
+	INFO("stream timing (%s): %" B_PRIu32 " decoded, DEC_PIC %" B_PRIu64
+		".%02" B_PRIu64 " ms/frame avg, flush+copy %" B_PRIu64 ".%02" B_PRIu64
+		" ms/frame over %" B_PRIu32 " fetched, %" B_PRIu32 "x%" B_PRIu32
+		", VCE %" B_PRIu32 " MHz; %" B_PRIu32 " displayed, %" B_PRIu32
+		" dropped, %" B_PRIu32 " errors, %" B_PRIu32 " skipped, %" B_PRIu32
+		" flushes, %" B_PRIu32 " PTS-full, longest idle %" B_PRId64 " ms\n",
+		when, st.decoded,
+		decUs100 / 100000, (decUs100 / 1000) % 100,
+		copyUs100 / 100000, (copyUs100 / 1000) % 100, st.fetched,
+		st.picW, st.picH, wave511_syscrg_vce_mhz(), st.displayed, st.dropped,
+		st.errors, st.skipped, st.flushes, st.ptsFull, st.maxIdle / 1000);
 }
 
 
@@ -2742,6 +2942,8 @@ stream_pic_result(stream_state& st)
 
 	if (decoded >= 0 && (uint32)decoded < st.fbCount) {
 		st.decoded++;
+		if (st.decoded % kStreamTimingEvery == 0)
+			stream_log_timing(st, "running");
 		uint32 flags = 0;
 		int64 pts = 0;
 		if (st.ptsCount > 0) {
@@ -2757,8 +2959,19 @@ stream_pic_result(stream_state& st)
 		st.fbPts[decoded] = pts;
 		st.fbFlags[decoded] = flags;
 		st.fbPicType[decoded] = picType;
-	} else if (success != 1) {
-		st.errors++;
+	} else {
+		if (decoded == kDecodedIndexSkip) {
+			// The firmware consumed an access unit without a picture
+			// (wave5 DECODED_IDX_FLAG_SKIP): its PTS goes too, or every
+			// later picture would carry the previous unit's PTS.
+			st.skipped++;
+			if (st.ptsCount > 0) {
+				st.ptsHead = (st.ptsHead + 1) % kPtsSlots;
+				st.ptsCount--;
+			}
+		}
+		if (success != 1)
+			st.errors++;
 	}
 	if (display >= 0 && (uint32)display < st.fbCount) {
 		if (st.qCount < kMaxFbs) {
@@ -2775,7 +2988,7 @@ stream_pic_result(stream_state& st)
 		}
 		st.displayed++;
 	}
-	if ((notification & SEQ_CHANGE_ENABLE_ALL_AVC) != 0) {
+	if ((notification & seq_change_mask(st.s)) != 0) {
 		INFO("stream: sequence change (notification %#" B_PRIx32 ")\n",
 			notification);
 		st.seqChanged = true;
@@ -2981,7 +3194,35 @@ stream_flush(stream_state& st)
 			return stream_fail(st, status, "flush create");
 		return B_OK;
 	}
-	stream_reset_ring(st);
+	// Keep the ring where the firmware stopped reading (2026-12-06). The
+	// firmware does not take a rewound W5_BS_RD_PTR after FLUSH_INSTANCE:
+	// it went on reading at its own position, so after every seek it
+	// decoded stale bytes of the last pass and then data the host was
+	// overwriting (garbage pictures, too many pictures, and after a few
+	// thousand frames a DEC_PIC that never ended). wave5 does the same
+	// as here after a flush: read pointer from GET_BS_RD_PTR, write
+	// pointer = read pointer (streamoff_output() in wave5-vpu-dec.c).
+	uint32 rdPtr = query_rd_ptr(s, 0);
+	if (rdPtr == st.ring.start + st.ring.size)
+		rdPtr = st.ring.start;
+	if (rdPtr < st.ring.start || rdPtr >= st.ring.start + st.ring.size) {
+		ERROR("stream: FLUSH: read pointer %#" B_PRIx32 " outside the ring; "
+			"recreating the instance\n", rdPtr);
+		stream_destroy_instance(st);
+		if (st.keepDma)
+			return stream_fail(st, B_TIMED_OUT, "flush destroy");
+		stream_free_frames(st);
+		st.fbCount = 0;
+		st.clearMask = 0;
+		st.seqChanged = false;
+		status = stream_create_instance(st);
+		if (status != B_OK)
+			return stream_fail(st, status, "flush create");
+		st.flushes++;
+		return B_OK;
+	}
+	stream_reset_ring_at(st, rdPtr);
+	st.flushes++;
 	if (st.phase == WAVE511_PHASE_END && !st.seqChanged)
 		st.phase = WAVE511_PHASE_READY;
 	return B_OK;
@@ -3257,6 +3498,31 @@ wave511_stream_release(void)
 }
 
 
+// LOAD_FIRMWARE when the firmware was started once but is not running
+// (a failed recovery): try the recovery again if no stream holds the VPU.
+status_t
+wave511_stream_recover_idle(void)
+{
+	mutex_lock(&sStreamLock);
+	status_t status = B_BUSY;
+	if (!sStream.active && atomic_get(&sDecodeBusy) == 0) {
+		bool stopped = false;
+		status = wave511_firmware_recover(stopped);
+		sRecoveries++;
+	} else if (!sStream.active && sStream.wedged) {
+		bool stopped = false;
+		status = wave511_firmware_recover(stopped);
+		sRecoveries++;
+		if (stopped) {
+			sStream.wedged = false;
+			atomic_set(&sDecodeBusy, 0);
+		}
+	}
+	mutex_unlock(&sStreamLock);
+	return status;
+}
+
+
 void
 wave511_stream_shutdown(void)
 {
@@ -3265,6 +3531,9 @@ wave511_stream_shutdown(void)
 	mutex_lock(&sStreamLock);
 	dma_cache_flush();
 	mutex_unlock(&sStreamLock);
+	// Pool blocks a wedged stream kept stay allocated in the pool (the
+	// module is built into the kernel and is never unloaded).
+	dma_pool_release();
 }
 
 
@@ -3337,6 +3606,18 @@ stream_control_locked(uint32 op, void* buffer, size_t length)
 		}
 		case WAVE511_STREAM_FLUSH:
 			return stream_flush(sStream);
+		case WAVE511_STREAM_TEST_WEDGE:
+			// Test hook (2026-12-06): treat the stream as hung right now,
+			// a command possibly still in flight, so closing it runs the
+			// recovery (VPU reset + firmware restart) for real.
+			if (!sStream.active)
+				return B_NOT_ALLOWED;
+			INFO("stream: TEST_WEDGE in phase %" B_PRIu32 "\n",
+				sStream.phase);
+			sStream.keepDma = true;
+			sStream.lastError = B_TIMED_OUT;
+			sStream.phase = WAVE511_PHASE_FAILED;
+			return B_OK;
 		case WAVE511_STREAM_INFO:
 		{
 			if (buffer == NULL || length < sizeof(wave511_stream_info)
@@ -3355,7 +3636,13 @@ status_t
 wave511_stream_control(uint32 op, void* buffer, size_t length)
 {
 	mutex_lock(&sStreamLock);
+	bigtime_t now = system_time();
+	if (sStream.active && sStream.lastCall != 0
+		&& now - sStream.lastCall > sStream.maxIdle)
+		sStream.maxIdle = now - sStream.lastCall;
 	status_t status = stream_control_locked(op, buffer, length);
+	if (sStream.active)
+		sStream.lastCall = system_time();
 	mutex_unlock(&sStreamLock);
 	return status;
 }

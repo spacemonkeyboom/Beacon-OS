@@ -203,6 +203,9 @@ ieee80211_ifattach(struct ifnet *ifp)
 #endif
 
 	task_set(&ic->ic_rtm_80211info_task, ieee80211_rtm_80211info_task, ic);
+#ifdef __HAIKU__
+	task_set(&ic->ic_haiku_scan_task, ieee80211_haiku_scan_done_task, ic);
+#endif
 	ieee80211_set_link_state(ic, LINK_STATE_DOWN);
 
 	timeout_set(&ic->ic_bgscan_timeout, ieee80211_bgscan_timeout, ifp);
@@ -214,6 +217,9 @@ ieee80211_ifdetach(struct ifnet *ifp)
 	struct ieee80211com *ic = (void *)ifp;
 
 	task_del(systq, &ic->ic_rtm_80211info_task);
+#ifdef __HAIKU__
+	task_del(systq, &ic->ic_haiku_scan_task);
+#endif
 	timeout_del(&ic->ic_bgscan_timeout);
 
 #ifndef __HAIKU__

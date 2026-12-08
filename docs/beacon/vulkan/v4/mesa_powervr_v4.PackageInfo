@@ -1,0 +1,21 @@
+name			mesa_powervr
+version			26.2.8-102
+architecture	riscv64
+summary			"Mesa Vulkan driver for the PowerVR BXE-4-32 GPU of the JH7110 (riscv64 build by Beacon)"
+description		"Mesa 26.2.8 imagination (pvr) Vulkan driver with RenkuOS' Haiku winsys on the powervr_jh7110 kernel driver (API v2), with Haiku window-system integration (VK_KHR_surface + VK_KHR_swapchain on a BView through VK_EXT_headless_surface + VkHaikuSurfaceCreateInfoMESA, from the haiku-pi project; header develop/headers/vulkan/vk_haiku_surface.h). Installed in add-ons/vulkan/icd.d, where the Vulkan loader finds it. Mesa does not list the BXE-4-32 as conformant; Beacon ships it as the system Vulkan driver on the JH7110, so it loads without PVR_I_WANT_A_BROKEN_VULKAN_DRIVER (one info line on stderr; MESA_VK_IGNORE_CONFORMANCE_WARNING=1 silences it). On machines without the GPU it finds no device and does nothing."
+packager		"Beacon <https://github.com/spacemonkeyboom/Beacon-OS>"
+vendor			"Beacon"
+copyrights		{ "2022 Imagination Technologies Ltd." "2026 The RenkuOS authors" "2026 Haiku, Inc. (haiku-pi WSI)" }
+licenses		{ "MIT" }
+urls			{ "https://www.mesa3d.org/" "https://github.com/RenkuOS/Source" "https://github.com/haiku-pi/mesa" "https://github.com/spacemonkeyboom/Beacon-OS" }
+provides {
+	mesa_powervr = 26.2.8
+}
+requires {
+	haiku >= r1~beta6_hrev60441
+	vulkan_loader >= 1.4.367-101
+	lib:libstdc++ >= 6
+	lib:libz >= 1
+	lib:libzstd >= 1
+	lib:libexpat >= 1
+}

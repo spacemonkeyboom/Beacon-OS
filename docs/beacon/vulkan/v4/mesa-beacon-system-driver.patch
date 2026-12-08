@@ -1,0 +1,87 @@
+--- a/src/imagination/vulkan/pvr_physical_device.c	2026-12-04 23:15:50.077750141 -0500
++++ b/src/imagination/vulkan/pvr_physical_device.c	2026-12-05 01:29:29.015079822 -0500
+@@ -14,6 +14,8 @@
+ 
+ #include "util/detect_os.h"
+ #if DETECT_OS_HAIKU
++#include <stdio.h>
++#include "util/u_debug.h"
+ #include "winsys/haiku/pvr_haiku_public.h"
+ #else
+ #include <sys/sysmacros.h>
+@@ -1186,6 +1188,24 @@
+    if (result != VK_SUCCESS)
+       goto err_pvr_winsys_destroy;
+ 
++#if DETECT_OS_HAIKU
++   /* Beacon: Mesa does not call this conformant; Beacon ships it as the
++    * system Vulkan driver on the JH7110 (BXE-4-32, BVNC 36.50.54.182), so
++    * applications and zink find it without PVR_I_WANT_A_BROKEN_VULKAN_DRIVER.
++    * Other unconformant cores still need the variable. One info line per
++    * process (MESA_VK_IGNORE_CONFORMANCE_WARNING=1 silences it).
++    */
++   if (pvr_get_packed_bvnc(&pdevice->dev_info) == PVR_BVNC_PACK(36, 50, 54, 182)) {
++      static bool beacon_info_printed = false;
++      if (!beacon_info_printed &&
++          !debug_get_bool_option("MESA_VK_IGNORE_CONFORMANCE_WARNING", false)) {
++         beacon_info_printed = true;
++         fprintf(stderr, "INFO: powervr: %s (JH7110) is Beacon's system Vulkan "
++                         "driver; Mesa does not list it as conformant.\n",
++                 pdevice->dev_info.ident.public_name);
++      }
++   } else
++#endif
+    if (!pvr_device_is_conformant(&pdevice->dev_info)) {
+       if (!os_get_option("PVR_I_WANT_A_BROKEN_VULKAN_DRIVER")) {
+          result = vk_errorf(instance,
+--- a/src/egl/drivers/haiku/egl_haiku.cpp	2026-12-04 23:15:50.145751788 -0500
++++ b/src/egl/drivers/haiku/egl_haiku.cpp	2026-12-05 01:30:01.515639617 -0500
+@@ -59,6 +59,39 @@
+ 
+ extern "C" {
+ #include "target-helpers/inline_sw_helper.h"
++
++#include <unistd.h>
++#include "util/u_debug.h"
++
++/* Beacon: on the JH7110 the PowerVR GPU's Vulkan driver (mesa_powervr) is the
++ * system Vulkan driver, and GL through zink is several times faster than
++ * softpipe (GLTeapot ~180 fps vs ~27). So when neither GALLIUM_DRIVER nor
++ * LIBGL_ALWAYS_SOFTWARE is set and the GPU's device node exists, try zink
++ * first; if zink finds no usable Vulkan device (no loader or ICD, GPU failed
++ * to start) fall back to the normal list (softpipe). Machines without the
++ * node (VisionFive 2 Lite / JH7110S with the GPU driver off, other boards)
++ * go straight to softpipe without loading Vulkan at all.
++ * GALLIUM_DRIVER=softpipe or LIBGL_ALWAYS_SOFTWARE=1 opt a process out.
++ */
++#define BEACON_ZINK_DEVICE_NODE "/dev/gpu/powervr_jh7110"
++
++static struct pipe_screen *
++beacon_haiku_screen_create(struct sw_winsys *winsys)
++{
++#if defined(GALLIUM_ZINK)
++   const char *driver = getenv("GALLIUM_DRIVER");
++   if ((driver == NULL || driver[0] == '\0')
++       && !debug_get_bool_option("LIBGL_ALWAYS_SOFTWARE", false)
++       && access(BEACON_ZINK_DEVICE_NODE, F_OK) == 0) {
++      struct pipe_screen *screen = sw_screen_create_named(winsys, "zink");
++      if (screen != NULL)
++         return screen;
++      fprintf(stderr, "EGL: zink found no usable Vulkan device, "
++                      "using softpipe\n");
++   }
++#endif
++   return sw_screen_create(winsys);
++}
+ }
+ 
+ #if MESA_DEBUG
+@@ -624,7 +657,7 @@
+    disp->DriverData = (void *)hgl_dpy;
+ 
+    struct sw_winsys *winsys = hgl_create_sw_winsys();
+-   struct pipe_screen *screen = sw_screen_create(winsys);
++   struct pipe_screen *screen = beacon_haiku_screen_create(winsys);
+    hgl_dpy->disp = hgl_create_display(screen);
+    // zink renders with Vulkan and only presents through Vulkan swapchains
+    hgl_dpy->read_back = screen != NULL

@@ -27,6 +27,9 @@
 #include <AutoDeleter.h>
 #include <JobQueue.h>
 
+#include <MediaFile.h>
+#include <MediaTrack.h>
+
 #include "Attributes.h"
 #include "Commands.h"
 #include "FSUtils.h"
@@ -119,6 +122,88 @@ ScaleBitmap(BBitmap* source, BBitmap& dest, BSize size, color_space colorSpace)
 }
 
 
+
+/*!	Beacon: one frame of a video file as a B_RGB32 bitmap, for the
+	thumbnail. Decodes through the Media Kit (the FFmpeg add-on, H.264 on
+	the Wave511 where present). Takes a frame at about 10% of the duration
+	(past black lead-ins), falls back to the first frame.
+*/
+static BBitmap*
+GrabVideoFrame(BFile* file)
+{
+	BMediaFile mediaFile(file);
+	if (mediaFile.InitCheck() != B_OK)
+		return NULL;
+
+	for (int32 i = 0; i < mediaFile.CountTracks(); i++) {
+		BMediaTrack* track = mediaFile.TrackAt(i);
+		if (track == NULL)
+			continue;
+		media_format format;
+		if (track->EncodedFormat(&format) != B_OK
+			|| format.type != B_MEDIA_ENCODED_VIDEO) {
+			mediaFile.ReleaseTrack(track);
+			continue;
+		}
+
+		format.Clear();
+		format.type = B_MEDIA_RAW_VIDEO;
+		format.u.raw_video = media_raw_video_format::wildcard;
+		format.u.raw_video.display.format = B_RGB32;
+		if (track->DecodedFormat(&format) != B_OK
+			|| format.u.raw_video.display.format != B_RGB32) {
+			mediaFile.ReleaseTrack(track);
+			return NULL;
+		}
+		const uint32 width = format.u.raw_video.display.line_width;
+		const uint32 height = format.u.raw_video.display.line_count;
+		if (width == 0 || height == 0 || width > 8192 || height > 8192) {
+			mediaFile.ReleaseTrack(track);
+			return NULL;
+		}
+
+		// Beacon: the frame must be known to app_server, because
+		// ScaleBitmap() draws it with BView::DrawBitmap() into an
+		// offscreen view; a B_BITMAP_NO_SERVER_LINK bitmap has no server
+		// token, so nothing was drawn and video thumbnails came out blank.
+		BBitmap* frame = new(std::nothrow) BBitmap(
+			BRect(0, 0, width - 1, height - 1), 0, B_RGB32);
+		if (frame == NULL || frame->InitCheck() != B_OK
+			|| (uint32)frame->BytesPerRow()
+				!= format.u.raw_video.display.bytes_per_row) {
+			delete frame;
+			mediaFile.ReleaseTrack(track);
+			return NULL;
+		}
+
+		bigtime_t duration = track->Duration();
+		if (duration > 2000000) {
+			bigtime_t when = duration / 10;
+			if (track->SeekToTime(&when, B_MEDIA_SEEK_CLOSEST_BACKWARD)
+					!= B_OK) {
+				when = 0;
+				track->SeekToTime(&when);
+			}
+		}
+
+		int64 frameCount = 1;
+		media_header header;
+		status_t status = track->ReadFrames(frame->Bits(), &frameCount,
+			&header);
+		mediaFile.ReleaseTrack(track);
+		if (status != B_OK || frameCount < 1) {
+			delete frame;
+			return NULL;
+		}
+		// Video frames have no alpha; make the thumbnail opaque.
+		uint8* bits = (uint8*)frame->Bits();
+		for (int32 j = 3; j < (int32)frame->BitsLength(); j += 4)
+			bits[j] = 255;
+		return frame;
+	}
+	return NULL;
+}
+
 class GenerateThumbnailJob : public BSupportKit::BJob {
 public:
 	GenerateThumbnailJob(Model* model, const BFile& file,
@@ -165,16 +250,24 @@ private:
 status_t
 GenerateThumbnailJob::Execute()
 {
-	BBitmapStream imageStream;
-	status_t status = BTranslatorRoster::Default()->Translate(fFile, NULL, NULL,
-		&imageStream, B_TRANSLATOR_BITMAP, 0, fMimeType);
-	if (status != B_OK)
-		return status;
+	BBitmap* image = NULL;
+	status_t status;
+	if (fMimeType.IStartsWith("video")) {
+		// Beacon: video thumbnails from one decoded frame
+		image = GrabVideoFrame(fFile);
+		if (image == NULL)
+			return B_NOT_SUPPORTED;
+	} else {
+		BBitmapStream imageStream;
+		status = BTranslatorRoster::Default()->Translate(fFile, NULL, NULL,
+			&imageStream, B_TRANSLATOR_BITMAP, 0, fMimeType);
+		if (status != B_OK)
+			return status;
 
-	BBitmap* image;
-	status = imageStream.DetachBitmap(&image);
-	if (status != B_OK)
-		return status;
+		status = imageStream.DetachBitmap(&image);
+		if (status != B_OK)
+			return status;
+	}
 
 	// we have translated the image file into a BBitmap
 
@@ -215,8 +308,10 @@ GenerateThumbnailJob::Execute()
 		BBitmap* thumbPointer = &thumb;
 		BBitmapStream thumbStream(thumbPointer);
 		BMallocIO stream;
+		// Beacon: keep the status_t; "== B_OK" here turned success into 1,
+		// so the WebP thumbnail attribute was never written.
 		status = BTranslatorRoster::Default()->Translate(&thumbStream,
-			NULL, NULL, &stream, B_WEBP_FORMAT) == B_OK;
+			NULL, NULL, &stream, B_WEBP_FORMAT);
 		if (thumbStream.DetachBitmap(&thumbPointer) == B_OK && status == B_OK) {
 			// write WebP image data into an attribute
 			status = fFile->WriteAttr(kAttrThumbnail, B_RAW_TYPE, 0,
@@ -401,9 +496,10 @@ bool
 ShouldGenerateThumbnail(const char* type)
 {
 	// check generate thumbnail setting,
-	// mime type must be an image (for now)
+	// mime type must be an image or (Beacon) a video
 	return TrackerSettings().GenerateImageThumbnails()
-		&& type != NULL && BString(type).IStartsWith("image");
+		&& type != NULL && (BString(type).IStartsWith("image")
+			|| BString(type).IStartsWith("video"));
 }
 
 

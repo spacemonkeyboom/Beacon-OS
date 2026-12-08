@@ -1,0 +1,21 @@
+name			mesa_powervr
+version			26.2.8-100
+architecture	riscv64
+summary			"Mesa Vulkan driver for the PowerVR BXE-4-32 GPU of the JH7110 (riscv64 build by Beacon)"
+description		"Mesa 26.2.8 imagination (pvr) Vulkan driver with RenkuOS' Haiku winsys on the powervr_jh7110 kernel driver (API v2). Mesa does not call it conformant yet: it loads only with PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1."
+packager		"Beacon <https://github.com/spacemonkeyboom/Beacon-OS>"
+vendor			"Beacon"
+copyrights		{ "2022 Imagination Technologies Ltd." "2026 The RenkuOS authors" }
+licenses		{ "MIT" }
+urls			{ "https://www.mesa3d.org/" "https://github.com/RenkuOS/Source" "https://github.com/spacemonkeyboom/Beacon-OS" }
+provides {
+	mesa_powervr = 26.2.8
+}
+requires {
+	haiku >= r1~beta6_hrev60441
+	vulkan_loader
+	lib:libstdc++ >= 6
+	lib:libz >= 1
+	lib:libzstd >= 1
+	lib:libexpat >= 1
+}

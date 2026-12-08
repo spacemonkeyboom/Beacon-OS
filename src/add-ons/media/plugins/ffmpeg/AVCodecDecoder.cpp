@@ -362,17 +362,38 @@ AVCodecDecoder::_ResetTempPacket()
 }
 
 
+// Beacon: riscv64 has FFmpeg 4.3 (libavcodec 58), before the AVChannelLayout
+// API (59.24) and AV_FRAME_FLAG_INTERLACED (60.x). Old spellings below.
+#define BEACON_OLD_FFMPEG_API \
+	(LIBAVCODEC_VERSION_INT < AV_VERSION_INT(59, 24, 100))
+
+#if BEACON_OLD_FFMPEG_API
+#	define FRAME_IS_INTERLACED(frame) ((frame)->interlaced_frame != 0)
+#else
+#	define FRAME_IS_INTERLACED(frame) \
+		(((frame)->flags & AV_FRAME_FLAG_INTERLACED) != 0)
+#endif
+
+
 static int
 get_channel_count(AVCodecContext* context)
 {
+#if BEACON_OLD_FFMPEG_API
+	return context->channels;
+#else
 	return context->ch_layout.nb_channels;
+#endif
 }
 
 
 static void
 set_channel_count(AVCodecContext* context, int count)
 {
+#if BEACON_OLD_FFMPEG_API
+	context->channels = count;
+#else
 	context->ch_layout.nb_channels = count;
+#endif
 }
 
 
@@ -454,6 +475,17 @@ AVCodecDecoder::_NegotiateAudioOutputFormat(media_format* inOutFormat)
 	// sets the passed pointer to NULL
 	swr_free(&fResampleContext);
 	if (av_sample_fmt_is_planar(fCodecContext->sample_fmt)) {
+#if BEACON_OLD_FFMPEG_API
+		int64_t layout = fCodecContext->channel_layout != 0
+			? (int64_t)fCodecContext->channel_layout
+			: av_get_default_channel_layout(fCodecContext->channels);
+		fResampleContext = swr_alloc_set_opts(NULL,
+			layout, fCodecContext->request_sample_fmt,
+			fCodecContext->sample_rate,
+			layout, fCodecContext->sample_fmt,
+			fCodecContext->sample_rate,
+			0, NULL);
+#else
 		swr_alloc_set_opts2(&fResampleContext,
 			&fCodecContext->ch_layout,
 			fCodecContext->request_sample_fmt,
@@ -462,6 +494,7 @@ AVCodecDecoder::_NegotiateAudioOutputFormat(media_format* inOutFormat)
 			fCodecContext->sample_fmt,
 			fCodecContext->sample_rate,
 			0, NULL);
+#endif
 		swr_init(fResampleContext);
 	}
 
@@ -1645,7 +1678,7 @@ AVCodecDecoder::_DeinterlaceAndColorConvertVideoFrame()
 	AVFrame deinterlacedPicture;
 	bool useDeinterlacedPicture = false;
 
-	if (fRawDecodedPicture->flags & AV_FRAME_FLAG_INTERLACED) {
+	if (FRAME_IS_INTERLACED(fRawDecodedPicture)) {
 		AVFrame rawPicture;
 		rawPicture.data[0] = fRawDecodedPicture->data[0];
 		rawPicture.data[1] = fRawDecodedPicture->data[1];
@@ -1741,7 +1774,7 @@ AVCodecDecoder::_DeinterlaceAndColorConvertVideoFrame()
 		}
 	}
 
-	if (fRawDecodedPicture->flags & AV_FRAME_FLAG_INTERLACED)
+	if (FRAME_IS_INTERLACED(fRawDecodedPicture))
 		av_freep(&deinterlacedPicture.data[0]);
 
 	return B_OK;

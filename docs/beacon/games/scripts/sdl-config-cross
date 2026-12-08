@@ -1,0 +1,8 @@
+#!/bin/sh
+# Beacon games: sdl-config (sdl12-compat) for the cross sysroot.
+case "$1" in
+--version) echo 1.2.68 ;;
+--cflags) exec pkg-config --cflags sdl12_compat ;;
+--libs) exec pkg-config --libs sdl12_compat ;;
+--prefix) echo /boot/system ;;
+esac

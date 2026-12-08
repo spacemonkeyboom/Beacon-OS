@@ -59,6 +59,7 @@
 #include <user_mutex.h>
 #include <vfs.h>
 #include <vm/vm.h>
+#include <vm/beacon_dma_pool.h>
 #include <boot/kernel_args.h>
 
 #include "vm/VMAnonymousCache.h"
@@ -303,6 +304,10 @@ main2(void* /*unused*/)
 		SYSTEM_PROFILE_INTERVAL);
 #endif
 	boot_splash_init(sKernelArgs.boot_splash, sKernelArgs.boot_splash_panel);
+
+	// Beacon: take the contiguous DMA region below 4 GiB now, while
+	// physical memory is still unfragmented (vm/beacon_dma_pool.cpp).
+	beacon_dma_pool_init(&sKernelArgs);
 
 	commpage_init_post_cpus();
 #ifdef _COMPAT_MODE

@@ -1,0 +1,101 @@
+diff --git a/rott/rt_cfg.c b/rott/rt_cfg.c
+index cf462db..a3412ff 100644
+--- a/rott/rt_cfg.c
++++ b/rott/rt_cfg.c
+@@ -73,9 +73,9 @@ int MUvolume = 196;
+ int FXvolume = 196;
+ 
+ boolean mouseenabled = 1;
+-boolean usemouselook = 0;
++boolean usemouselook = 1; // Beacon: mouse look on by default
+ int inverse_mouse = 1; // set  to -1 to invert mouse
+-boolean sdl_fullscreen = 1;
++boolean sdl_fullscreen = 0; // Beacon: windowed by default
+ 
+ boolean joystickenabled = 0;
+ boolean joypadenabled = 0;
+diff --git a/rott/rt_in.c b/rott/rt_in.c
+index 1e03046..b3a0cfd 100644
+--- a/rott/rt_in.c
++++ b/rott/rt_in.c
+@@ -974,14 +974,15 @@ void IN_ReadControl(int player, ControlInfo *info)
+ 		case ctrl_Keyboard:
+ 			def = &KbdDefs;
+ 
+-			if (Keyboard[sc_UpArrow])
++			// Beacon: W/A/S/D work like the arrows in menus
++			if (Keyboard[sc_UpArrow] || Keyboard[sc_W])
+ 				my = motion_Up;
+-			else if (Keyboard[sc_DownArrow])
++			else if (Keyboard[sc_DownArrow] || Keyboard[sc_S])
+ 				my = motion_Down;
+ 
+-			if (Keyboard[sc_LeftArrow])
++			if (Keyboard[sc_LeftArrow] || Keyboard[sc_A])
+ 				mx = motion_Left;
+-			else if (Keyboard[sc_RightArrow])
++			else if (Keyboard[sc_RightArrow] || Keyboard[sc_D])
+ 				mx = motion_Right;
+ 
+ 			if (Keyboard[def->button0])
+diff --git a/rott/rt_menu.c b/rott/rt_menu.c
+index 2d96ae3..0678c3c 100644
+--- a/rott/rt_menu.c
++++ b/rott/rt_menu.c
+@@ -2020,6 +2020,9 @@ int HandleMenu(CP_iteminfo *item_i, CP_itemtype *items, void (*routine)(int w))
+ 
+ 		// Initial char - pass 1
+ 		key = getASCII();
++		// Beacon: W/A/S/D move the cursor, so they never jump to an item
++		if (key && strchr("WASDwasd", key))
++			key = 0;
+ 		if (key)
+ 		{
+ 			int ok = 0;
+@@ -2649,6 +2652,8 @@ void CP_OrderInfo(void)
+ 			case sc_PgUp:
+ 			case sc_UpArrow:
+ 			case sc_LeftArrow:
++			case sc_W: // Beacon
++			case sc_A:
+ 				if (page > 1)
+ 				{
+ 					page--;
+@@ -2660,6 +2665,8 @@ void CP_OrderInfo(void)
+ 			case sc_PgDn:
+ 			case sc_DownArrow:
+ 			case sc_RightArrow:
++			case sc_S: // Beacon
++			case sc_D:
+ 				if (page < maxpage)
+ 				{
+ 					page++;
+diff --git a/rott/rt_playr.c b/rott/rt_playr.c
+index d4b120f..ddc8af2 100644
+--- a/rott/rt_playr.c
++++ b/rott/rt_playr.c
+@@ -223,18 +223,20 @@ boolean RefreshPause = true;
+ 
+ boolean buttonpoll[NUMBUTTONS];
+ 
++// Beacon defaults: W/S move, A/D strafe, arrows turn, E use, Shift run,
++// Ctrl fire, Q aim (was A).
+ int buttonscan[NUMBUTTONS] = {
+-	sc_Control, sc_Alt,		   sc_RShift,	 sc_Space,	   sc_PgUp,
++	sc_Control, sc_Alt,		   sc_LShift,	 sc_E,		   sc_PgUp,
+ 	sc_PgDn,	sc_Enter,	   sc_Delete,	 sc_Home,	   sc_End,
+ 	sc_1,		sc_2,		   sc_3,		 sc_4,		   sc_CapsLock,
+-	sc_F12,		sc_Comma,	   sc_Period,	 sc_BackSpace, sc_A,
+-	sc_UpArrow, sc_RightArrow, sc_DownArrow, sc_LeftArrow, sc_Tab,
++	sc_F12,		sc_A,		   sc_D,		 sc_BackSpace, sc_Q,
++	sc_W,		sc_RightArrow, sc_S,		 sc_LeftArrow, sc_Tab,
+ 	sc_T,		sc_Z
+ };
+ 
+ int joyxmax = 0, joyymax = 0, joyxmin = 0, joyymin = 0;
+ 
+-int buttonmouse[6] = { bt_attack,	bt_strafe, di_north,
++int buttonmouse[6] = { bt_attack,	bt_use,	   di_north,
+ 					   bt_nobutton, bt_use,	   bt_nobutton };
+ 
+ int buttonjoy[8] = { bt_attack,	  bt_strafe,   bt_run,		bt_use,

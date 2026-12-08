@@ -1,0 +1,54 @@
+diff -ruN SDL2-2.32.10-vk2/src/video/haiku/SDL_bvideo.cc SDL2-2.32.10-vk3/src/video/haiku/SDL_bvideo.cc
+--- SDL2-2.32.10-vk2/src/video/haiku/SDL_bvideo.cc	2026-12-06 22:08:20.528483227 -0500
++++ SDL2-2.32.10-vk3/src/video/haiku/SDL_bvideo.cc	2026-12-07 17:00:59.607106652 -0500
+@@ -242,10 +242,25 @@
+ 	return 0;
+ }
+ 
++/* Beacon: put the pointer at a place in a window (screen coordinates from
++ * the window position, as SDL_BApp's relative mode uses them) */
++static void HAIKU_WarpMouse(SDL_Window *window, int x, int y)
++{
++	if (window == NULL)
++		return;
++	set_mouse_position(window->x + x, window->y + y);
++}
++
+ static int HAIKU_SetRelativeMouseMode(SDL_bool enabled)
+ {
++    /* Beacon: SDL calls this before it gives the window the mouse focus, so
++     * fall back to the keyboard focus; otherwise the event mask was never
++     * set and a pointer outside the window sent no motion at all. */
+     SDL_Window *window = SDL_GetMouseFocus();
+     if (!window) {
++      window = SDL_GetKeyboardFocus();
++    }
++    if (!window) {
+       return 0;
+     }
+ 
+@@ -262,6 +277,16 @@
+ 	}
+ 	bewin->Unlock();
+ 
++	/* Beacon: start captured with the pointer in the middle of the window
++	 * (relative motion is measured from there) and the cursor hidden. */
++	if (enabled) {
++		set_mouse_position(window->x + window->w / 2, window->y + window->h / 2);
++		if (!be_app->IsCursorHidden())
++			be_app->HideCursor();
++	} else if (be_app->IsCursorHidden()) {
++		be_app->ShowCursor();
++	}
++
+     return 0;
+ }
+ 
+@@ -276,6 +301,7 @@
+ 	mouse->ShowCursor = HAIKU_ShowCursor;
+ 	mouse->FreeCursor = HAIKU_FreeCursor;
+ 	mouse->SetRelativeMouseMode = HAIKU_SetRelativeMouseMode;
++	mouse->WarpMouse = HAIKU_WarpMouse; /* Beacon */
+ 
+ 	SDL_SetDefaultCursor(HAIKU_CreateDefaultCursor());
+ }

@@ -293,6 +293,12 @@ DynamicThreadVector::_ResizeVector(unsigned minimumSize)
 		fGeneration = new Generation;
 		if (fGeneration == NULL)
 			return B_NO_MEMORY;
+		// Beacon (2026-12-07): a new vector holds no stale blocks, so it is
+		// as new as the current generation. Starting at 0 made the thread's
+		// next access destroy every block of a DSO loaded after any TLS DSO
+		// was unloaded, including the block it had just written: threads
+		// started after a dlclose()/dlopen() lost their first TLS writes.
+		fGeneration->SetCounter(TLSBlockTemplates::Get().GetGeneration(-1));
 	}
 
 	*(Generation**)*fVector = fGeneration;

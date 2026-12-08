@@ -1,0 +1,22 @@
+--- a/src/doom/m_menu.c
++++ b/src/doom/m_menu.c
+@@ -1762,6 +1762,19 @@
+ 
+     // Keys usable within menu
+ 
++    // Beacon: the arrow keys always navigate menus as well, so menus keep
++    // working when the menu keys are rebound (Beacon defaults to W/A/S/D).
++    // Savegame names and y/n prompts are handled above, so letters typed
++    // there stay letters.
++    if (key == KEY_UPARROW)
++        key = key_menu_up;
++    else if (key == KEY_DOWNARROW)
++        key = key_menu_down;
++    else if (key == KEY_LEFTARROW)
++        key = key_menu_left;
++    else if (key == KEY_RIGHTARROW)
++        key = key_menu_right;
++
+     if (key == key_menu_down)
+     {
+         // Move down to next item

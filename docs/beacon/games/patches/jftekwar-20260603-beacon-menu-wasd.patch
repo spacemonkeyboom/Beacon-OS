@@ -1,0 +1,78 @@
+--- a/src/tekmsc.c
++++ b/src/tekmsc.c
+@@ -1980,8 +1980,8 @@
+                activemenu=255;
+           }
+      }
+-     else if (keystatus[0xc8] || keystatus[0x48]) {     // up arrow
+-          keystatus[0xc8]=keystatus[0x48]=0;
++     else if (keystatus[0xc8] || keystatus[0x48] || keystatus[0x11]) {     // up arrow, W (Beacon)
++          keystatus[0xc8]=keystatus[0x48]=keystatus[0x11]=0;
+           playsound( S_BOOP ,0,0,0,ST_IMMEDIATE);
+           tries=0;
+           while (tries < MAXSUBOPTIONS) {
+@@ -1996,8 +1996,8 @@
+                tries++;
+           }
+      }
+-     else if (keystatus[0xd0] || keystatus[0x50]) {     // down arrow
+-          keystatus[0xd0]=keystatus[0x50]=0;
++     else if (keystatus[0xd0] || keystatus[0x50] || keystatus[0x1F]) {     // down arrow, S (Beacon)
++          keystatus[0xd0]=keystatus[0x50]=keystatus[0x1F]=0;
+           playsound( S_BOOP ,0,0,0,ST_IMMEDIATE);
+           tries=0;
+           while (tries < MAXSUBOPTIONS) {
+@@ -2086,8 +2086,8 @@
+           }
+      }
+      else if (activemenu == 8 || activemenu == 9) {
+-          if (keystatus[0x4B] || keystatus[0xCB]) {    // left arrow key
+-               keystatus[0x4B]=keystatus[0xCB]=0;
++          if (keystatus[0x4B] || keystatus[0xCB] || keystatus[0x1E]) {    // left arrow key, A (Beacon)
++               keystatus[0x4B]=keystatus[0xCB]=keystatus[0x1E]=0;
+                switch (selopt) {
+                case 1:
+                     if (activemenu == 8) {
+@@ -2111,8 +2111,8 @@
+                }
+                playsound( S_MENUSOUND1 ,0,0,0,ST_IMMEDIATE);
+           }
+-          else if (keystatus[0x4D] || keystatus[0xCD]) {    // right arrow key
+-               keystatus[0x4D]=keystatus[0xCD]=0;
++          else if (keystatus[0x4D] || keystatus[0xCD] || keystatus[0x20]) {    // right arrow key, D (Beacon)
++               keystatus[0x4D]=keystatus[0xCD]=keystatus[0x20]=0;
+                switch (selopt) {
+                case 1:
+                     if (activemenu == 8) {
+@@ -2410,6 +2410,23 @@
+ 
+ char      debrief=0;
+ 
++
++// Beacon: on the mission selection screen W/A/S/D work like the arrow keys.
++static void
++missionwasd(void)
++{
++     static const unsigned char wasd[4][2] = {
++          { 0x11, 200 }, { 0x1E, 203 }, { 0x1F, 208 }, { 0x20, 205 } };
++     int i;
++
++     for( i=0; i<4; i++ ) {
++          if( keystatus[wasd[i][0]] ) {
++               keystatus[wasd[i][0]]=0;
++               keystatus[wasd[i][1]]=1;
++          }
++     }
++}
++
+ int
+ choosemission()
+ {
+@@ -2547,6 +2564,7 @@
+          if (handleevents() && quitevent) {
+              return 0;
+          }
++         missionwasd();
+      };
+ 
+      if( (keystatus[203] != 0) &&(!onlymission8) ) {         // LF

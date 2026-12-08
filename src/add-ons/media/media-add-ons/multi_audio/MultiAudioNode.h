@@ -218,6 +218,7 @@ private:
 			node_input* 		_FindInput(int32 destinationId);
 
 			const char*			_GetControlName(multi_mix_control& control);
+			bool				_DriverKeepsParameter(int32 id);
 			void 				_ProcessGroup(BParameterGroup* group,
 									int32 index, int32& numParameters);
 			void 				_ProcessMux(BDiscreteParameter* parameter,

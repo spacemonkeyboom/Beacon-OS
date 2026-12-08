@@ -1,0 +1,26 @@
+--- a/src/audio/haiku/SDL_haikuaudio.cc
++++ b/src/audio/haiku/SDL_haikuaudio.cc
+@@ -84,6 +84,23 @@
+     SDL_UnlockMutex(audio->mixer_lock);
+ }
+ 
++/* Beacon: an app that exits (exit() or return from main) with audio still
++   open and without SDL_Quit() hung forever in exit(): libmedia's static
++   MediaRosterUndertaker holds its init lock while it waits for the media
++   roster thread, and that thread needs the same lock to release the
++   BSoundPlayer's time source (BMediaRoster::Roster() in
++   ~TimeSourceObjectManager). Close SDL audio first from a static
++   destructor: libSDL2 depends on libmedia, so this one is registered later
++   and runs earlier, and it is unregistered if libSDL2 is unloaded.
++   SDL_AudioQuit() does nothing if audio is not running. */
++namespace {
++class HAIKUAUDIO_ExitCloser {
++public:
++    ~HAIKUAUDIO_ExitCloser() { SDL_AudioQuit(); }
++};
++}
++static HAIKUAUDIO_ExitCloser haikuaudio_exit_closer;
++
+ static void HAIKUAUDIO_CloseDevice(_THIS)
+ {
+     if (_this->hidden->audio_obj) {

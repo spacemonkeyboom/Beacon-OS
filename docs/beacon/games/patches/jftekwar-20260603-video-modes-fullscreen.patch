@@ -1,0 +1,313 @@
+Beacon: video mode menu (Options > Video mode: size, full screen/window,
+apply; saved to tekwar.ini) and Alt+Enter to toggle full screen; 960x540
+added to the standard modes (exact 2x to 1080p).
+
+diff -ruN base/jfbuild/include/baselayer.h work/jfbuild/include/baselayer.h
+--- a/jfbuild/include/baselayer.h	2026-12-07 14:13:13.175706899 -0500
++++ b/jfbuild/include/baselayer.h	2026-12-07 15:28:50.023918328 -0500
+@@ -43,6 +43,9 @@
+ // keys
+ #define KEYFIFOSIZ 64
+ extern char keystatus[256];
++// Beacon: set to 1 when Alt+Enter is pressed (the key press is not passed
++// on); the game toggles fullscreen and clears it.
++extern int altenterrequest;
+ extern int keyfifo[KEYFIFOSIZ];
+ extern unsigned char keyasciififo[KEYFIFOSIZ];
+ extern int keyfifoplc, keyfifoend;
+diff -ruN base/jfbuild/src/baselayer.c work/jfbuild/src/baselayer.c
+--- a/jfbuild/src/baselayer.c	2026-12-07 14:13:13.195707310 -0500
++++ b/jfbuild/src/baselayer.c	2026-12-07 15:28:55.632090812 -0500
+@@ -34,6 +34,7 @@
+ 
+ // keys
+ char keystatus[256];
++int altenterrequest = 0;	// Beacon: Alt+Enter seen, see baselayer.h
+ int keyfifo[KEYFIFOSIZ];
+ unsigned char keyasciififo[KEYFIFOSIZ];
+ int keyfifoplc, keyfifoend;
+@@ -160,7 +161,8 @@
+ 	static const int defaultres[][2] = {
+ 		{1920,1200}, {1920,1080}, {1600,1200}, {1680,1050}, {1600,900},
+ 		{1400,1050}, {1440,900},  {1366,768},  {1280,1024}, {1280,960},
+-		{1280,800},  {1280,720},  {1152,864},  {1024,768},  {800,600},
++		{1280,800},  {1280,720},  {1152,864},  {1024,768},  {960,540},
++		{800,600},
+ 		{640,480},   {640,400},   {320,240},   {320,200},   {0,0}
+ 	};
+ 	for (int i=0; defaultres[i][0]; i++) {
+diff -ruN base/jfbuild/src/sdlayer2.c work/jfbuild/src/sdlayer2.c
+--- a/jfbuild/src/sdlayer2.c	2026-12-07 14:13:13.207707557 -0500
++++ b/jfbuild/src/sdlayer2.c	2026-12-07 15:28:50.023918328 -0500
+@@ -1326,6 +1326,15 @@
+ 					}
+ 				}
+ 
++				// Beacon: Alt+Enter toggles fullscreen (handled by the game).
++				if (ev.key.type == SDL_KEYDOWN && !ev.key.repeat
++						&& (ev.key.keysym.scancode == SDL_SCANCODE_RETURN
++							|| ev.key.keysym.scancode == SDL_SCANCODE_KP_ENTER)
++						&& (ev.key.keysym.mod & KMOD_ALT)) {
++					altenterrequest = 1;
++					break;
++				}
++
+ 				// hook in the osd
+ 				if (code == OSD_CaptureKey(-1)) {
+ 					if (ev.key.type == SDL_KEYDOWN) {
+diff -ruN base/src/tekgame.c work/src/tekgame.c
+--- a/src/tekgame.c	2026-12-07 15:28:41.627659800 -0500
++++ b/src/tekgame.c	2026-12-07 15:30:42.047336360 -0500
+@@ -636,6 +636,7 @@
+      screenpeek=myconnectindex;
+      while( !gameover && !quitevent ) {
+         handleevents();
++        tekcheckaltenter();
+         OSD_DispatchQueued();
+           while( movefifoplc != movefifoend ) {
+                domovethings();
+diff -ruN base/src/tekmsc.c work/src/tekmsc.c
+--- a/src/tekmsc.c	2026-12-07 15:28:41.627659800 -0500
++++ b/src/tekmsc.c	2026-12-07 15:30:35.243130289 -0500
+@@ -35,6 +35,10 @@
+ #define   MAXSUBOPTIONS       6
+ 
+ char      headbobstr[13]={"HEAD BOB ON"};
++// Beacon: video mode menu (Options > Video mode)
++#define   MENUVIDEO           11
++char      vidresstr[24]={"640 X 480"};
++char      vidfsstr[24]={"FULL SCREEN"};
+ struct menu {
+      short x,y;
+      char proportional,shade,pal;
+@@ -64,8 +68,8 @@
+      //{-1,3,1,0,2,"SELECT MISSION",&menu[3][2],5,1},
+      {-1,4,1,0,2,"MOUSE SENSITIVITY",&menu[3][2],9,1},
+      {-1,5,1,0,2,"SOUND/MUSIC VOLUME",&menu[3][3],8,1},
+-     {-1,6,1,0,2,&headbobstr[0],NULL,0,1},
+-     {-1,3,1,0,2,NULL,NULL,0,1},
++     {-1,6,1,0,2,&headbobstr[0],&menu[3][4],0,1},
++     {-1,7,1,0,2,"VIDEO MODE",NULL,MENUVIDEO,1},
+      {-1,0,1,0,2,NULL,NULL,0,1}},
+     {{-1,5,1,0,3,"ABORT MISSION Y/N?",NULL,0,1},        // 4 QUIT TO DOS
+      {-1,0,1,0,2,NULL,NULL,0,1},
+@@ -108,7 +112,13 @@
+      {-1,0,1,0,2,NULL,NULL,0,1},
+      {-1,0,1,0,2,NULL,NULL,0,1},
+      {-1,0,1,0,2,NULL,NULL,0,1},
+-     {-1,0,1,0,2,NULL,NULL,0,1}}
++     {-1,0,1,0,2,NULL,NULL,0,1}},
++    {{-1,1,1,0,3,"VIDEO MODE",&menu[11][1],0,3},        // 11 VIDEO MODE (Beacon)
++     {-1,3,1,0,2,&vidresstr[0],&menu[11][2],0,3},
++     {-1,4,1,0,2,&vidfsstr[0],&menu[11][3],0,3},
++     {-1,6,1,0,2,"APPLY",NULL,0,3},
++     {-1,0,1,0,2,NULL,NULL,0,3},
++     {-1,0,1,0,2,NULL,NULL,0,3}}
+ };
+ int  lastselopt[16]={
+      1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1
+@@ -1737,6 +1747,131 @@
+     }
+ }
+ 
++/*
++ * Beacon: video mode menu and Alt+Enter.
++ * The sizes offered are the engine's standard modes that fit the desktop
++ * (fullscreen 8-bit modes are drawn at that size and scaled up to the whole
++ * screen by the GL shader, keeping the aspect ratio).
++ */
++static int vidpendx=640, vidpendy=480, vidpendfs;
++#define   MAXVIDLIST     32
++static int vidlist[MAXVIDLIST][2], vidlistcnt;
++
++static void
++vidmenulabels(void)
++{
++     sprintf(vidresstr,"%d X %d",vidpendx,vidpendy);
++     strcpy(vidfsstr,vidpendfs ? "FULL SCREEN" : "WINDOW");
++}
++
++static void
++vidmenuinit(void)
++{
++     int  i,j;
++
++     getvalidmodes();
++     vidlistcnt=0;
++     for (i=0 ; i < validmodecnt && vidlistcnt < MAXVIDLIST ; i++) {
++          if (validmode[i].bpp != 8 || validmode[i].fs != 1 || validmode[i].display != 0) {
++               continue;
++          }
++          if (validmode[i].xdim < 640 || validmode[i].ydim < 400 || (validmode[i].xdim&7)) {
++               continue;
++          }
++          for (j=0 ; j < vidlistcnt ; j++) {
++               if (vidlist[j][0] == validmode[i].xdim && vidlist[j][1] == validmode[i].ydim) {
++                    break;
++               }
++          }
++          if (j == vidlistcnt) {
++               vidlist[vidlistcnt][0]=validmode[i].xdim;
++               vidlist[vidlistcnt][1]=validmode[i].ydim;
++               vidlistcnt++;
++          }
++     }
++     vidpendx=xdim;
++     vidpendy=ydim;
++     vidpendfs=(fullscreen&255) != 0;
++     vidmenulabels();
++}
++
++static void
++vidmenustep(int dir)
++{
++     int  i,cur=-1;
++
++     if (vidlistcnt == 0) {
++          return;
++     }
++     for (i=0 ; i < vidlistcnt ; i++) {
++          if (vidlist[i][0] == vidpendx && vidlist[i][1] == vidpendy) {
++               cur=i;
++               break;
++          }
++     }
++     if (cur < 0) {
++          // not a listed size (e.g. a hand-made window size): go to the
++          // nearest listed one in the chosen direction
++          for (i=0 ; i < vidlistcnt ; i++) {
++               if (vidlist[i][0]*vidlist[i][1] > vidpendx*vidpendy) {
++                    break;
++               }
++          }
++          cur=(dir > 0) ? i : i-1;
++     }
++     else {
++          cur+=dir;
++     }
++     if (cur < 0) {
++          cur=vidlistcnt-1;
++     }
++     if (cur >= vidlistcnt) {
++          cur=0;
++     }
++     vidpendx=vidlist[cur][0];
++     vidpendy=vidlist[cur][1];
++     vidmenulabels();
++}
++
++int
++tekvideomode(int newx, int newy, int newfs)
++{
++     int  newbpp=bpp;
++
++     if (checkvideomode(&newx,&newy,newbpp,newfs,0) < 0) {
++          buildprintf("video: %dx%d %s not available\n",newx,newy,newfs ? "fullscreen" : "windowed");
++          return -1;
++     }
++     if (setgamemode(newfs,newx,newy,newbpp)) {
++          buildputs("video: mode change failed, going back\n");
++          setgamemode(fullscreen,xdimgame,ydimgame,bppgame);
++          setup3dscreen();
++          return -1;
++     }
++     xdimgame=newx;
++     ydimgame=newy;
++     bppgame=newbpp;
++     fullscreen=newfs;
++     setup3dscreen();
++     redrawborders=1;
++     teksavesetup();
++     return 0;
++}
++
++// Alt+Enter: switch between window and full screen at the same size
++void
++tekcheckaltenter(void)
++{
++     if (!altenterrequest) {
++          return;
++     }
++     altenterrequest=0;
++     tekvideomode(xdim,ydim,!(fullscreen&255));
++     if (activemenu == MENUVIDEO) {
++          vidmenuinit();
++     }
++}
++
+ void
+ domenu(void)
+ {
+@@ -2038,6 +2173,9 @@
+                activemenu=mptr->tomenu;
+                selopt=lastselopt[activemenu];
+                redrawborders=1;
++               if (activemenu == MENUVIDEO) {
++                    vidmenuinit();
++               }
+           }
+           else {
+                switch (activemenu) {
+@@ -2063,6 +2201,19 @@
+                case 5:                                 // day/night mission
+                     loadnewgame=selopt;
+                     break;
++               case MENUVIDEO:                         // Beacon: video mode
++                    if (selopt == 1) {
++                         vidmenustep(1);
++                    }
++                    else if (selopt == 2) {
++                         vidpendfs^=1;
++                         vidmenulabels();
++                    }
++                    else if (selopt == 3) {
++                         tekvideomode(vidpendx,vidpendy,vidpendfs);
++                         vidmenuinit();
++                    }
++                    break;
+                case 6:                                 // load game
+                     stopallsounds();
+                     if( option[4] == 0 ) {
+@@ -2087,6 +2238,22 @@
+                }
+           }
+      }
++     else if (activemenu == MENUVIDEO) {                  // Beacon: video mode
++          if (keystatus[0x4B] || keystatus[0xCB] || keystatus[0x1E]
++             || keystatus[0x4D] || keystatus[0xCD] || keystatus[0x20]) {
++               int dir=(keystatus[0x4D] || keystatus[0xCD] || keystatus[0x20]) ? 1 : -1;
++               keystatus[0x4B]=keystatus[0xCB]=keystatus[0x1E]=0;
++               keystatus[0x4D]=keystatus[0xCD]=keystatus[0x20]=0;
++               if (selopt == 1) {
++                    vidmenustep(dir);
++               }
++               else if (selopt == 2) {
++                    vidpendfs^=1;
++                    vidmenulabels();
++               }
++               playsound( S_MENUSOUND1 ,0,0,0,ST_IMMEDIATE);
++          }
++     }
+      else if (activemenu == 8 || activemenu == 9) {
+           if (keystatus[0x4B] || keystatus[0xCB] || keystatus[0x1E]) {    // left arrow key, A (Beacon)
+                keystatus[0x4B]=keystatus[0xCB]=keystatus[0x1E]=0;
+@@ -2600,6 +2767,7 @@
+          if (handleevents() && quitevent) {
+              return 0;
+          }
++         tekcheckaltenter();
+          missionwasd();
+      };
+ 
+diff -ruN base/src/tekwar.h work/src/tekwar.h
+--- a/src/tekwar.h	2026-12-07 15:28:41.627659800 -0500
++++ b/src/tekwar.h	2026-12-07 15:30:35.243130289 -0500
+@@ -40,6 +40,8 @@
+ #define   MAXTOGGLES          16
+ #define   MAXGAMESTUFF        16
+ extern int fullscreen, xdimgame, ydimgame, bppgame;
++int  tekvideomode(int newx, int newy, int newfs);
++void tekcheckaltenter(void);
+ extern int forcesetup;
+ extern unsigned char option[NUMOPTIONS];
+ extern int keys[NUMKEYS];

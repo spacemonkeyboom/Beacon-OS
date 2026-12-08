@@ -1,0 +1,72 @@
+diff --git a/rott/rt_datadir.c b/rott/rt_datadir.c
+index fdd868a..10719a0 100644
+--- a/rott/rt_datadir.c
++++ b/rott/rt_datadir.c
+@@ -26,6 +26,21 @@
+ #include <pwd.h>
+ #endif
+ 
++#ifdef __HAIKU__
++#include <FindDirectory.h>
++
++// Beacon: Haiku directory for a find_directory() constant plus a suffix,
++// or NULL.
++static char *HaikuDir(directory_which which, const char *suffix)
++{
++	char path[B_PATH_NAME_LENGTH];
++
++	if (find_directory(which, -1, false, path, sizeof(path)) != B_OK)
++		return NULL;
++	return M_StringJoin(path, suffix, NULL);
++}
++#endif
++
+ /*
+  * storefronts
+  *
+@@ -156,7 +171,15 @@ char *GetPrefDir(void)
+ 	{
+ 		char *result;
+ 
+-#ifndef _WIN32
++#if defined(__HAIKU__)
++		// Beacon: settings, saves and screenshots in ~/config/settings/ROTT
++		result = HaikuDir(B_USER_SETTINGS_DIRECTORY, "/ROTT/");
++		if (result != NULL)
++		{
++			dir = result;
++		}
++		else
++#elif !defined(_WIN32)
+ 		result = SDL_GetPrefPath("", PACKAGE_TARNAME);
+ 		if (result != NULL)
+ 		{
+@@ -342,6 +365,28 @@ static void BuildDataDirList(void)
+ 	// current directory
+ 	AddDataDir(".");
+ 
++#ifdef __HAIKU__
++	// Beacon: a folder chosen in the launcher, then the user's and the
++	// system's data folders (the shareware is downloaded into the first).
++	{
++		static const directory_which haikudirs[] = {
++			B_USER_NONPACKAGED_DATA_DIRECTORY, B_USER_DATA_DIRECTORY,
++			B_SYSTEM_NONPACKAGED_DATA_DIRECTORY, B_SYSTEM_DATA_DIRECTORY
++		};
++		char *env = getenv("ROTT_DATA_DIR");
++		char *dir;
++
++		if (env != NULL && *env != '\0')
++			AddDataDir(M_StringDuplicate(env));
++		for (int i = 0; i < (int)(sizeof(haikudirs) / sizeof(haikudirs[0])); i++)
++		{
++			dir = HaikuDir(haikudirs[i], "/rott");
++			if (dir != NULL)
++				AddDataDir(dir);
++		}
++	}
++#endif
++
+ 	// executable directory
+ 	AddDataDir(GetExeDir());
+ 

@@ -1,0 +1,26 @@
+From bc727722a4a61adf6931f855766fb81be4754676 Mon Sep 17 00:00:00 2001
+From: beacon <b@b>
+Date: Fri, 4 Dec 2026 23:20:54 -0500
+Subject: [PATCH 3/4] Beacon: drop RenkuOS' local sysroot path in HGL
+ meson.build (Beacon's sys_root fix follows)
+
+---
+ src/HGL/meson.build | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/HGL/meson.build b/src/HGL/meson.build
+index dc4dbcd..601fab7 100644
+--- a/src/HGL/meson.build
++++ b/src/HGL/meson.build
+@@ -33,7 +33,7 @@ libGL = shared_library(
+   include_directories : [
+     inc_include,
+     inc_include_hgl,
+-    '/home/atomozero/haiku-mars-build/mesa-riscv64/sysroot/boot/system/develop/headers/private/shared'
++    '/boot/system/develop/headers/private/shared'
+   ],
+   link_args : '-Wl,-Bsymbolic',
+   dependencies : [
+-- 
+2.47.3
+

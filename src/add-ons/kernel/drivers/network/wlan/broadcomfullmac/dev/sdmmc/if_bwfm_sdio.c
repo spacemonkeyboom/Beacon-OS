@@ -800,6 +800,7 @@ bwfm_sdio_poller(void *arg)
 	bigtime_t last_watchdog = 0;
 	bigtime_t wait = 10000;
 	int quiet_shown = 0;
+	int moved = 0;
 
 	while (sc->sc_poll_on) {
 		acquire_sem_etc(sc->sc_poll_sem, 1, B_RELATIVE_TIMEOUT, wait);
@@ -823,9 +824,15 @@ bwfm_sdio_poller(void *arg)
 		}
 		if (sc->sc_restarting)
 			continue;	/* Beacon: the restart thread owns the card */
-		mtx_lock(&Giant);
-		bwfm_sdio_task(sc);
-		mtx_unlock(&Giant);
+		{
+			uint32_t rx_before = sc->sc_rx_hdrs;
+			uint32_t tx_before = sc->sc_tx_frames;
+			mtx_lock(&Giant);
+			bwfm_sdio_task(sc);
+			mtx_unlock(&Giant);
+			moved = sc->sc_rx_hdrs != rx_before
+			    || sc->sc_tx_frames != tx_before;
+		}
 		/* Beacon: a chip that answers nothing (every CMD52/CMD53 times out)
 		 * makes firmware commands fail at once instead of each waiting 1 s,
 		 * and is served every 250 ms instead of every 10 ms (each pass is
@@ -842,7 +849,25 @@ bwfm_sdio_poller(void *arg)
 					printf("%s: chip answers on SDIO again\n",
 					    DEVNAME(sc));
 			}
-			wait = dead ? 250000 : 10000;
+			/* Beacon: on the Orange Pi RV the in-band SDIO card interrupt
+			 * never reaches the host (dw_mmc counts 0 SDIO interrupts,
+			 * the bus manager finds INT_PENDING only by polling; the
+			 * Linux DT has no cap-sdio-irq for this slot either), so
+			 * this poll is what serves RX: a fixed 10 ms put a 10 ms
+			 * floor under every Wi-Fi round trip and capped a download
+			 * at ~6 Mbit/s. Like Linux's polled sdio_irq_thread(): poll
+			 * again after 1 ms while frames move, and back off by
+			 * doubling to 10 ms when idle. */
+			if (dead)
+				wait = 250000;
+			else if (moved)
+				wait = 1000;
+			else if (wait < 10000) {
+				wait *= 2;
+				if (wait > 10000)
+					wait = 10000;
+			} else
+				wait = 10000;
 		}
 		bwfm_sdio_check_dead(sc);
 		/* Beacon: associated but nothing received for 3 minutes (with

@@ -20,7 +20,7 @@
 
 
 #define DC8200_OVERLAY_DEVICE		"/dev/misc/dc8200_overlay"
-#define DC8200_OVERLAY_VERSION		2
+#define DC8200_OVERLAY_VERSION		3
 
 enum {
 	DC8200_OVERLAY_GET_INFO = B_DEVICE_OP_CODES_END + 0x8200,
@@ -31,6 +31,8 @@ enum {
 	DC8200_OVERLAY_ALLOC,		// dc8200_overlay_alloc
 	DC8200_OVERLAY_CONFIGURE,	// dc8200_overlay_config
 	DC8200_OVERLAY_FLIP,		// dc8200_overlay_flip
+	// version 3: scan-out (fullscreen GL, see below)
+	DC8200_OVERLAY_WAIT_FLIP,	// dc8200_overlay_wait_flip
 };
 
 // Picture formats the stage-1 driver understands.
@@ -131,6 +133,20 @@ enum {
 										// pixels inside [key_low, key_high]
 										// (per channel) are transparent
 	DC8200_CONFIG_BT601		= 1 << 2,	// default BT.709, limited range
+	DC8200_CONFIG_WATCHDOG	= 1 << 3,	// version 3: hide the overlay when
+										// no FLIP/CONFIGURE came for
+										// DC8200_WATCHDOG_TIMEOUT (a hung
+										// client); the next FLIP shows it
+										// again
+};
+
+#define DC8200_WATCHDOG_TIMEOUT	2000000	// microseconds
+
+enum {
+	DC8200_ALLOC_SCANOUT	= 1 << 0,	// version 3: XRGB frames in the
+										// scan-out pool (3 x 1920x1088,
+										// Beacon DMA pool only), for a
+										// GPU to render into
 };
 
 struct dc8200_overlay_alloc {
@@ -146,7 +162,9 @@ struct dc8200_overlay_alloc {
 	uint32	chroma_offset;		// from the buffer start (NV12 CbCr, I420 Cb)
 	uint32	chroma_bytes_per_row;
 	uint32	cr_offset;			// I420 Cr plane, 0 otherwise
-	uint32	reserved[6];
+	uint32	flags;				// in, version 3: DC8200_ALLOC_* (was
+								// reserved: older clients pass 0)
+	uint32	reserved[5];
 };
 
 struct dc8200_overlay_config {
@@ -174,6 +192,34 @@ struct dc8200_overlay_flip {
 	uint32	reserved[3];
 	// out
 	bigtime_t	last_flip;		// system_time() of the previous flip
+};
+
+
+
+// #pragma mark - version 3: scan-out
+//
+// A fullscreen GL client (Mesa's Haiku EGL) ALLOCs with
+// DC8200_ALLOC_SCANOUT, imports the buffers into the GPU
+// (POWERVR_IMPORT_AREA accepts the uncached alias area), renders into them
+// and FLIPs. WAIT_FLIP returns once the last FLIP has been latched (a vsync
+// passed since): from then on the buffer shown before it is free for the
+// next frame. With DC8200_CONFIG_WATCHDOG the driver hides the overlay
+// when the client stops flipping (a hung game must not freeze the screen);
+// closing the device (also when the team dies) hides it as before.
+
+enum {
+	DC8200_LATCH_SCANLINE	= 1,	// seen on the display's line counter
+	DC8200_LATCH_TIMED		= 2,	// one frame period after the FLIP
+};
+
+struct dc8200_overlay_wait_flip {
+	bigtime_t	timeout;		// in, microseconds
+	// out
+	uint32		method;			// DC8200_LATCH_*
+	uint32		reserved1;
+	bigtime_t	latched;		// system_time() when seen latched
+	bigtime_t	frame_period;	// microseconds, from the display timing
+	uint32		reserved[4];
 };
 
 

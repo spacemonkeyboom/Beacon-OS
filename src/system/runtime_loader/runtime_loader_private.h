@@ -79,6 +79,8 @@ status_t get_nth_symbol(image_id imageID, int32 num, char* nameBuffer,
 status_t get_nearest_symbol_at_address(void* address, image_id* _imageID,
 	char** _imagePath, char** _imageName, char** _symbolName, int32* _type,
 	void** _location, bool* _exactMatch);
+status_t get_image_name_at_address_nonblocking(void* address, char* buffer,
+	size_t bufferSize);
 status_t get_symbol(image_id imageID, char const* symbolName, int32 symbolType,
 	bool recursive, image_id* _inImage, void** _location);
 status_t get_library_symbol(void* handle, void* caller, const char* symbolName,

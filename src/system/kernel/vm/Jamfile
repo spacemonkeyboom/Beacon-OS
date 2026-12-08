@@ -1,12 +1,23 @@
 SubDir HAIKU_TOP src system kernel vm ;
 
 UsePrivateHeaders shared ;
+UsePrivateHeaders drivers ;	# Beacon: beacon_dma_pool.h
+
+# Beacon (2026-12-07): BEACON_WIREDIAG=1 in the environment builds a
+# diagnostic kernel that reports and releases leaked page wires at team
+# teardown ("WIREDIAG LEAK" in the syslog). Never set it for releases. Jam
+# does not track flags: touch vm.cpp, VMCache.cpp and ../team.cpp when
+# switching it on or off.
+if $(BEACON_WIREDIAG) = 1 {
+	SubDirC++Flags -DBEACON_WIREDIAG ;
+}
 
 UseHeaders [ FDirName $(SUBDIR) $(DOTDOT) device_manager ] ;
 UsePrivateHeaders [ FDirName kernel disk_device_manager ] ;
 UsePrivateHeaders [ FDirName kernel util ] ;
 
 KernelMergeObject kernel_vm.o :
+	beacon_dma_pool.cpp	# Beacon: boot-reserved contiguous DMA region
 	PageCacheLocker.cpp
 	vm.cpp
 	vm_debug.cpp

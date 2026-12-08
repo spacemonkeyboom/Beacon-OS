@@ -51,6 +51,21 @@ at a time. The SDIO bus thread never takes it; while the gate is held it
 queues AUTH/ASSOC events for the task instead of changing state itself.
 See docs/beacon/FINDINGS.md, "wrong Wi-Fi password -> kernel panic".
 
+Firmware command ids (Beacon): the BCDC header has a 16-bit request id.
+OpenBSD counted it in an `int` and compared the reply's 16-bit id with the
+full value, so after 65536 commands (about 36 h, because the Deskbar's
+SIOCGIFMEDIA poll sends a `sta_info` query every 2 s) every command timed
+out ("timeout waiting for txctl response" every 2 s). The id now wraps at
+16 bits like Linux brcmfmac (`bwfm_proto_bcdc_next_reqid()`), and command
+failures are logged with cmd/reqid, the first 20 and then one in 100. See
+docs/beacon/FINDINGS.md, "BCDC request id overflow".
+
+Bus thread poll (Beacon): on the Orange Pi RV the in-band card interrupt
+never reaches the host, so the bus thread's poll serves RX. It polls after
+1 ms while frames move and backs off to 10 ms when idle (a fixed 10 ms gave
+a 10 ms ping floor and ~6 Mbit/s downloads). See docs/beacon/FINDINGS.md,
+"the SDIO card interrupt never fires".
+
 Scanning (Beacon): net80211 scans in SCAN as OpenBSD does (each escan
 end -> `ieee80211_end_scan()`). A scan request while associated (Haiku's
 `IEEE80211_IOC_SCAN_REQ`, which the wlan glue passes on as `SIOCS80211SCAN`)

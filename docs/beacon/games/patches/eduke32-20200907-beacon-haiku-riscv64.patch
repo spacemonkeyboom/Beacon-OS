@@ -1,0 +1,24 @@
+diff
+--- a/GNUmakefile	2026-12-06 23:06:36.056878147 -0500
++++ b/GNUmakefile	2026-12-06 22:32:03.018273066 -0500
+@@ -591,7 +591,7 @@
+ endif
+ 
+ ifeq ($(PLATFORM),HAIKU)
+-    LIBS += -lFLAC -lvorbisfile -lvorbis -logg -lexecinfo -lnetwork
++    LIBS += $(if $(filter 0,$(HAVE_FLAC)),,-lFLAC) -lvorbisfile -lvorbis -logg -lexecinfo -lnetwork
+ endif
+ 
+ ifeq ($(PLATFORM),DARWIN)
+diff
+--- a/source/build/src/baselayer.cpp	2020-09-07 21:59:51.000000000 -0400
++++ b/source/build/src/baselayer.cpp	2026-12-06 22:25:44.565208328 -0500
+@@ -570,7 +570,7 @@
+ 
+ void maybe_redirect_outputs(void)
+ {
+-#if !(defined __APPLE__ && defined __BIG_ENDIAN__)
++#if !(defined __APPLE__ && defined __BIG_ENDIAN__) && !defined __HAIKU__
+     char *argp;
+ 
+     // pipe standard outputs to files

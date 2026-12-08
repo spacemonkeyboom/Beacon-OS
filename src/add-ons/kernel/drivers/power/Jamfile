@@ -6,4 +6,6 @@ SubInclude HAIKU_TOP src add-ons kernel drivers power acpi_button ;
 SubInclude HAIKU_TOP src add-ons kernel drivers power acpi_lid ;
 SubInclude HAIKU_TOP src add-ons kernel drivers power acpi_thermal ;
 SubInclude HAIKU_TOP src add-ons kernel drivers power amd_thermal ;
+# Beacon: StarFive JH7110 temperature sensor + CPU thermal guard (from RenkuOS, MIT)
+SubInclude HAIKU_TOP src add-ons kernel drivers power jh7110_thermal ;
 SubInclude HAIKU_TOP src add-ons kernel drivers power pch_thermal ;

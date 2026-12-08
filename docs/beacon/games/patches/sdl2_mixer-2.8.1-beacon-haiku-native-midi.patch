@@ -1,0 +1,560 @@
+diff -ruN SDL_mixer-release-2.8.1/src/codecs/native_midi/native_midi_haiku.cpp SDL_mixer-release-2.8.1-beacon1/src/codecs/native_midi/native_midi_haiku.cpp
+--- SDL_mixer-release-2.8.1/src/codecs/native_midi/native_midi_haiku.cpp	2025-02-07 15:50:45.000000000 -0500
++++ SDL_mixer-release-2.8.1-beacon1/src/codecs/native_midi/native_midi_haiku.cpp	2026-12-07 17:08:12.131709536 -0500
+@@ -1,6 +1,7 @@
+ /*
+   native_midi_haiku:  Native Midi support on Haiku for the SDL_mixer library
+   Copyright (C) 2010  Egor Suvorov <egor_suvorov@mail.ru>
++  Rewritten for Beacon (2026): own sequencer thread, direct BMidiSynth calls.
+ 
+   This software is provided 'as-is', without any express or implied
+   warranty.  In no event will the authors be held liable for any damages
+@@ -18,278 +19,308 @@
+      misrepresented as being the original software.
+   3. This notice may not be removed or altered from any source distribution.
+ */
++
++/*
++  Beacon: the original version sent the whole song at once through the
++  legacy BMidi Spray/Connect path (midi_server), used the event times, which
++  are MIDI ticks, as milliseconds, re-sent looping songs in a busy loop with
++  stale time stamps, and reported "not playing" as soon as everything was
++  queued, so SDL_mixer stopped the song again. Games had no music.
++
++  This version plays the event list itself, the same way as Beacon's
++  JFAudioLib driver: one thread waits for each event (ticks converted with the
++  file's division and its tempo changes) and calls BMidiSynth (the Midi Kit's
++  soft synth) directly. Loops, pause, resume, stop and volume work, and notes
++  are silenced on pause and stop.
++*/
+ #include "SDL_config.h"
+ 
+ #ifdef __HAIKU__
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+-#include <MidiStore.h>
+-#include <MidiDefs.h>
+-#include <MidiSynthFile.h>
+-#include <algorithm>
+-#include <assert.h>
++#include <OS.h>
++#include <MidiSynth.h>
+ extern "C" {
+ #include "native_midi.h"
+ #include "native_midi_common.h"
+ }
+ 
+-bool compareMIDIEvent(const MIDIEvent &a, const MIDIEvent &b)
+-{
+-  return a.time < b.time;
+-}
+-
+-class MidiEventsStore : public BMidi
+-{
+-  public:
+-  MidiEventsStore()
+-  {
+-    fPlaying = false;
+-    fLoops = 0;
+-  }
+-  virtual status_t Import(SDL_RWops *src)
+-  {
+-    fEvs = CreateMIDIEventList(src, &fDivision);
+-    if (!fEvs) {
+-      return B_BAD_MIDI_DATA;
+-    }
+-    fTotal = 0;
+-    for (MIDIEvent *x = fEvs; x; x = x->next) fTotal++;
+-    fPos = fTotal;
+-
+-    sort_events();
+-    return B_OK;
+-  }
+-  virtual void Run()
+-  {
+-    fPlaying = true;
+-    fPos = 0;
+-    MIDIEvent *ev = fEvs;
+-
+-    uint32 startTime = B_NOW;
+-    while (KeepRunning())
+-    {
+-      if (!ev) {
+-        if (fLoops && fEvs) {
+-          if (fLoops > 0) --fLoops;
+-          fPos = 0;
+-          ev = fEvs;
+-        } else
+-          break;
+-      }
+-      SprayEvent(ev, ev->time + startTime);
+-      ev = ev->next;
+-      fPos++;
+-    }
+-    fPos = fTotal;
+-    fPlaying = false;
+-  }
+-  virtual ~MidiEventsStore()
+-  {
+-    if (!fEvs) return;
+-    FreeMIDIEventList(fEvs);
+-    fEvs = 0;
+-  }
+-
+-  bool IsPlaying()
+-  {
+-    return fPlaying;
+-  }
+-
+-  void SetLoops(int loops)
+-  {
+-    fLoops = loops;
+-  }
+-
+-  protected:
+-  MIDIEvent *fEvs;
+-  Uint16 fDivision;
+-
+-  int fPos, fTotal;
+-  int fLoops;
+-  bool fPlaying;
+-
+-  void SprayEvent(MIDIEvent *ev, uint32 time)
+-  {
+-    switch (ev->status & 0xF0)
+-    {
+-    case B_NOTE_OFF:
+-      SprayNoteOff((ev->status & 0x0F) + 1, ev->data[0], ev->data[1], time);
+-      break;
+-    case B_NOTE_ON:
+-      SprayNoteOn((ev->status & 0x0F) + 1, ev->data[0], ev->data[1], time);
+-      break;
+-    case B_KEY_PRESSURE:
+-      SprayKeyPressure((ev->status & 0x0F) + 1, ev->data[0], ev->data[1], time);
+-      break;
+-    case B_CONTROL_CHANGE:
+-      SprayControlChange((ev->status & 0x0F) + 1, ev->data[0], ev->data[1], time);
+-      break;
+-    case B_PROGRAM_CHANGE:
+-      SprayProgramChange((ev->status & 0x0F) + 1, ev->data[0], time);
+-      break;
+-    case B_CHANNEL_PRESSURE:
+-      SprayChannelPressure((ev->status & 0x0F) + 1, ev->data[0], time);
+-      break;
+-    case B_PITCH_BEND:
+-      SprayPitchBend((ev->status & 0x0F) + 1, ev->data[0], ev->data[1], time);
+-      break;
+-    case 0xF:
+-      switch (ev->status)
+-      {
+-      case B_SYS_EX_START:
+-        SpraySystemExclusive(ev->extraData, ev->extraLen, time);
+-    break;
+-      case B_MIDI_TIME_CODE:
+-      case B_SONG_POSITION:
+-      case B_SONG_SELECT:
+-      case B_CABLE_MESSAGE:
+-      case B_TUNE_REQUEST:
+-      case B_SYS_EX_END:
+-        SpraySystemCommon(ev->status, ev->data[0], ev->data[1], time);
+-    break;
+-      case B_TIMING_CLOCK:
+-      case B_START:
+-      case B_STOP:
+-      case B_CONTINUE:
+-      case B_ACTIVE_SENSING:
+-        SpraySystemRealTime(ev->status, time);
+-    break;
+-      case B_SYSTEM_RESET:
+-        if (ev->data[0] == 0x51 && ev->data[1] == 0x03)
+-    {
+-      assert(ev->extraLen == 3);
+-      int val = (ev->extraData[0] << 16) | (ev->extraData[1] << 8) | ev->extraData[2];
+-      int tempo = 60000000 / val;
+-      SprayTempoChange(tempo, time);
+-    }
+-    else
+-    {
+-      SpraySystemRealTime(ev->status, time);
+-    }
+-      }
+-      break;
+-    }
+-  }
+-
+-  void sort_events()
+-  {
+-    MIDIEvent *items = new MIDIEvent[fTotal];
+-    MIDIEvent *x = fEvs;
+-    for (int i = 0; i < fTotal; i++)
+-    {
+-      memcpy(items + i, x, sizeof(MIDIEvent));
+-      x = x->next;
+-    }
+-    std::sort(items, items + fTotal, compareMIDIEvent);
+-
+-    x = fEvs;
+-    for (int i = 0; i < fTotal; i++)
+-    {
+-      MIDIEvent *ne = x->next;
+-      memcpy(x, items + i, sizeof(MIDIEvent));
+-      x->next = ne;
+-      x = ne;
+-    }
+-
+-    for (x = fEvs; x && x->next; x = x->next)
+-      assert(x->time <= x->next->time);
+-
+-    delete[] items;
+-  }
+-};
+-
+-BMidiSynth synth;
+ struct _NativeMidiSong {
+-  MidiEventsStore *store;
+-} *currentSong = NULL;
++	MIDIEvent *events;
++	Uint16 division;
++};
+ 
+-char lasterr[1024];
++static BMidiSynth *synth = NULL;
++static char lasterr[1024];
++static double volume = 1.0;
++
++/* state of the song being played; changed only with the thread stopped,
++   except for the flags */
++static NativeMidiSong *current = NULL;
++static thread_id player = -1;
++static volatile bool quit = false;
++static volatile bool paused = false;
++static volatile bool finished = true;
++static volatile int loopsLeft = 0;
++static sem_id wakeup = -1;
++
++static bool init_synth(void)
++{
++	if (synth != NULL)
++		return true;
++	synth = new BMidiSynth();
++	if (synth->EnableInput(true, true) != B_OK) {
++		snprintf(lasterr, sizeof lasterr, "BMidiSynth: no soft synth (soundfont in data/synth?)");
++		delete synth;
++		synth = NULL;
++		return false;
++	}
++	wakeup = create_sem(0, "native midi wakeup");
++	synth->SetVolume(volume);
++	return true;
++}
++
++static void silence(void)
++{
++	if (synth == NULL)
++		return;
++	/* Note-offs only (notes fade out with their release). "All sound off"
++	   (CC 120) frees voices at once while libmidi's FluidSynth renders them
++	   on the sound player thread, which crashed it on the board. */
++	for (uchar ch = 1; ch <= 16; ch++)
++		synth->ControlChange(ch, 123, 0);	/* all notes off */
++	synth->AllNotesOff(false);
++}
++
++static void send_event(const MIDIEvent *ev)
++{
++	uchar ch = (ev->status & 0x0F) + 1;
++
++	switch (ev->status & 0xF0) {
++	case 0x80: synth->NoteOff(ch, ev->data[0], ev->data[1]); break;
++	case 0x90: synth->NoteOn(ch, ev->data[0], ev->data[1]); break;
++	case 0xA0: synth->KeyPressure(ch, ev->data[0], ev->data[1]); break;
++	case 0xB0:
++		/* CC 120 (all sound off) would free voices under the renderer, see
++		   silence(); send all notes off instead */
++		synth->ControlChange(ch, ev->data[0] == 120 ? 123 : ev->data[0], ev->data[1]);
++		break;
++	case 0xC0: synth->ProgramChange(ch, ev->data[0]); break;
++	case 0xD0: synth->ChannelPressure(ch, ev->data[0]); break;
++	case 0xE0: synth->PitchBend(ch, ev->data[0], ev->data[1]); break;
++	default: break;	/* sysex and meta events: the soft synth has no use for them */
++	}
++}
++
++/* microseconds per tick */
++static double tick_length(Uint16 division, Uint32 tempo)
++{
++	if (division & 0x8000) {	/* SMPTE: frames per second x ticks per frame */
++		int fps = -(Sint8)(division >> 8);
++		int tpf = division & 0xFF;
++		if (fps <= 0 || tpf <= 0)
++			return 1000.0;
++		return 1000000.0 / (fps * tpf);
++	}
++	if (division == 0)
++		division = 96;
++	return (double)tempo / division;
++}
++
++/* wait until the deadline; false when told to quit */
++static bool wait_until(bigtime_t deadline)
++{
++	for (;;) {
++		if (quit)
++			return false;
++		if (paused) {
++			bigtime_t start = system_time();
++			while (paused && !quit)
++				acquire_sem_etc(wakeup, 1, B_RELATIVE_TIMEOUT, 50000);
++			deadline += system_time() - start;
++			continue;
++		}
++		bigtime_t now = system_time();
++		if (now >= deadline)
++			return true;
++		bigtime_t step = deadline - now;
++		if (step > 50000)
++			step = 50000;	/* stay responsive to stop and pause */
++		acquire_sem_etc(wakeup, 1, B_RELATIVE_TIMEOUT, step);
++	}
++}
++
++static int32 play_thread(void *data)
++{
++	NativeMidiSong *song = (NativeMidiSong *)data;
++	/* BEACON_MIDI_DEBUG=1: one line per second on stderr */
++	bool debug = getenv("BEACON_MIDI_DEBUG") != NULL;
++	bigtime_t debugNext = system_time() + 1000000;
++	int notes = 0;
++
++	do {
++		Uint32 tempo = 500000;	/* microseconds per quarter note, 120 bpm */
++		double usPerTick = tick_length(song->division, tempo);
++		Uint32 lastTick = 0;
++		double clock = (double)system_time();
++
++		for (MIDIEvent *ev = song->events; ev != NULL; ev = ev->next) {
++			clock += (double)(ev->time - lastTick) * usPerTick;
++			lastTick = ev->time;
++			if (!wait_until((bigtime_t)clock))
++				goto out;
++			if (ev->status == 0xFF) {
++				if (ev->data[0] == 0x51 && ev->extraLen >= 3 && ev->extraData) {
++					tempo = (ev->extraData[0] << 16) | (ev->extraData[1] << 8) | ev->extraData[2];
++					if (tempo == 0)
++						tempo = 500000;
++					usPerTick = tick_length(song->division, tempo);
++				}
++				continue;
++			}
++			send_event(ev);
++			if ((ev->status & 0xF0) == 0x90 && ev->data[1] != 0)
++				notes++;
++			if (debug && system_time() >= debugNext) {
++				fprintf(stderr, "native midi: %d note-ons/s, tick %u, tempo %u us/qn, division %u, loops left %d\n",
++					notes, (unsigned)ev->time, (unsigned)tempo, (unsigned)song->division, (int)loopsLeft);
++				notes = 0;
++				debugNext = system_time() + 1000000;
++			}
++		}
++		silence();
++		if (loopsLeft > 0)
++			loopsLeft--;
++		else if (loopsLeft == 0)
++			break;
++	} while (!quit);
++out:
++	silence();
++	finished = true;
++	return 0;
++}
+ 
+ int native_midi_detect(void)
+ {
+-  status_t res = synth.EnableInput(true, false);
+-  return res == B_OK;
++	/* the soft synth (and its soundfont) is started with the first song,
++	   so programs that never play MIDI do not load it */
++	return 1;
+ }
+ 
+-void native_midi_setvolume(int volume)
+-{
+-  if (volume < 0) volume = 0;
+-  if (volume > 128) volume = 128;
+-  synth.SetVolume(volume / 128.0);
++void native_midi_setvolume(int vol)
++{
++	if (vol < 0) vol = 0;
++	if (vol > 128) vol = 128;
++	volume = vol / 128.0;
++	if (synth != NULL)
++		synth->SetVolume(volume);
+ }
+ 
+ NativeMidiSong *native_midi_loadsong_RW(SDL_RWops *src, int freesrc)
+ {
+-  NativeMidiSong *song = new NativeMidiSong;
+-  song->store = new MidiEventsStore;
+-  status_t res = song->store->Import(src);
+-
+-  if (res != B_OK)
+-  {
+-    snprintf(lasterr, sizeof lasterr, "Cannot Import() midi file: status_t=%d", res);
+-    delete song->store;
+-    delete song;
+-    return NULL;
+-  }
+-  else
+-  {
+-    if (freesrc) {
+-      SDL_RWclose(src);
+-    }
+-  }
+-  return song;
++	if (!init_synth())
++		return NULL;
++	NativeMidiSong *song = new NativeMidiSong;
++	song->division = 0;
++	song->events = CreateMIDIEventList(src, &song->division);
++	if (song->events == NULL) {
++		snprintf(lasterr, sizeof lasterr, "Cannot read the MIDI file");
++		delete song;
++		return NULL;
++	}
++	if (freesrc)
++		SDL_RWclose(src);
++	return song;
+ }
+ 
+ void native_midi_freesong(NativeMidiSong *song)
+ {
+-  if (song == NULL) return;
+-  song->store->Stop();
+-  song->store->Disconnect(&synth);
+-  if (currentSong == song)
+-  {
+-    currentSong = NULL;
+-  }
+-  delete song->store;
+-  delete song; song = 0;
++	if (song == NULL)
++		return;
++	if (current == song)
++		native_midi_stop();
++	FreeMIDIEventList(song->events);
++	delete song;
+ }
+ 
+ void native_midi_start(NativeMidiSong *song, int loops)
+ {
+-  native_midi_stop();
+-  song->store->Connect(&synth);
+-  song->store->SetLoops(loops);
+-  song->store->Start();
+-  currentSong = song;
++	native_midi_stop();
++	if (song == NULL || !init_synth())
++		return;
++	current = song;
++	quit = false;
++	paused = false;
++	finished = false;
++	loopsLeft = loops;	/* -1: forever, n: n more times */
++	player = spawn_thread(play_thread, "native midi player", B_URGENT_DISPLAY_PRIORITY, song);
++	if (player < 0 || resume_thread(player) != B_OK) {
++		snprintf(lasterr, sizeof lasterr, "Cannot start the MIDI player thread");
++		player = -1;
++		finished = true;
++		current = NULL;
++	}
+ }
+ 
+ void native_midi_pause(void)
+ {
++	if (player < 0)
++		return;
++	paused = true;
++	silence();
+ }
+ 
+ void native_midi_resume(void)
+ {
++	if (player < 0)
++		return;
++	paused = false;
++	release_sem(wakeup);
+ }
+ 
+ void native_midi_stop(void)
+ {
+-  if (currentSong == NULL) return;
+-  currentSong->store->Stop();
+-  currentSong->store->Disconnect(&synth);
+-  while (currentSong->store->IsPlaying())
+-    usleep(1000);
+-  currentSong = NULL;
++	if (player >= 0) {
++		status_t ret;
++		quit = true;
++		paused = false;
++		release_sem(wakeup);
++		wait_for_thread(player, &ret);
++		player = -1;
++	}
++	current = NULL;
++	finished = true;
++	silence();
+ }
+ 
+ int native_midi_active(void)
+ {
+-  if (currentSong == NULL) return 0;
+-  return currentSong->store->IsPlaying();
++	return (player >= 0 && !finished) ? 1 : 0;
+ }
+ 
+-const char* native_midi_error(void)
++const char *native_midi_error(void)
+ {
+-  return lasterr;
++	return lasterr;
++}
++
++/* Beacon: stop the player and delete the soft synth (its BSoundPlayer and
++   MIDI endpoints) when the library is unloaded at exit, before libmedia and
++   libmidi2 tear themselves down; a synth left running kept a quitting game
++   from exiting on the board. */
++namespace {
++struct NativeMidiCleanup {
++	~NativeMidiCleanup()
++	{
++		native_midi_stop();
++		delete synth;
++		synth = NULL;
++		if (wakeup >= 0) {
++			delete_sem(wakeup);
++			wakeup = -1;
++		}
++	}
++} sNativeMidiCleanup;
+ }
+ 
+ #endif /* __HAIKU__ */
+diff -ruN SDL_mixer-release-2.8.1/src/music.c SDL_mixer-release-2.8.1-beacon1/src/music.c
+--- SDL_mixer-release-2.8.1/src/music.c	2025-02-07 15:50:45.000000000 -0500
++++ SDL_mixer-release-2.8.1-beacon1/src/music.c	2026-12-07 16:53:02.657085338 -0500
+@@ -446,7 +446,13 @@
+     }
+ 
+ #ifdef MUSIC_MID_NATIVE
++#ifdef __HAIKU__
++    /* Beacon: on Haiku the Midi Kit soft synth (native MIDI) is the default;
++       Timidity has no config there. SDL_NATIVE_MUSIC=0 brings Timidity back. */
++    if ((type == MUS_MID || type == MUS_NONE) && SDL_GetHintBoolean("SDL_NATIVE_MUSIC", SDL_TRUE) && native_midi_detect()) {
++#else
+     if (type == MUS_MID && SDL_GetHintBoolean("SDL_NATIVE_MUSIC", SDL_FALSE) && native_midi_detect()) {
++#endif
+         use_native_midi = SDL_TRUE;
+     }
+ #endif

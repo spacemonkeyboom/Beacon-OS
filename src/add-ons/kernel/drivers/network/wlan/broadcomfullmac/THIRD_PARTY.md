@@ -36,6 +36,13 @@ All Haiku changes are inside `#ifdef __HAIKU__` / `#ifndef __HAIKU__`, so
 
 ## Beacon code (MIT)
 
+Ideas (no code copied): the 16-bit wrap of the BCDC request id in
+`dev/ic/bwfm.c` (`bwfm_proto_bcdc_next_reqid()`) follows Linux brcmfmac
+(`bcdc.c`, `u16 reqid`, ISC licence).
+The adaptive 1-10 ms bus-thread poll in `dev/sdmmc/if_bwfm_sdio.c`
+(`bwfm_sdio_poller()`) follows the polled path of Linux's
+`sdio_irq_thread()` (drivers/mmc/core/sdio_irq.c, GPL-2.0; idea only).
+
 Copyright 2026, The Beacon Project, MIT licence:
 
 - `glue.c` (modelled on Haiku's iaxwifi200 glue, MIT, Haiku, Inc.)

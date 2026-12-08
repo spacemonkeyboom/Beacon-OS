@@ -54,6 +54,8 @@ extern module_info gDeviceManagerModule;
 extern module_info gDeviceRootModule;
 extern module_info gDeviceGenericModule;
 extern module_info gFrameBufferConsoleModule;
+// Beacon: boot-reserved contiguous DMA region (vm/beacon_dma_pool.cpp)
+extern module_info gBeaconDmaPoolModule;
 
 // file systems
 extern module_info gRootFileSystem;
@@ -64,6 +66,7 @@ static module_info* sBuiltInModules[] = {
 	&gDeviceRootModule,
 	&gDeviceGenericModule,
 	&gFrameBufferConsoleModule,
+	&gBeaconDmaPoolModule,
 
 	&gRootFileSystem,
 	&gDeviceFileSystem,

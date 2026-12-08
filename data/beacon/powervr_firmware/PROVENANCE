@@ -1,0 +1,27 @@
+powervr_firmware: provenance
+
+File: rogue_36.50.54.182_v1.fw, 131072 bytes (PowerVR Rogue MIPS firmware,
+  BVNC 36.50.54.182, v1.1 build 6976702),
+  sha256 59127d3a02e48876310a520b7dc355f7430d3748d2940caaa33f39237d517abb
+Licence: LICENSE.powervr, 2190 bytes, Copyright (c) 2023, Imagination
+  Technologies Ltd.,
+  sha256 1c9aa6bd6703a7ce1cdb879542fa1d8aca115a327bd819b193c971de9c53f402
+
+Source: https://gitlab.freedesktop.org/imagination/linux-firmware, branch
+powervr, commit 8a58f81883f7be458daa34e418cc4079f995b279,
+powervr/rogue_36.50.54.182_v1.fw and LICENSE.powervr (this firmware is not
+in kernel.org linux-firmware). Downloaded 2026-12-04, unmodified.
+
+The licence permits redistribution in binary form without modification
+when the copyright notice and the disclaimer travel with it, forbids
+reverse engineering, decompilation and disassembly, allows use only with
+Imagination-licensed hardware (the JH7110's BXE-4-32 is), and grants a
+patent licence for use with an OSI-approved open source operating system.
+Beacon ships the file unmodified in this separate package, with
+LICENSE.powervr beside it in /boot/system/data/firmware/powervr/ and in
+/boot/system/data/licenses/. It is proprietary, not free software, and is
+not committed to the Beacon repository.
+
+The powervr_jh7110 driver (MIT) works without this package: /dev/gpu/
+powervr_jh7110 is published, and opening it fails because the firmware
+cannot be loaded.

@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: MIT
+# Beacon: meson cross file for Haiku riscv64 (Haiku gcc 13 cross tools).
+# The sysroot path is passed in with --cross-file plus -Dc_args etc. is not
+# needed: tools get --sysroot here.
+[constants]
+cross = '/home/nelahi/beacon/haiku/generated.riscv64/cross-tools-riscv64/bin/riscv64-unknown-haiku-'
+sysroot = '/home/nelahi/beacon/vulkan/sysroot'
+
+[binaries]
+c = [cross + 'gcc', '--sysroot=' + sysroot]
+cpp = [cross + 'g++', '--sysroot=' + sysroot]
+ar = cross + 'ar'
+strip = cross + 'strip'
+objcopy = cross + 'objcopy'
+pkg-config = 'pkg-config'
+
+[properties]
+sys_root = sysroot
+pkg_config_libdir = sysroot + '/boot/system/develop/lib/pkgconfig'
+
+[host_machine]
+system = 'haiku'
+cpu_family = 'riscv64'
+cpu = 'riscv64'
+endian = 'little'

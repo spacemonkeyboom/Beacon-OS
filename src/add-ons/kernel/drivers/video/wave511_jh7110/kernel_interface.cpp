@@ -647,6 +647,14 @@ wave511_control(void* cookie, uint32 op, void* buffer, size_t length)
 		{
 			if (wave511_firmware_running())
 				return B_OK;
+			if (wave511_firmware_started()) {
+				// Started once, not running now: a failed recovery.
+				status_t fw = wave511_stream_recover_idle();
+				if (fw != B_OK)
+					ERROR("firmware recovery: %s\n", strerror(fw));
+				return wave511_firmware_running() ? B_OK
+					: (fw != B_OK ? fw : B_ERROR);
+			}
 			status_t fw = wave511_firmware_load_chagall(
 				wave511_firmware_find_chagall());
 			if (fw != B_OK)
@@ -676,6 +684,7 @@ wave511_control(void* cookie, uint32 op, void* buffer, size_t length)
 		case WAVE511_STREAM_FLUSH:
 		case WAVE511_STREAM_INFO:
 		case WAVE511_STREAM_GET_FRAME_PLANES:
+		case WAVE511_STREAM_TEST_WEDGE:
 			return wave511_stream_control(op, buffer, length);
 	}
 	return B_DEV_INVALID_IOCTL;

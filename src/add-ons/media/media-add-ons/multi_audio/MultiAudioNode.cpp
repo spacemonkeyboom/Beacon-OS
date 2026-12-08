@@ -500,6 +500,11 @@ MultiAudioNode::NodeRegistered()
 	const void *data;
 	ssize_t size;
 	while (fConfig.FindInt32("parameterID", index, &parameterID) == B_OK) {
+		if (_DriverKeepsParameter(parameterID)) {
+			// Beacon: the driver's own saved value wins (see below)
+			index++;
+			continue;
+		}
 		if (fConfig.FindData("parameterData", B_RAW_TYPE, index, &data, &size)
 				== B_OK) {
 			SetParameterValue(parameterID, TimeSource()->Now(), data, size);
@@ -2164,6 +2169,32 @@ MultiAudioNode::_FillNextBuffer(multi_buffer_info& info, node_output& output)
 	header->start_time = PerformanceTimeFor(info.recorded_real_time);
 
 	return buffer;
+}
+
+
+/*!	Beacon: true for parameters whose value the driver saves and restores
+	by itself, so the add-on must not replay its own saved copy at start.
+	This add-on saves its settings only when the node is destroyed (clean
+	media_server quit), so after a power cut its copy is older than the
+	driver's and would undo the user's last choice. Today: the "Output"
+	selector (headphones / HDMI) of pwmdac_jh7110, which writes "output ..."
+	to ~/config/settings/kernel/drivers/pwmdac_jh7110 on every switch.
+*/
+bool
+MultiAudioNode::_DriverKeepsParameter(int32 id)
+{
+	if (strstr(fDevice->Path(), "/audio/hmulti/pwmdac/") == NULL)
+		return false;
+
+	for (int32 i = 0; i < fWeb->CountParameters(); i++) {
+		BParameter* parameter = fWeb->ParameterAt(i);
+		if (parameter->ID() != id)
+			continue;
+		return parameter->Type() == BParameter::B_DISCRETE_PARAMETER
+			&& strcmp(parameter->Kind(), B_INPUT_MUX) == 0
+			&& strcmp(parameter->Name(), "Output") == 0;
+	}
+	return false;
 }
 
 

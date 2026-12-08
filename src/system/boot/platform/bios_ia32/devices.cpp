@@ -738,6 +738,8 @@ platform_get_boot_partitions(struct stage2_args *args, Node *bootDevice,
 		// offset as reported by the BFS boot block
 		if (offset >= partition->offset
 			&& offset < partition->offset + partition->size) {
+			// Beacon: move it, a Node has one list link (GitHub issue #1).
+			list->Remove(partition);
 			bootList->Insert(partition);
 			return B_OK;
 		}

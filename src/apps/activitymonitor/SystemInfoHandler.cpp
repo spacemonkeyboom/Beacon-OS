@@ -35,8 +35,21 @@ SystemInfoHandler::SystemInfoHandler()
 	fMediaConnections = 0;
 	fMediaBuffers = 0;
 
-	fThermalFD = open("/dev/power/acpi_thermal/0", O_RDONLY);
-	if (fThermalFD <= 0) {
+	// Beacon: not only ACPI; the first thermal driver that is present (all
+	// of them print "Current Temperature: " in their text output). Idea
+	// from RenkuOS PR #493 (MIT).
+	static const char* const kThermalDevices[] = {
+		"/dev/power/acpi_thermal/0",
+		"/dev/power/pch_thermal/0",
+		"/dev/power/amd_thermal/0",
+		"/dev/power/jh7110_thermal/0",
+	};
+	fThermalFD = -1;
+	for (size_t i = 0; i < sizeof(kThermalDevices) / sizeof(kThermalDevices[0])
+			&& fThermalFD < 0; i++) {
+		fThermalFD = open(kThermalDevices[i], O_RDONLY);
+	}
+	if (fThermalFD < 0) {
 		fThermalZoneName = B_TRANSLATE("No thermal sensor");
 		return;
 	}
@@ -51,7 +64,8 @@ SystemInfoHandler::SystemInfoHandler()
 
 SystemInfoHandler::~SystemInfoHandler()
 {
-	close(fThermalFD);
+	if (fThermalFD >= 0)
+		close(fThermalFD);
 }
 
 
@@ -229,7 +243,9 @@ SystemInfoHandler::Temperature() const
 		// it unusable.
 		// The ioctl reply also uses a different format for each of the *_thermal drivers, so that
 		// would be a problem if ActivityMonitor is extended to collect info from these as well.
-		pread(fThermalFD, buffer, sizeof(buffer), 0);
+		ssize_t bytes = pread(fThermalFD, buffer, sizeof(buffer) - 1, 0);
+		buffer[bytes > 0 ? bytes : 0] = '\0';
+			// Beacon: terminate before parsing
 
 		char* currTemp = strstr(buffer, "Current Temperature: ");
 		if (currTemp != NULL)

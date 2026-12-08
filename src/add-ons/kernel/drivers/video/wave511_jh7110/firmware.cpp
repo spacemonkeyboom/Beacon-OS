@@ -547,6 +547,253 @@ fail:
 }
 
 
+// #pragma mark - recovery (2026-12-06)
+
+
+// Bus quiesce and soft reset, from wave5_vpu_reset() (wave5-hw.c,
+// BSD-3-Clause option): the offsets, the bit values and the order.
+static const uint32 kVpuResetReq = 0x0050;
+static const uint32 kVpuResetStatus = 0x0054;
+static const uint32 kRstBlockAll = 0x3fffffff;
+static const uint32 kConfig0VcoreBackbone = 1u << 22;
+static const uint32 kConfig0VcpuBackbone = 1u << 28;
+static const uint32 kGdiBusCtrl = 0x8800 + 0x0f0;
+static const uint32 kGdiBusStatus = 0x8800 + 0x0f4;
+static const uint32 kBackboneBusCtrlVcpu = 0xfe00 + 0x010;
+static const uint32 kBackboneBusStatusVcpu = 0xfe00 + 0x014;
+static const uint32 kBackboneBusCtrlVcore0 = 0x8e00 + 0x010;
+static const uint32 kBackboneBusStatusVcore0 = 0x8e00 + 0x014;
+static const uint32 kCombinedBusCtrl = 0xfe00 + 0x010;
+static const uint32 kCombinedBusStatus = 0xfe00 + 0x014;
+static const uint32 kBusIdleWave511 = 0x3f;
+static const int kQuiesceWaitMs = 100;
+static const int kResetWaitMs = 100;
+
+
+static bool
+fio_read(volatile uint32* regs, uint32 address, uint32& value)
+{
+	write_reg(regs, kFioCtrl, address & 0xffff);
+	for (int i = 0; i < 1000; i++) {
+		if ((read_reg(regs, kFioCtrl) & kFioReady) != 0) {
+			value = read_reg(regs, kFioData);
+			return true;
+		}
+		spin(10);
+	}
+	return false;
+}
+
+
+// Disables new bus requests and waits until the outstanding ones are done.
+static bool
+fio_wait_value(volatile uint32* regs, uint32 address, uint32 want)
+{
+	uint32 value = 0;
+	for (int ms = 0; ms < kQuiesceWaitMs; ms++) {
+		if (fio_read(regs, address, value) && value == want)
+			return true;
+		snooze(1000);
+	}
+	ERROR("recover: bus status %#" B_PRIx32 " = %#" B_PRIx32 ", want %#"
+		B_PRIx32 "\n", address, value, want);
+	return false;
+}
+
+
+static bool
+quiesce_bus(volatile uint32* regs, uint32 config0)
+{
+	bool quiet = true;
+	if ((config0 & kConfig0Backbone) != 0) {
+		if ((config0 & kConfig0VcoreBackbone) != 0) {
+			if ((config0 & kConfig0VcpuBackbone) != 0) {
+				fio_write(regs, kBackboneBusCtrlVcpu, 0xff);
+				quiet = fio_wait_value(regs, kBackboneBusStatusVcpu, 0)
+					&& quiet;
+			}
+			fio_write(regs, kBackboneBusCtrlVcore0, 0x7);
+			quiet = fio_wait_value(regs, kBackboneBusStatusVcore0,
+				kBusIdleWave511) && quiet;
+		} else {
+			fio_write(regs, kCombinedBusCtrl, 0x7);
+			quiet = fio_wait_value(regs, kCombinedBusStatus, kBusIdleWave511)
+				&& quiet;
+		}
+	} else {
+		fio_write(regs, kGdiBusCtrl, 0x100);
+		quiet = fio_wait_value(regs, kGdiBusStatus, kBusIdleWave511);
+	}
+	return quiet;
+}
+
+
+static void
+release_bus(volatile uint32* regs, uint32 config0)
+{
+	if ((config0 & kConfig0Backbone) != 0) {
+		if ((config0 & kConfig0VcoreBackbone) != 0) {
+			if ((config0 & kConfig0VcpuBackbone) != 0)
+				fio_write(regs, kBackboneBusCtrlVcpu, 0);
+			fio_write(regs, kBackboneBusCtrlVcore0, 0);
+		} else
+			fio_write(regs, kCombinedBusCtrl, 0);
+	} else
+		fio_write(regs, kGdiBusCtrl, 0);
+}
+
+
+static bool
+soft_reset(volatile uint32* regs)
+{
+	write_reg(regs, kVpuResetReq, kRstBlockAll);
+	bool done = false;
+	for (int ms = 0; ms < kResetWaitMs; ms++) {
+		if (read_reg(regs, kVpuResetStatus) == 0) {
+			done = true;
+			break;
+		}
+		snooze(1000);
+	}
+	write_reg(regs, kVpuResetReq, 0);
+	if (!done) {
+		ERROR("recover: reset status still %#" B_PRIx32 "\n",
+			read_reg(regs, kVpuResetStatus));
+	}
+	return done;
+}
+
+
+// Stops a wedged VPU and starts chagall.bin again in the firmware area
+// it already owns (wave5_vpu_init() order: firmware into the buffer,
+// PO_CONF 0, reset, remap, init registers, INIT_VPU). `stopped` is true
+// once the VPU can no longer master the bus (bus quiesced and reset, or
+// the SYSCRG reset lines asserted and released), so the caller may free
+// the DMA areas of the stream that wedged.
+status_t
+wave511_firmware_recover(bool& stopped)
+{
+	stopped = false;
+	if (!sHandedToDevice || sFirmwareArea < 0)
+		return B_NOT_ALLOWED;
+	// Held after an earlier failed recovery: release the block first.
+	if (!wave511_syscrg_did_enable() && wave511_syscrg_reset_cycle() != B_OK)
+		return B_NOT_ALLOWED;
+	bigtime_t start = system_time();
+
+	area_id regsArea = -1;
+	volatile uint32* regs = NULL;
+	status_t status = map_rw("wave511 recover regs", kDecoderPhys,
+		kDecoderSize, regsArea, regs);
+	if (status != B_OK)
+		return status;
+	area_id ccacheArea = -1;
+	volatile uint32* ccache = NULL;
+	status = map_rw("wave511 recover ccache", kCcachePhys, B_PAGE_SIZE,
+		ccacheArea, ccache);
+	if (status != B_OK) {
+		unmap(regsArea);
+		return status;
+	}
+	volatile uint64* flush64 = (volatile uint64*)((addr_t)ccache
+		+ kFlush64Offset);
+	uint32 pcBefore = read_reg(regs, kCurPcOffset);
+	sFirmwareRunning = false;
+
+	// The VPU does not answer: clear BUSY by hand (as wave5_vpu_reset).
+	write_reg(regs, kBusyStatus, 0);
+	uint32 config0 = read_reg(regs, kVpuConfig0);
+	bool quiet = quiesce_bus(regs, config0);
+	bool reset = soft_reset(regs);
+	release_bus(regs, config0);
+	if (quiet && reset)
+		stopped = true;
+	else {
+		// Last resort: the SYSCRG reset lines (clocks stay on).
+		ERROR("recover: soft reset incomplete (bus quiet %d, reset %d); "
+			"cycling the vpu_dec reset lines\n", quiet, reset);
+		if (wave511_syscrg_reset_cycle() == B_OK)
+			stopped = true;
+	}
+
+	// Firmware again: the old image may have been overwritten by the
+	// VCPU's data, so copy the file into the area once more.
+	area_info info;
+	uint8* dma = NULL;
+	if (get_area_info(sFirmwareArea, &info) == B_OK)
+		dma = (uint8*)info.address;
+	int fd = -1;
+	if (dma == NULL) {
+		status = B_ERROR;
+		goto out;
+	}
+	if (!stopped) {
+		status = B_BUSY;
+		goto out;
+	}
+	fd = _kern_open(-1, wave511_firmware_find_chagall(), O_RDONLY, 0);
+	if (fd < 0) {
+		status = (status_t)fd;
+		goto out;
+	}
+	memset(dma, 0, kCommonBytes);
+	status = read_exact(fd, dma, kChagallBytes);
+	_kern_close(fd);
+	if (status != B_OK)
+		goto out;
+	status = flush_phys(flush64, sFirmwarePhys, kCommonBytes);
+	if (status != B_OK)
+		goto out;
+
+	zero_command(regs);
+	// Reset once more with the new image in place, as wave5_vpu_init()
+	// does before it programs the remap.
+	write_reg(regs, kBusyStatus, 0);
+	if (!quiesce_bus(regs, config0) || !soft_reset(regs)) {
+		release_bus(regs, config0);
+		status = B_TIMED_OUT;
+		goto out;
+	}
+	release_bus(regs, config0);
+	write_reg(regs, kCodeBase, (uint32)sFirmwarePhys);
+	write_reg(regs, kCodeSizeReg, (uint32)kCodeSize);
+	status = remap_pages(regs, sFirmwarePhys);
+	if (status != B_OK)
+		goto out;
+	write_init_params(regs, sFirmwarePhys);
+	issue_init(regs);
+	status = wait_init(regs);
+	if (status == B_OK && read_reg(regs, kRetSuccess) == 0) {
+		ERROR("recover: init refused, fail reason %#" B_PRIx32 "\n",
+			read_reg(regs, kRetFailReason));
+		status = B_ERROR;
+	}
+	if (status == B_OK)
+		sFirmwareRunning = true;
+
+out:
+	INFO("recover: %s in %" B_PRId64 " ms (pc before %#" B_PRIx32 ", after %#"
+		B_PRIx32 ", bus quiet %d, VPU stopped %d)\n",
+		status == B_OK ? "firmware running again" : strerror(status),
+		(system_time() - start) / 1000, pcBefore,
+		read_reg(regs, kCurPcOffset), quiet, stopped);
+	if (status != B_OK && stopped) {
+		// Keep a half-started VCPU off the bus (as the boot-time load).
+		wave511_syscrg_hold_resets();
+	}
+	unmap(ccacheArea);
+	unmap(regsArea);
+	return status;
+}
+
+
+bool
+wave511_firmware_started()
+{
+	return sHandedToDevice;
+}
+
+
 bool
 wave511_firmware_running()
 {

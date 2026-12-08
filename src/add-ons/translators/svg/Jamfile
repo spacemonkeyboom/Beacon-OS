@@ -1,0 +1,31 @@
+SubDir HAIKU_TOP src add-ons translators svg ;
+
+# Beacon: SVG reader built on nanosvg (zlib licence, see THIRD_PARTY.md).
+
+SubDirHdrs [ FDirName $(SUBDIR) $(DOTDOT) shared ] ;
+
+AddResources SVGTranslator : SVGTranslator.rdef ;
+
+# nanosvg is plain C in a C++ file; keep its warnings out of the build log.
+SubDirC++Flags -Wno-unused-function -Wno-sign-compare ;
+
+local architectureObject ;
+for architectureObject in [ MultiArchSubDirSetup ] {
+	on $(architectureObject) {
+		Translator [ MultiArchDefaultGristFiles SVGTranslator ] :
+			main.cpp
+			SVGTranslator.cpp
+			: be translation
+			[ MultiArchDefaultGristFiles libtranslatorsutils.a ]
+			[ TargetLibsupc++ ] localestub
+			: true
+		;
+	}
+}
+
+DoCatalogs SVGTranslator :
+	x-vnd.Beacon-SVGTranslator
+	:
+	main.cpp
+	SVGTranslator.cpp
+;
