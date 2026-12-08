@@ -42,6 +42,23 @@ GPU features (Vulkan, OpenGL on the GPU, WebGL on the GPU, fast games) work on
 all three boards: the VisionFive 2 Lite (JH7110S) has the same PowerVR GPU as
 the JH7110 boards, and the same image enables it everywhere.
 
+## Screenshots
+
+Captured on an Orange Pi RV running Beacon 0.7, each game in a window.
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/spacemonkeyboom/Beacon-OS/main/docs/beacon/screenshots/0.7/tekwar.jpg" alt="TekWar on Beacon 0.7" width="420">
+  <img src="https://raw.githubusercontent.com/spacemonkeyboom/Beacon-OS/main/docs/beacon/screenshots/0.7/rott.jpg" alt="Rise of the Triad title screen on Beacon 0.7" width="420">
+</p>
+<p align="center">
+  <img src="https://raw.githubusercontent.com/spacemonkeyboom/Beacon-OS/main/docs/beacon/screenshots/0.7/doom.jpg" alt="Chocolate Doom, DOOM shareware episode, on Beacon 0.7" width="420">
+  <img src="https://raw.githubusercontent.com/spacemonkeyboom/Beacon-OS/main/docs/beacon/screenshots/0.7/freedoom1.jpg" alt="Freedoom Phase 1 on Beacon 0.7" width="420">
+</p>
+<p align="center">
+  <img src="https://raw.githubusercontent.com/spacemonkeyboom/Beacon-OS/main/docs/beacon/screenshots/0.7/freedoom2.jpg" alt="Freedoom Phase 2 on Beacon 0.7" width="420">
+  <img src="https://raw.githubusercontent.com/spacemonkeyboom/Beacon-OS/main/docs/beacon/screenshots/0.7/openttd.jpg" alt="OpenTTD 14.1 on Beacon 0.7" width="420">
+</p>
+
 ## What's new in 0.7
 
 ### Graphics
