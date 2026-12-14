@@ -18,6 +18,9 @@ at 1.6 GHz).
 
 ## In short
 
+> **Beacon boots only from a microSD card in the board's card slot.** Booting
+> from USB storage, NVMe or through GRUB is not supported yet.
+
 * **Three new boards: Milk-V Mars, Orange Pi RV2 and Milk-V Jupiter.**
   * **Milk-V Mars** (JH7110) boots the card from its factory firmware, with
     USB keyboard, mouse and game pad, Ethernet, HDMI audio, the PowerVR GPU,

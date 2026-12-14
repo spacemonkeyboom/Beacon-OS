@@ -39,6 +39,9 @@ Development is AI-assisted.
 
 One SD card was tested on all six boards for this release, including a
 power-cut test.
+
+> **Beacon boots only from a microSD card in the board's card slot.** Booting
+> from USB storage, NVMe or through GRUB is not supported yet.
 Image: `beacon-0.7.1-riscv64.image.xz` (about 716 MiB), SHA-256
 `343df6b48c7515a173f1c1ed8b581da1847fe089420951a5473608f51ffa7a3c`.
 
