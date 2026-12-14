@@ -5,7 +5,7 @@
  *
  * audio_output: show or switch the output of a multi_audio (hmulti) device
  * that has an "Output" selector (B_MULTI_MIX_MUX), like the JH7110 audio
- * driver (Headphones / HDMI).
+ * driver (Headphones / HDMI) or the SpacemiT K1 audio driver (k1_audio).
  *
  *   audio_output [-d device]            print the current output and choices
  *   audio_output [-d device] hdmi       switch to HDMI
@@ -14,7 +14,8 @@
  * Works while the media server plays: the driver lets any number of
  * programs open the device for the description and mix ioctls; only the
  * streaming ioctls belong to one opener. The driver saves the choice in
- * ~/config/settings/kernel/drivers/pwmdac_jh7110 ("output hdmi|headphones").
+ * ~/config/settings/kernel/drivers/pwmdac_jh7110 (K1: .../k1_audio)
+ * ("output hdmi|headphones").
  */
 
 
@@ -32,6 +33,9 @@
 
 
 static const char* kDefaultDevice = "/dev/audio/hmulti/pwmdac/1";
+// Beacon K1 M8: the SpacemiT K1 driver (jack + HDMI), tried when the
+// default device does not exist and no -d was given.
+static const char* kK1Device = "/dev/audio/hmulti/k1_audio/1";
 static const int32 kMaxControls = 128;
 
 
@@ -39,7 +43,7 @@ static void
 usage()
 {
 	fprintf(stderr, "usage: audio_output [-d device] [hdmi|jack|headphones]\n"
-		"default device: %s\n", kDefaultDevice);
+		"default device: %s (else %s)\n", kDefaultDevice, kK1Device);
 	exit(1);
 }
 
@@ -73,6 +77,10 @@ main(int argc, char** argv)
 	const char* wanted = optind < argc ? argv[optind] : NULL;
 
 	int fd = open(path, O_RDWR);
+	if (fd < 0 && path == kDefaultDevice) {
+		path = kK1Device;
+		fd = open(path, O_RDWR);
+	}
 	if (fd < 0) {
 		fprintf(stderr, "audio_output: cannot open %s: %s\n", path,
 			strerror(errno));

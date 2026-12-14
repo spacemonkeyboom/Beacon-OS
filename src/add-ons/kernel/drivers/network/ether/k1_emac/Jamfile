@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT
+# Copyright 2026, The Beacon Project.
+
+SubDir HAIKU_TOP src add-ons kernel drivers network ether k1_emac ;
+
+# SpacemiT K1 (Ky X1) Ethernet MAC, first for the Orange Pi RV2. Based on
+# OpenBSD if_smte.c / ytphy.c (ISC); Beacon glue MIT. See THIRD_PARTY.md.
+
+SubDirC++Flags -fno-rtti ;
+
+UsePrivateKernelHeaders ;
+UsePrivateHeaders drivers net ;
+
+KernelAddon k1_emac :
+	K1Emac.cpp
+	K1EmacPhy.cpp
+	kernel_interface.cpp
+;

@@ -466,6 +466,60 @@ vfs_bootstrap_file_systems(void)
 }
 
 
+#if defined(__riscv)
+#	include <arch/riscv64/beacon_k1_diag.h>
+#endif
+
+#if defined(__riscv)
+/*!	Beacon: K1 bring-up trace. Lists every disk device and its partitions
+	(path, size, content type) in plain ASCII, so a serial log shows whether
+	the SD card driver published the card and what the partitioning module
+	found on it. Only called on the SpacemiT K1 (arch_args.socId).
+*/
+static void
+k1_dump_disk_devices(const char* when)
+{
+	KDiskDeviceManager* manager = KDiskDeviceManager::Default();
+	if (manager == NULL) {
+		dprintf("K1: disks (%s): no disk device manager\n", when);
+		return;
+	}
+
+	struct DumpVisitor : KPartitionVisitor {
+		virtual bool VisitPre(KPartition* partition)
+		{
+			KPath path;
+			if (partition->GetPath(&path) != B_OK)
+				return false;
+			const char* type = partition->ContentType();
+			const char* name = partition->ContentName();
+			dprintf("K1:   %s: offset %" B_PRIdOFF " size %" B_PRIdOFF
+				" MiB, content %s%s%s%s\n", path.Path(), partition->Offset(),
+				partition->Size() / (1024 * 1024),
+				type != NULL ? type : "(none)", name != NULL ? " \"" : "",
+				name != NULL ? name : "", name != NULL ? "\"" : "");
+			count++;
+			return false;
+		}
+		int32 count = 0;
+	} visitor;
+
+	int32 devices = 0;
+	KDiskDevice* device;
+	int32 cookie = 0;
+	while ((device = manager->NextDevice(&cookie)) != NULL) {
+		devices++;
+		dprintf("K1: disk %s: %" B_PRIdOFF " MiB%s\n", device->Path(),
+			device->Size() / (1024 * 1024),
+			device->IsRemovable() ? ", removable" : "");
+		device->VisitEachDescendant(&visitor);
+	}
+	dprintf("K1: disks (%s): %" B_PRId32 " device(s), %" B_PRId32
+		" partition(s) published\n", when, devices, visitor.count);
+}
+#endif
+
+
 void
 vfs_mount_boot_file_system(kernel_args* args)
 {
@@ -482,8 +536,13 @@ vfs_mount_boot_file_system(kernel_args* args)
 	// a moment after the first scan, e.g. a USB stick behind the JH7110's
 	// VL805 + onboard hub. Rescan for up to ~15 seconds before giving up.
 	for (int32 retry = 0; partitions.IsEmpty() && retry < 60; retry++) {
-		if (retry == 0)
+		if (retry == 0) {
 			dprintf("vfs_boot: no boot partition yet, waiting for devices...\n");
+#if defined(__riscv)
+			if (BEACON_K1_TRACE_ON() && args->arch_args.socId == kRiscvSocK1)
+				k1_dump_disk_devices("first scan");
+#endif
+		}
 		snooze(250000);
 		status = get_boot_partitions(bootVolume, partitions);
 		if (status < B_OK)
@@ -494,7 +553,24 @@ vfs_mount_boot_file_system(kernel_args* args)
 		}
 	}
 
+#if defined(__riscv)
+	if (BEACON_K1_TRACE_ON() && !partitions.IsEmpty()
+		&& args->arch_args.socId == kRiscvSocK1)
+		k1_dump_disk_devices("boot partition found");
+#endif
+
 	if (partitions.IsEmpty()) {
+#if defined(__riscv)
+		// Beacon: say why in plain words on bring-up boards. The K1 SD
+		// slot is driven by busses/mmc/sdhci_k1 (look for "K1: sdhci:"
+		// lines above); USB (DWC3) and the eMMC are not supported yet.
+		if (args->arch_args.socId == kRiscvSocK1) {
+			k1_dump_disk_devices("giving up");
+			dprintf("K1: no boot volume: no BFS boot partition on any disk "
+				"(SD slot = sdhci_k1, see \"K1: sdhci:\" lines; USB = DWC3 "
+				"and eMMC not supported)\n");
+		}
+#endif
 		panic("did not find any boot partitions! @! syslog | tail 15");
 	}
 

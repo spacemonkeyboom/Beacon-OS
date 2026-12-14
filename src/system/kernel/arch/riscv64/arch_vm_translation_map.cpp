@@ -16,6 +16,7 @@
 #include <KernelExport.h>
 #include <kernel.h>
 #include <vm/vm.h>
+#include <arch/riscv64/arch_memory_attr.h>
 #include <vm/vm_priv.h>
 #include <vm/VMAddressSpace.h>
 #include <Clint.h>
@@ -129,6 +130,9 @@ arch_vm_translation_map_init(kernel_args *args,
 #endif
 
 	sPageTable = SatpReg{.val = Satp()}.ppn * B_PAGE_SIZE;
+
+	// Beacon: PTE memory types and cache maintenance back ends (K1)
+	riscv_memory_attr_init(args);
 
 	dprintf("physMapBase: %#" B_PRIxADDR "\n", args->arch_args.physMap.start);
 	dprintf("physMemBase: %#" B_PRIxADDR "\n", args->physical_memory_range[0].start);

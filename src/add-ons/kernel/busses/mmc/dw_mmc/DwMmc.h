@@ -146,6 +146,9 @@ enum {
 	kDwIntAllButCd		= 0xfffffffe,
 	// Clearing RINTSTS before a command must not drop a pending SDIO IRQ.
 	kDwIntAllButCdSdio	= 0xfffefffe,
+	// Beacon: signal-integrity class data errors (CRC, start/end bit). On
+	// these DoIO retries and, if they repeat, steps the card clock down.
+	kDwIntCrcErrors		= kDwIntDcrc | kDwIntEbe | kDwIntSbe,
 };
 
 // CMD
@@ -224,6 +227,18 @@ enum {
 	// one 32-bit register per clock. Bit 31 = enable, bits 23:0 = divider.
 	// (Linux include/dt-bindings/clock/starfive,jh7110-crg.h and
 	// drivers/clk/starfive/clk-starfive-jh71x0.h)
+	kJh7110SysClkBusRoot	= 5,		// mux: 0 = osc, 1 = pll2 (bit 24)
+	kJh7110SysClkAxiCfg0	= 7,		// divider of bus_root
+	kJh7110ClkMuxShift		= 24,
+	kJh7110OscHz			= 24000000,
+	// Beacon: PLL2 in the SYS syscon (Linux clk-starfive-jh7110-pll.c,
+	// RenkuOS Jh7110ClockTree.cpp): 0x2c dacpd [15], dsmpd [16], fbdiv
+	// [28:17]; 0x30 frac [23:0], postdiv1 [29:28]; 0x34 prediv [5:0].
+	kJh7110SysSysconBase	= 0x13030000,
+	kJh7110Pll2Fbdiv		= 0x2c,
+	kJh7110Pll2Frac			= 0x30,
+	kJh7110Pll2Prediv		= 0x34,
+	kJh7110Pll2NominalHz	= 1188000000,
 	kJh7110SysClkSdio0Ahb	= 91,
 	kJh7110SysClkSdio0Card	= 93,
 	kJh7110ClkEnable		= 1u << 31,
@@ -247,6 +262,7 @@ struct DwMmcConfig {
 	size_t			physSize;
 	uint64			irq;
 	uint32			busHz;			// card input clock ("ciu")
+	bool			busHzFromDt;	// busHz came from the DT, not assumed
 	uint32			maxHz;			// DT max-frequency, 0 = busHz
 	uint32			fifoDepth;		// DT fifo-depth, 0 = read FIFOTH
 	uint32			dataAddr;		// DT data-addr, 0 = by version
@@ -267,6 +283,7 @@ struct DwMmcConfig {
 	uint32			maxKhzSetting;		// driver settings max_clock_khz
 	bool			isJh7110Sdio0;
 	bool			liteSdio1;		// VF2 Lite on-board Wi-Fi slot: pinmux
+	bool			isMilkv;		// Milk-V board (Mars): sdio0 = eMMC socket
 };
 
 
@@ -328,6 +345,10 @@ private:
 			void				_Write(uint32 reg, uint32 value);
 
 			status_t			_CheckJh7110Clocks();
+			uint32				_MeasureJh7110Ciu(int index);
+			status_t			_DoIOAttempt(uint8_t command, uint32 address,
+									const DataPhase& data, bool multiBlock);
+			bool				_StepDownClock();
 			bool				_ResetController(uint32 flags);
 			status_t			_UpdateClockRegisters();
 			status_t			_SetClockHz(uint32 hz);
@@ -394,6 +415,9 @@ private:
 			Jh7110SysGpio*		fGpio;
 			card_type			fCardType;
 			uint32				fCurrentHz;
+			uint32				fClockCapHz;	// Beacon: CRC step-down cap
+			int32				fCrcStreak;		// CRC errors in a row
+			uint32				fLastDataError;	// RINTSTS of the last error
 			uint32				fBusWidth;
 			bool				fSendInit;
 

@@ -23,6 +23,11 @@
  *   until the driver unloads; each Start() clears and reuses it. Taking a
  *   fresh contiguous run on every first open() failed with "start failed:
  *   Out of memory" once low memory was fragmented (2026-12-05).
+ * - K1 M7 (2026-12-08): the SpacemiT K1's BXE-2-32 (36.29.52.182) as a
+ *   second SoC (fSoc == POWERVR_SOC_K1): its power, clock, reset, cache
+ *   and bus address glue is in PowerVRDeviceK1.cpp; here only the SoC
+ *   constants (firmware name, BVNC, register base, interrupt) are chosen
+ *   and the JH7110 paths are skipped. The JH7110 behaviour is unchanged.
  */
 
 
@@ -132,6 +137,14 @@ static const uint32 kResets[] = { 27, 21, 22 };
 
 // MIPS firmware
 #define FIRMWARE_NAME					"rogue_36.50.54.182_v1.fw"
+#define GPU_INTERRUPT					82		// PLIC source
+
+// Beacon K1 M7: SpacemiT K1 (vendor x1.dtsi imggpu@cac00000, mainline
+// binding spacemit,k1-gpu / img,img-bxe-2-32)
+#define K1_GPU_BASE						0xcac00000
+#define K1_GPU_INTERRUPT				75		// PLIC source
+#define K1_FIRMWARE_NAME				"rogue_36.29.52.182_v1.fw"
+#define K1_EXPECTED_BVNC				0x0024001d003400b6ULL
 #define FIRMWARE_MAX_SIZE				(512 * 1024)
 #define EXPECTED_BVNC					0x00240032003600b6ULL
 #define PAGE_TABLE_PAGES				4
@@ -212,6 +225,34 @@ static const char* const kFirmwareDirectories[] = {
 	"/boot/system/non-packaged/data/firmware/powervr",
 	"/boot/system/data/firmware/powervr",
 };
+
+
+static inline const char*
+firmware_name(powervr_soc soc)
+{
+	return soc == POWERVR_SOC_K1 ? K1_FIRMWARE_NAME : FIRMWARE_NAME;
+}
+
+
+static inline uint64
+expected_bvnc(powervr_soc soc)
+{
+	return soc == POWERVR_SOC_K1 ? K1_EXPECTED_BVNC : EXPECTED_BVNC;
+}
+
+
+static inline phys_addr_t
+gpu_base(powervr_soc soc)
+{
+	return soc == POWERVR_SOC_K1 ? K1_GPU_BASE : GPU_BASE;
+}
+
+
+static inline int32
+gpu_interrupt(powervr_soc soc)
+{
+	return soc == POWERVR_SOC_K1 ? K1_GPU_INTERRUPT : GPU_INTERRUPT;
+}
 
 
 static inline void
@@ -456,7 +497,7 @@ FirmwareHeap::FreeOffset(uint32 offset, size_t size)
 //	#pragma mark - PowerVRDevice
 
 
-PowerVRDevice::PowerVRDevice()
+PowerVRDevice::PowerVRDevice(powervr_soc soc)
 	:
 	interrupts(0),
 	mmuPageFaults(0),
@@ -474,6 +515,9 @@ PowerVRDevice::PowerVRDevice()
 	fPMU(NULL),
 	fClocks(NULL),
 	fFlush64(NULL),
+	fSoc(soc),
+	fK1Apmu(NULL),
+	fK1Mpmu(NULL),
 	fImage(NULL),
 	fImageSize(0),
 	fPageTable(NULL),
@@ -490,6 +534,8 @@ PowerVRDevice::PowerVRDevice()
 	fEvent.Init(this, "powervr firmware event");
 	for (int i = 0; i < 4; i++)
 		fRegisterAreas[i] = -1;
+	for (int i = 0; i < 3; i++)
+		fK1Areas[i] = -1;
 
 	memset(&fContextEnvironment, 0, sizeof(fContextEnvironment));
 	fContextEnvironment.cookie = this;
@@ -523,6 +569,8 @@ PowerVRDevice::~PowerVRDevice()
 status_t
 PowerVRDevice::_MapRegisters()
 {
+	if (fSoc == POWERVR_SOC_K1)
+		return _K1MapRegisters();
 	if (fRegisterAreas[0] >= 0)
 		return B_OK;
 
@@ -559,6 +607,10 @@ PowerVRDevice::_MapRegisters()
 void
 PowerVRDevice::_UnmapRegisters()
 {
+	if (fSoc == POWERVR_SOC_K1) {
+		_K1UnmapRegisters();
+		return;
+	}
 	for (int i = 0; i < 4; i++) {
 		if (fRegisterAreas[i] >= 0)
 			delete_area(fRegisterAreas[i]);
@@ -574,6 +626,10 @@ PowerVRDevice::_UnmapRegisters()
 void
 PowerVRDevice::Sync(phys_addr_t physical, size_t size)
 {
+	if (fSoc == POWERVR_SOC_K1) {
+		_K1Sync(physical, size);
+		return;
+	}
 	phys_addr_t end = physical + size;
 	physical &= ~(phys_addr_t)(CCACHE_LINE - 1);
 	memory_fence();
@@ -640,6 +696,8 @@ set_sys_resets(volatile uint32* clocks, uint32 mask, bool assert)
 status_t
 PowerVRDevice::_PowerUp()
 {
+	if (fSoc == POWERVR_SOC_K1)
+		return _K1PowerUp();
 	if ((fPMU[PMU_CURRENT_MODE / 4] & PMU_DOMAIN_GPUA) == 0) {
 		// only the GPUA bit: the other domains (VOUT) must not switch
 		cpu_status state = disable_interrupts();
@@ -692,6 +750,10 @@ PowerVRDevice::_PowerUp()
 void
 PowerVRDevice::_PowerDown()
 {
+	if (fSoc == POWERVR_SOC_K1) {
+		_K1PowerDown();
+		return;
+	}
 	// Beacon: through set_sys_resets() (shared reset words)
 	set_sys_resets(fClocks, (1u << 21) | (1u << 22), true);
 }
@@ -798,6 +860,11 @@ PowerVRDevice::ApplyCoreClock()
 {
 	if (!fRunning)
 		return B_OK;
+	if (fSoc == POWERVR_SOC_K1) {
+		// Beacon K1 M7: no thermal clock steps on the K1 yet (no sensor
+		// driver); the clock is set at power-up from the settings
+		return B_NOT_SUPPORTED;
+	}
 	uint64 limit = fClockLimit;
 	if (limit < 100000000 || limit > GPU_CORE_CLOCK_MAX)
 		return B_BAD_VALUE;
@@ -833,6 +900,10 @@ PowerVRDevice::ApplyCoreClock()
 status_t
 PowerVRDevice::_MeasureCoreClock()
 {
+	if (fSoc == POWERVR_SOC_K1) {
+		fCoreClock = _K1CoreClock();
+		return fCoreClock != 0 ? B_OK : B_ERROR;
+	}
 	uint64 pll2 = _PLL2Rate();
 	uint32 root = (fClocks[SYSCRG_GPU_ROOT] >> 24) & 0x3f;
 	uint32 divider = fClocks[SYSCRG_GPU_CORE] & GPU_CORE_DIVIDER_MASK;
@@ -855,11 +926,11 @@ PowerVRDevice::_LoadFirmware()
 	for (size_t i = 0; i < B_COUNT_OF(kFirmwareDirectories) && fd < 0; i++) {
 		char path[B_PATH_NAME_LENGTH];
 		snprintf(path, sizeof(path), "%s/%s", kFirmwareDirectories[i],
-			FIRMWARE_NAME);
+			firmware_name(fSoc));
 		fd = _kern_open(-1, path, O_RDONLY, 0);
 	}
 	if (fd < 0) {
-		POWERVR_TRACE("firmware %s not found\n", FIRMWARE_NAME);
+		POWERVR_TRACE("firmware %s not found\n", firmware_name(fSoc));
 		return B_ENTRY_NOT_FOUND;
 	}
 
@@ -938,7 +1009,7 @@ PowerVRDevice::_PrepareFirmware()
 	fFirmwareMajor = header->fw_version_major;
 	fFirmwareMinor = header->fw_version_minor;
 	fFirmwareBuild = header->fw_version_build;
-	if (fBVNC != EXPECTED_BVNC) {
+	if (fBVNC != expected_bvnc(fSoc)) {
 		POWERVR_TRACE("firmware for BVNC %#" B_PRIx64 "\n", fBVNC);
 		return B_BAD_DATA;
 	}
@@ -1042,7 +1113,7 @@ PowerVRDevice::_PrepareFirmware()
 	mipsfw_boot_data* boot = (mipsfw_boot_data*)
 		(data + bootData->alloc_offset);
 	boot->stack_phys_addr = fDataPhysical + stack->alloc_offset;
-	boot->reg_base = GPU_BASE;
+	boot->reg_base = gpu_base(fSoc);
 	for (int i = 0; i < PAGE_TABLE_PAGES; i++)
 		boot->pt_phys_addr[i] = fPageTablePhysical + i * B_PAGE_SIZE;
 	boot->pt_log2_page_size = 12;
@@ -1206,11 +1277,16 @@ PowerVRDevice::Start()
 		status = _PowerUp();
 		poweredUp = status == B_OK;
 	}
-	if (status == B_OK && *(volatile uint64*)(fRegisters + 0x20)
-			!= EXPECTED_BVNC) {
-		POWERVR_TRACE("not a BXE-4-32: CORE_ID %#" B_PRIx64 "\n",
-			*(volatile uint64*)(fRegisters + 0x20));
-		status = B_DEVICE_NOT_FOUND;
+	if (status == B_OK) {
+		// Beacon K1 M7: through _Read64() (two 32-bit reads on the K1)
+		uint64 coreID = _Read64(0x20);
+		if (fSoc == POWERVR_SOC_K1)
+			POWERVR_TRACE("K1: CORE_ID %#" B_PRIx64 "\n", coreID);
+		if (coreID != expected_bvnc(fSoc)) {
+			POWERVR_TRACE("not a %s: CORE_ID %#" B_PRIx64 "\n",
+				fSoc == POWERVR_SOC_K1 ? "BXE-2-32" : "BXE-4-32", coreID);
+			status = B_DEVICE_NOT_FOUND;
+		}
 	}
 	if (status == B_OK)
 		status = _MeasureCoreClock();
@@ -1226,7 +1302,8 @@ PowerVRDevice::Start()
 	if (status == B_OK) {
 		_Write32(CR_MIPS_WRAPPER_IRQ_CLEAR, 1);
 		_Write32(CR_MIPS_WRAPPER_IRQ_ENABLE, 1);
-		status = install_io_interrupt_handler(82, &_HandleInterrupt, this, 0);
+		status = install_io_interrupt_handler(gpu_interrupt(fSoc),
+			&_HandleInterrupt, this, 0);
 		fInterruptInstalled = status == B_OK;
 	}
 	if (status == B_OK) {
@@ -1271,7 +1348,8 @@ PowerVRDevice::Stop()
 	}
 	if (fInterruptInstalled) {
 		_Write32(CR_MIPS_WRAPPER_IRQ_ENABLE, 0);
-		remove_io_interrupt_handler(82, &_HandleInterrupt, this);
+		remove_io_interrupt_handler(gpu_interrupt(fSoc), &_HandleInterrupt,
+			this);
 		fInterruptInstalled = false;
 	}
 	if (fRunning) {

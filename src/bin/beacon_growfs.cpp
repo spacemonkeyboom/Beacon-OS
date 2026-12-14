@@ -11,8 +11,14 @@
  * Step 2 (the BFS add-on, next boot): Volume::_GrowToDevice() grows the
  * volume to its larger partition at mount time, before anything uses it.
  *
+ * 0.7.1 (M9): GPT cards too (the one-card JH7110 + K1 image): the tool then
+ * rewrites the GPT itself (beacon_growfs_gpt.h): backup entry array and
+ * header at the new end of the card, then the primary entries + header,
+ * then the protective MBR size. The kernel's partition map is not changed
+ * in place; it reads the new table on the next boot, like the MBR path.
+ *
  * The tool is a no-op (logs why) unless all of these hold: the boot volume
- * is BFS on a primary partition of an Intel (MBR) partition map on a real
+ * is BFS on a primary partition of an Intel (MBR) or GPT partition map on a real
  * disk device (not a file/image), it is the physically last partition, and
  * the volume was made with room to grow (grow_reserve). Other partitions
  * (EFI, VF2 FAT) are never touched; the kernel's partition map add-on also
@@ -41,6 +47,7 @@
 #include <syscalls.h>
 
 #include "beacon_growfs_math.h"
+#include "beacon_growfs_gpt.h"
 
 
 using namespace beacon_growfs;
@@ -165,6 +172,120 @@ get_change_counters(partition_id deviceID, partition_id parentID,
 }
 
 
+/*!	GPT card: finds the entry that starts at \a firstLba, grows it to end at
+	\a newLast and moves the backup GPT to the end of the card
+	(\a totalSectors). Write order: backup entries + backup header (outside
+	every partition), primary header + entries (LBA 1-33, one write), then
+	the protective MBR's size field.
+*/
+static status_t
+grow_gpt(const char* devicePath, uint64_t totalSectors, uint64_t firstLba,
+	uint64_t newLast)
+{
+	int fd = open(devicePath, O_RDWR);
+	if (fd < 0)
+		return errno;
+
+	status_t status = B_OK;
+	uint8_t* table = NULL;
+	do {
+		uint8_t primary[kGptSector];
+		if (read_pos(fd, kGptSector, primary, kGptSector) != kGptSector) {
+			status = B_IO_ERROR;
+			break;
+		}
+		gpt_header_info info = gpt_parse_header(primary);
+		if (!info.valid || info.entries_lba != 2) {
+			log("GPT: primary header not valid or entries not at LBA 2");
+			status = B_BAD_DATA;
+			break;
+		}
+		size_t arrayBytes = (size_t)info.entry_count * info.entry_size;
+		size_t arraySectors = (arrayBytes + kGptSector - 1) / kGptSector;
+		if (2 + arraySectors > info.first_usable) {
+			status = B_BAD_DATA;
+			break;
+		}
+		// LBA 1 + entries, read and written as one block
+		size_t tableBytes = (1 + arraySectors) * kGptSector;
+		table = (uint8_t*)malloc(tableBytes);
+		if (table == NULL) {
+			status = B_NO_MEMORY;
+			break;
+		}
+		if (read_pos(fd, kGptSector, table, tableBytes)
+				!= (ssize_t)tableBytes) {
+			status = B_IO_ERROR;
+			break;
+		}
+		uint8_t* entries = table + kGptSector;
+
+		int32 index = -1;
+		for (uint32 i = 0; i < info.entry_count; i++) {
+			if (gpt_entry_used(entries, info.entry_size, i)
+				&& gpt_entry_first(entries, info.entry_size, i) == firstLba) {
+				index = i;
+				break;
+			}
+		}
+		if (index < 0) {
+			log("GPT: no entry starts at LBA %" B_PRIu64, firstLba);
+			status = B_ENTRY_NOT_FOUND;
+			break;
+		}
+
+		uint8_t newPrimary[kGptSector];
+		uint8_t newBackup[kGptSector];
+		uint64_t backupEntriesLba = 0;
+		if (!gpt_grow(primary, entries, arraySectors * kGptSector,
+				totalSectors, index, newLast, newPrimary, newBackup,
+				backupEntriesLba)) {
+			log("GPT: entry %" B_PRId32 " cannot grow to LBA %" B_PRIu64
+				" on a card of %" B_PRIu64 " sectors", index + 1, newLast,
+				totalSectors);
+			status = B_BAD_VALUE;
+			break;
+		}
+		log("GPT: entry %" B_PRId32 " LBA %" B_PRIu64 "-%" B_PRIu64
+			", backup header at LBA %" B_PRIu64, index + 1, firstLba, newLast,
+			totalSectors - 1);
+
+		// 1. backup entries + header at the new end of the card
+		if (write_pos(fd, backupEntriesLba * kGptSector, entries,
+				arraySectors * kGptSector)
+					!= (ssize_t)(arraySectors * kGptSector)
+			|| write_pos(fd, (totalSectors - 1) * kGptSector, newBackup,
+				kGptSector) != kGptSector
+			|| fsync(fd) != 0) {
+			status = errno != 0 ? errno : B_IO_ERROR;
+			break;
+		}
+		// 2. primary header + entries
+		memcpy(table, newPrimary, kGptSector);
+		if (write_pos(fd, kGptSector, table, tableBytes)
+				!= (ssize_t)tableBytes || fsync(fd) != 0) {
+			status = errno != 0 ? errno : B_IO_ERROR;
+			break;
+		}
+		// 3. protective MBR: partition 1 (type 0xee) covers the whole card
+		uint8_t mbr[kGptSector];
+		if (read_pos(fd, 0, mbr, kGptSector) == kGptSector
+			&& mbr[510] == 0x55 && mbr[511] == 0xaa && mbr[446 + 4] == 0xee) {
+			uint64_t count = totalSectors - 1;
+			if (count > 0xffffffffULL)
+				count = 0xffffffffULL;
+			gpt_put_le(mbr + 446 + 12, count, 4);
+			write_pos(fd, 0, mbr, kGptSector);
+			fsync(fd);
+		}
+	} while (false);
+
+	free(table);
+	close(fd);
+	return status;
+}
+
+
 static int
 run(const char* mountPoint)
 {
@@ -201,10 +322,16 @@ run(const char* mountPoint)
 		mark_done("boot partition is not a primary partition of the disk");
 		return 0;
 	}
+	bool gpt = device.ContentType() != NULL
+		&& strcmp(device.ContentType(), kPartitionTypeEFI) == 0;
 	if (device.ContentType() == NULL
-		|| strcmp(device.ContentType(), kPartitionTypeIntel) != 0) {
-		mark_done("disk does not use an MBR (Intel) partition map; "
+		|| (!gpt && strcmp(device.ContentType(), kPartitionTypeIntel) != 0)) {
+		mark_done("disk uses neither an MBR (Intel) nor a GPT partition map; "
 			"not supported");
+		return 0;
+	}
+	if (gpt && device.BlockSize() != kGptSector) {
+		mark_done("GPT disk with a block size other than 512; not supported");
 		return 0;
 	}
 	if (partition->ContentType() == NULL
@@ -215,6 +342,11 @@ run(const char* mountPoint)
 
 	partition_facts facts;
 	facts.device_size = device.Size();
+	if (gpt) {
+		// the partition must end before the backup entry array (32 sectors
+		// for 128 entries of 128 bytes) and the backup header
+		facts.device_size -= 33 * (int64_t)kGptSector;
+	}
 	facts.offset = partition->Offset();
 	facts.size = partition->Size();
 	facts.content_size = partition->ContentSize();
@@ -283,6 +415,22 @@ run(const char* mountPoint)
 		mib(facts.size), mib(result.new_size), mib(facts.device_size));
 	if (sDryRun) {
 		log("dry run: nothing written");
+		return 0;
+	}
+
+	if (gpt) {
+		status = grow_gpt(devicePath.Path(), device.Size() / kGptSector,
+			partition->Offset() / kGptSector,
+			(partition->Offset() + result.new_size) / kGptSector - 1);
+		if (status != B_OK) {
+			log("rewriting the GPT failed: %s; will retry next boot",
+				strerror(status));
+			return 1;
+		}
+		sync();
+		log("GPT updated (backup header moved to the end of the card); the "
+			"file system grows to fill it on the next restart");
+		write_file(kStateFile, "restart-pending");
 		return 0;
 	}
 

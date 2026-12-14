@@ -3403,9 +3403,13 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 
 			BReference<ServerBitmap> bitmap(GetBitmap(token), true);
 			if (bitmap != NULL) {
+				// Beacon: read the back buffer unless something draws into
+				// the front buffer directly (the front buffer is uncached on
+				// the JH7110 and slow to read)
+				bool frontBufferOnly = fDesktop->FrontBufferHasDirectWriters();
 				if (fDesktop->GetDrawingEngine()->LockExclusiveAccess()) {
 					success = fDesktop->GetDrawingEngine()->ReadBitmap(bitmap,
-						drawCursor, bounds) == B_OK;
+						drawCursor, bounds, frontBufferOnly) == B_OK;
 					fDesktop->GetDrawingEngine()->UnlockExclusiveAccess();
 				}
 			}

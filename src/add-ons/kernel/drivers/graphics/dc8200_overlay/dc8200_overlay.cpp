@@ -51,6 +51,12 @@
 
 
 #define DEVICE_NAME	"misc/dc8200_overlay"
+#define CAPTURE_DEVICE_NAME	"misc/dc8200_overlay_capture"
+// SoC-neutral names (headers/private/drivers/video_overlay_ioctl.h, same
+// ABI): the same two devices; the owner device stays exclusive across both
+// names.
+#define GENERIC_DEVICE_NAME	"misc/video_overlay"
+#define GENERIC_CAPTURE_DEVICE_NAME	"misc/video_overlay_capture"
 #define INFO(x...)	dprintf("dc8200_overlay: " x)
 #define ERROR(x...)	dprintf("dc8200_overlay: ERROR: " x)
 
@@ -79,7 +85,8 @@ static const size_t kDefaultBench = 4 * 1024 * 1024;
 static const bigtime_t kScanoutDrain = 50000;
 
 
-static const char* sDeviceNames[] = { DEVICE_NAME, NULL };
+static const char* sDeviceNames[] = { DEVICE_NAME, CAPTURE_DEVICE_NAME,
+	GENERIC_DEVICE_NAME, GENERIC_CAPTURE_DEVICE_NAME, NULL };
 
 static mutex sLock = MUTEX_INITIALIZER("dc8200_overlay");
 static int32 sOpenCount = 0;
@@ -250,6 +257,8 @@ struct stream_state {
 	bool		watchdogHidden;	// hidden by it; the next FLIP shows again
 	bigtime_t	lastActivity;	// last FLIP or CONFIGURE
 	uint32		flipLine;		// display line at the last FLIP
+	// version 4
+	uint32		flipCount;		// for capture clients
 };
 
 // Version 3: the display's line counter (DC_DISPLAY_CURRENT_LOCATION in
@@ -1065,6 +1074,7 @@ stream_flip(dc8200_overlay_flip& f)
 		return B_BAD_VALUE;
 	f.last_flip = sStream.lastFlip;
 	sStream.lastFlip = system_time();
+	sStream.flipCount++;
 	sStream.lastActivity = sStream.lastFlip;
 	sStream.config.buffer = f.buffer;
 	if (sStream.watchdogHidden && sStream.configured) {
@@ -1357,6 +1367,60 @@ run_bench(dc8200_overlay_bench& b)
 }
 
 
+// #pragma mark - version 4: screen capture
+
+
+// Caller holds sLock. Only reads driver state; never touches a register.
+static void
+get_capture(dc8200_overlay_capture& c)
+{
+	memset(&c, 0, sizeof(c));
+	c.area = -1;
+	if (!sStream.allocated || !sStream.configured || !sState.visible
+		|| sStream.watchdogHidden || sPool == NULL || sPool->alias < 0)
+		return;
+	const dc8200_overlay_config& config = sStream.config;
+	c.flags = DC8200_CAPTURE_VISIBLE;
+	if (sState.keyed)
+		c.flags |= DC8200_CAPTURE_KEYED;
+	if ((config.flags & DC8200_CONFIG_BT601) != 0)
+		c.flags |= DC8200_CAPTURE_BT601;
+	c.format = sStream.format;
+	c.area = sPool->alias;
+	c.area_size = (uint32)sPool->size;
+	c.buffer_offset = config.buffer * sStream.bufferSize;
+	c.bytes_per_row = sStream.bpr;
+	c.chroma_offset = sStream.chromaOffset;
+	c.chroma_bytes_per_row = sStream.chromaBpr;
+	c.cr_offset = sStream.crOffset;
+	c.width = (uint16)sStream.width;
+	c.height = (uint16)sStream.height;
+	c.src_x = config.src_x;
+	c.src_y = config.src_y;
+	c.src_width = config.src_width;
+	c.src_height = config.src_height;
+	c.dst_x = config.dst_x;
+	c.dst_y = config.dst_y;
+	c.dst_width = config.dst_width;
+	c.dst_height = config.dst_height;
+	c.key_low = config.key_low & 0x00ffffff;
+	c.key_high = config.key_high & 0x00ffffff;
+	c.background = config.background & 0x00ffffff;
+	c.flip_count = sStream.flipCount;
+}
+
+
+static status_t
+user_get_capture(void* buffer, size_t length)
+{
+	if (buffer == NULL || length < sizeof(dc8200_overlay_capture))
+		return B_BAD_VALUE;
+	dc8200_overlay_capture capture;
+	get_capture(capture);
+	return user_memcpy(buffer, &capture, sizeof(capture));
+}
+
+
 // #pragma mark - device hooks
 
 
@@ -1515,6 +1579,9 @@ dc_control(void* cookie, uint32 op, void* buffer, size_t length)
 			return copied != B_OK ? copied : status;
 		}
 
+		case DC8200_OVERLAY_GET_CAPTURE:
+			return user_get_capture(buffer, length);
+
 		case DC8200_OVERLAY_BENCH:
 		{
 			if (length < sizeof(dc8200_overlay_bench))
@@ -1537,6 +1604,54 @@ static device_hooks sHooks = {
 	dc_close,
 	dc_free,
 	dc_control,
+	dc_read,
+	dc_write,
+	NULL, NULL, NULL, NULL
+};
+
+
+// Version 4: the capture device. Any number of readers (app_server's
+// ReadBitmap); it cannot show, hide or allocate anything, and closing it
+// never touches the overlay.
+static status_t
+capture_open(const char* name, uint32 flags, void** cookie)
+{
+	*cookie = NULL;
+	return B_OK;
+}
+
+
+static status_t
+capture_close(void* cookie)
+{
+	return B_OK;
+}
+
+
+static status_t
+capture_free(void* cookie)
+{
+	return B_OK;
+}
+
+
+static status_t
+capture_control(void* cookie, uint32 op, void* buffer, size_t length)
+{
+	if (!IS_USER_ADDRESS(buffer) && buffer != NULL)
+		return B_BAD_ADDRESS;
+	if (op != DC8200_OVERLAY_GET_CAPTURE)
+		return B_DEV_INVALID_IOCTL;
+	MutexLocker _(sLock);
+	return user_get_capture(buffer, length);
+}
+
+
+static device_hooks sCaptureHooks = {
+	capture_open,
+	capture_close,
+	capture_free,
+	capture_control,
 	dc_read,
 	dc_write,
 	NULL, NULL, NULL, NULL
@@ -1673,7 +1788,11 @@ publish_devices(void)
 extern "C" device_hooks*
 find_device(const char* name)
 {
-	if (strcmp(name, DEVICE_NAME) == 0)
+	if (strcmp(name, DEVICE_NAME) == 0
+		|| strcmp(name, GENERIC_DEVICE_NAME) == 0)
 		return &sHooks;
+	if (strcmp(name, CAPTURE_DEVICE_NAME) == 0
+		|| strcmp(name, GENERIC_CAPTURE_DEVICE_NAME) == 0)
+		return &sCaptureHooks;
 	return NULL;
 }

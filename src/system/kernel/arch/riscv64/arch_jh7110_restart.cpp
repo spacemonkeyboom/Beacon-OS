@@ -302,9 +302,12 @@ pmic_write(uint8 regNumber, uint8 value)
 void
 arch_jh7110_restart_init(kernel_args* args)
 {
-	// arch_args.cpuFrequency is only set by the loader's JH7110 code
-	// (arch_jh7110_cpufreq.cpp); other riscv64 machines leave it 0.
-	if (args->arch_args.cpuFrequency == 0)
+	// arch_args.cpuFrequency is set by the loader's JH7110 code
+	// (arch_jh7110_cpufreq.cpp) and, since 0.7.1, also by its K1 code
+	// (arch_k1_cpufreq.cpp), so check the SoC as well: never touch the
+	// JH7110 I2C5/SYSCRG addresses on a K1.
+	if (args->arch_args.cpuFrequency == 0
+		|| args->arch_args.socId != kRiscvSocJh7110)
 		return;
 	sCrg = map_page("jh7110 restart syscrg", kSysCrg);
 	sI2c = map_page("jh7110 restart i2c5", kI2c5);

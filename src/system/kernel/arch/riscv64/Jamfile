@@ -16,6 +16,9 @@ KernelMergeObject kernel_arch_riscv64.o :
 	arch_elf.cpp
 	arch_int.cpp
 	arch_jh7110_restart.cpp
+	arch_k1_board.cpp
+	arch_k1_restart.cpp
+	arch_memory_attr.cpp
 	acpi_irq_routing_table.cpp
 	arch_platform.cpp
 	arch_real_time_clock.cpp

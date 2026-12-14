@@ -136,6 +136,10 @@ public:
 
 			status_t			LockDirectScreen(team_id team);
 			status_t			UnlockDirectScreen(team_id team);
+			bool				FrontBufferHasDirectWriters();
+									// Beacon: a BDirectWindow or
+									// BWindowScreen draws into the front
+									// buffer only (screen reads must use it)
 
 			const ::VirtualScreen& VirtualScreen() const
 									{ return fVirtualScreen; }

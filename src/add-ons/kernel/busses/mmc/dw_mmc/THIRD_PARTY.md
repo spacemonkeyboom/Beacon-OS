@@ -73,6 +73,14 @@ Repo: https://github.com/orangepi-xunlong/u-boot-orangepi
 | Linux v6.12 drivers/mmc/core/pwrseq_simple.c, core.c `mmc_power_up()` (copies in `~/beacon/refs/sdio-2026-11-20/linux/`) | GPL-2.0 | Facts: reset asserted before power-up, released after `power_delay_ms` (10), then `post-power-on-delay-ms`, then clock and 10 ms more |
 | Linux master arch/riscv/boot/dts/starfive/jh7110-orangepi-rv.dts | GPL-2.0 OR MIT | `wifi_pwrseq` = GPIO62 active low, `&mmc0` `wifi@1` brcm,bcm43456-fmac, `cap-sd-highspeed` |
 
+### Milk-V Mars ciu clock (MARS-SD, 2026-12-14)
+
+| Source | SPDX | Used for |
+|--------|------|----------|
+| RenkuOS/Source `src/add-ons/kernel/generic/jh7110_clock_reset/Jh7110ClockTree.cpp` @ 9cf5267739 (copy in `~/beacon/research/renku-mars_v1/src/`), Copyright 2026 The RenkuOS authors | MIT | PLL2 register layout in the SYS syscon (0x2c dacpd/dsmpd/fbdiv, 0x30 frac/postdiv1, 0x34 prediv), the bus_root mux and axi_cfg0 parent chain of sdioN_sdcard; `_MeasureJh7110Ciu()` is written fresh from these facts. Their `designware_mmc.cpp` (Mars) was checked first: it takes the ciu rate from the DT only and has no Mars pad, phase or clock quirk. |
+| Linux v6.12 drivers/clk/starfive/clk-starfive-jh7110-pll.c, clk-starfive-jh7110-sys.c, clk-starfive-jh71x0.c | GPL-2.0 | Facts: PLL rate = osc x (fbdiv + frac/2^24) / prediv / 2^postdiv1, integer mode when dacpd = dsmpd = 1; BUS_ROOT (5) = mux osc/pll2 at bit 24, AXI_CFG0 (7) divider |
+| Linux master arch/riscv/boot/dts/starfive/jh7110-milkv-mars.dts, jh7110-common.dtsi | GPL-2.0 OR MIT | Root compatible "milkv,mars"; mmc0 = 8-bit eMMC with GPIO62 = GPOUT_SYS_SDIO0_RST; mmc1_pins (GPIO 7-12) for the read-only pad log |
+
 ### Haiku (MIT)
 
 | Path | Used for |

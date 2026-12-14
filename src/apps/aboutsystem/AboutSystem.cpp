@@ -267,6 +267,8 @@ private:
 			float			_BaseHeight();
 
 			BString			_GetOSVersion();
+			BString			_GetCodename();
+			void			_ReadBeaconRelease();
 			BString			_GetABIVersion();
 			BString			_GetCPUCount(system_info*);
 			BString			_GetCPUInfo();
@@ -280,7 +282,10 @@ private:
 
 private:
 			BStringView*	fVersionLabelView;
+			BStringView*	fCodenameView;
 			BStringView*	fVersionInfoView;
+			BString			fBeaconVersion;
+			BString			fBeaconCodename;
 			BStringView*	fCPULabelView;
 			BStringView*	fCPUInfoView;
 			BStringView*	fMemSizeView;
@@ -298,7 +303,7 @@ private:
 			float			fCachedMinHeight;
 
 	static const uint8		kLabelCount = 5;
-	static const uint8		kSubtextCount = 5;
+	static const uint8		kSubtextCount = 6;
 };
 
 
@@ -590,6 +595,7 @@ SysInfoView::SysInfoView()
 	:
 	BView("AboutSystem", B_WILL_DRAW | B_PULSE_NEEDED),
 	fVersionLabelView(NULL),
+	fCodenameView(NULL),
 	fVersionInfoView(NULL),
 	fCPULabelView(NULL),
 	fCPUInfoView(NULL),
@@ -610,7 +616,9 @@ SysInfoView::SysInfoView()
 	// Create all the various labels for system infomation.
 
 	// OS Version / ABI
+	_ReadBeaconRelease();
 	fVersionLabelView = _CreateLabel("oslabel", _GetOSVersion());
+	fCodenameView = _CreateSubtext("codenametext", _GetCodename());
 	fVersionInfoView = _CreateSubtext("ostext", _GetABIVersion());
 
 	// CPU count, type and clock speed
@@ -640,6 +648,7 @@ SysInfoView::SysInfoView()
 	BLayoutBuilder::Group<>((BGroupLayout*)GetLayout())
 		// Version:
 		.Add(fVersionLabelView)
+		.Add(fCodenameView)
 		.Add(fVersionInfoView)
 		.AddStrut(offset)
 		// Processors:
@@ -735,6 +744,10 @@ SysInfoView::CacheInitialSize()
 	// increase min width based on some potentially wide string views
 	fCachedMinWidth = ceilf(std::max(fCachedBaseWidth,
 		fVersionLabelView->StringWidth(fVersionLabelView->Text()) + insets));
+	fCachedMinWidth = ceilf(std::max(fCachedMinWidth,
+		fCodenameView->StringWidth(fCodenameView->Text()) + insets));
+	fCachedMinWidth = ceilf(std::max(fCachedMinWidth,
+		fVersionInfoView->StringWidth(fVersionInfoView->Text()) + insets));
 	fCachedMinWidth = ceilf(std::max(fCachedMinWidth,
 		fCPUInfoView->StringWidth(fCPUInfoView->Text()) + insets));
 	fCachedMinWidth = ceilf(std::max(fCachedMinWidth,
@@ -979,19 +992,64 @@ SysInfoView::_BaseHeight()
 }
 
 
+void
+SysInfoView::_ReadBeaconRelease()
+{
+	// Beacon: the release and its code name come from the installed OS
+	// (/boot/system/data/beacon/release, KEY=value lines), never from
+	// strings compiled in here, so About Beacon always matches the system.
+	fBeaconVersion.Truncate(0);
+	fBeaconCodename.Truncate(0);
+
+	BPath path;
+	if (find_directory(B_SYSTEM_DATA_DIRECTORY, &path) != B_OK
+		|| path.Append("beacon/release") != B_OK)
+		return;
+
+	FILE* file = fopen(path.Path(), "r");
+	if (file == NULL)
+		return;
+
+	char line[256];
+	while (fgets(line, sizeof(line), file) != NULL) {
+		BString entry(line);
+		entry.Trim();
+		if (entry.IsEmpty() || entry[0] == '#')
+			continue;
+		int32 equals = entry.FindFirst('=');
+		if (equals <= 0)
+			continue;
+		BString key, value;
+		entry.CopyInto(key, 0, equals);
+		entry.CopyInto(value, equals + 1, entry.Length() - equals - 1);
+		key.Trim();
+		value.Trim();
+		if (key == "BEACON_VERSION")
+			fBeaconVersion = value;
+		else if (key == "BEACON_CODENAME")
+			fBeaconCodename = value;
+	}
+	fclose(file);
+}
+
+
 BString
 SysInfoView::_GetOSVersion()
 {
-	BString revision;
-	// add system revision to os version
-	// Beacon: show the Beacon release, and the Haiku revision it is based on
-	const char* hrev = __get_haiku_revision();
-	if (hrev != NULL)
-		revision.SetToFormat("Beacon 0.6 (Haiku %s)", hrev);
-	else
-		revision = "Beacon 0.6";
+	BString version("Beacon");
+	if (!fBeaconVersion.IsEmpty())
+		version << " " << fBeaconVersion;
+	return version;
+}
 
-	return revision;
+
+BString
+SysInfoView::_GetCodename()
+{
+	BString codename;
+	if (!fBeaconCodename.IsEmpty())
+		codename << "\xe2\x80\x9c" << fBeaconCodename << "\xe2\x80\x9d";
+	return codename;
 }
 
 
@@ -1020,6 +1078,14 @@ SysInfoView::_GetABIVersion()
 		abiVersion = B_TRANSLATE("Unknown");
 
 	abiVersion << " (" << B_HAIKU_ABI_NAME << ")";
+
+	// Beacon: name the Haiku revision this release is based on
+	const char* hrev = __get_haiku_revision();
+	if (hrev != NULL && hrev[0] != '\0') {
+		BString based;
+		based.SetToFormat("Haiku %s, ", hrev);
+		abiVersion.Prepend(based);
+	}
 
 	return abiVersion;
 }

@@ -3,19 +3,24 @@ powervr_firmware: provenance
 File: rogue_36.50.54.182_v1.fw, 131072 bytes (PowerVR Rogue MIPS firmware,
   BVNC 36.50.54.182, v1.1 build 6976702),
   sha256 59127d3a02e48876310a520b7dc355f7430d3748d2940caaa33f39237d517abb
-Licence: LICENSE.powervr, 2190 bytes, Copyright (c) 2023, Imagination
+File: rogue_36.29.52.182_v1.fw (PowerVR Rogue MIPS firmware for the
+  SpacemiT K1 BXE-2-32, BVNC 36.29.52.182; added in Beacon 0.7.1),
+  sha256 1ca06dd4c721751b45ab023ce35790d5245c4fed0d636dd03b973d1fea478e30
+Licence: LICENSE.powervr (the same file covers both firmware images), 2190 bytes, Copyright (c) 2023, Imagination
   Technologies Ltd.,
   sha256 1c9aa6bd6703a7ce1cdb879542fa1d8aca115a327bd819b193c971de9c53f402
 
 Source: https://gitlab.freedesktop.org/imagination/linux-firmware, branch
 powervr, commit 8a58f81883f7be458daa34e418cc4079f995b279,
-powervr/rogue_36.50.54.182_v1.fw and LICENSE.powervr (this firmware is not
+powervr/rogue_36.50.54.182_v1.fw, powervr/rogue_36.29.52.182_v1.fw and
+LICENSE.powervr (this firmware is not
 in kernel.org linux-firmware). Downloaded 2026-12-04, unmodified.
 
 The licence permits redistribution in binary form without modification
 when the copyright notice and the disclaimer travel with it, forbids
 reverse engineering, decompilation and disassembly, allows use only with
-Imagination-licensed hardware (the JH7110's BXE-4-32 is), and grants a
+Imagination-licensed hardware (the JH7110's BXE-4-32 and the K1's
+BXE-2-32 are), and grants a
 patent licence for use with an OSI-approved open source operating system.
 Beacon ships the file unmodified in this separate package, with
 LICENSE.powervr beside it in /boot/system/data/firmware/powervr/ and in

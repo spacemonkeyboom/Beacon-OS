@@ -104,11 +104,9 @@ has_compatible(fdt_device_module_info* module, fdt_device* device,
 }
 
 
-/*!	Beacon: true if the DT root says this is a JH7110S / VisionFive 2 Lite
-	(the vendor U-Boot DT root compatible is just "starfive,jh7110s").
-*/
-static bool
-root_is_lite(device_node* node)
+//! Beacon: the FDT root node above \a node (with a reference), or NULL.
+static device_node*
+find_fdt_root(device_node* node)
 {
 	device_node* root = NULL;
 	device_node* current = gDeviceManager->get_parent_node(node);
@@ -125,6 +123,17 @@ root_is_lite(device_node* node)
 	}
 	if (current != NULL)
 		gDeviceManager->put_node(current);
+	return root;
+}
+
+
+/*!	Beacon: true if the DT root says this is a JH7110S / VisionFive 2 Lite
+	(the vendor U-Boot DT root compatible is just "starfive,jh7110s").
+*/
+static bool
+root_is_lite(device_node* node)
+{
+	device_node* root = find_fdt_root(node);
 	if (root == NULL)
 		return false;
 
@@ -139,6 +148,40 @@ root_is_lite(device_node* node)
 	}
 	gDeviceManager->put_node(root);
 	return lite;
+}
+
+
+/*!	Beacon: true on a Milk-V JH7110 board (Mars, Mars CM): any root
+	compatible "milkv,..." (mainline: "milkv,mars", "starfive,jh7110"), or a
+	model starting with "Milk-V" (the factory U-Boot 2021.10 says "Milk-V
+	Mars"). Its sdio0 is an eMMC socket and GPIO62 its SDIO0_RST.
+*/
+static bool
+root_is_milkv(device_node* node)
+{
+	device_node* root = find_fdt_root(node);
+	if (root == NULL)
+		return false;
+
+	bool milkv = false;
+	fdt_device_module_info* module;
+	fdt_device* device;
+	if (get_fdt(root, module, device)) {
+		int length = 0;
+		const char* list = (const char*)module->get_prop(device,
+			"compatible", &length);
+		for (const char* it = list; list != NULL && it < list + length;
+				it += strlen(it) + 1) {
+			if (strncmp(it, "milkv,", 6) == 0)
+				milkv = true;
+		}
+		const char* model = (const char*)module->get_prop(device, "model",
+			&length);
+		if (model != NULL && length > 6 && strncmp(model, "Milk-V", 6) == 0)
+			milkv = true;
+	}
+	gDeviceManager->put_node(root);
+	return milkv;
 }
 
 
@@ -406,6 +449,7 @@ read_config(device_node* fdtNode, DwMmcConfig& config)
 	// as described by clock-frequency or the assigned rate.
 	uint32 value = 0;
 	int length = 0;
+	config.busHzFromDt = true;
 	if (read_u32(module, device, "clock-frequency", value) && value != 0) {
 		config.busHz = value;
 	} else if (module->get_prop(device, "assigned-clock-rates", &length)
@@ -415,8 +459,10 @@ read_config(device_node* fdtNode, DwMmcConfig& config)
 		config.busHz = value;
 	} else {
 		config.busHz = kDefaultBusHz;
-		INFO("%s: no clock rate in DT, assuming %" B_PRIu32 " Hz\n",
-			config.name, config.busHz);
+		config.busHzFromDt = false;
+		INFO("%s: no clock rate in DT, assuming %" B_PRIu32 " Hz (the "
+			"JH7110 SYSCRG is read later and wins)\n", config.name,
+			config.busHz);
 	}
 
 	if (read_u32(module, device, "max-frequency", value))
@@ -462,7 +508,15 @@ read_config(device_node* fdtNode, DwMmcConfig& config)
 		config.resetPostDelayMs = 50;
 		config.busWidth = 4;
 	}
-	if (config.isJh7110Sdio0 && !config.resetFromDt
+	config.isMilkv = config.isJh7110 && root_is_milkv(fdtNode);
+	if (config.isJh7110Sdio0 && !config.resetFromDt && config.busWidth == 8
+		&& config.isMilkv) {
+		// Beacon (Milk-V Mars): sdio0 really is the 8-bit eMMC socket and
+		// GPIO62 is its SDIO0_RST (jh7110-common.dtsi mmc0_pins), not a
+		// Wi-Fi enable: never run the Orange Pi RV fallback here.
+		SDIO_INFO("%s: Milk-V board: sdio0 is the eMMC socket; no Wi-Fi "
+			"reset GPIO fallback\n", config.name);
+	} else if (config.isJh7110Sdio0 && !config.resetFromDt
 		&& config.busWidth == 8) {
 		config.resetGpio = 62;
 		config.resetActiveLow = true;

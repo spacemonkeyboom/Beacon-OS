@@ -158,6 +158,27 @@ includes a PERST# cycle.
 11. Print the root-port Link Capabilities and Link Status (Gen/width).
 12. `finalize()`: INTx routing into `PCI_interrupt_line`.
 
+### Milk-V Mars (Beacon, pending hardware test)
+
+The Mars factory U-Boot 2021.10 (Jul 2023) DT has `pcie@2B000000`
+`status = "disabled"`, yet the Mars's VIA VL805 (all four USB-A ports) is
+behind PCIe 0, as on the VisionFive 2. When the DT root is a Milk-V Mars
+(compatible `milkv,mars` or a model starting `Milk-V Mars` without `CM`),
+`SupportsDevice()` accepts PCIe 0 even though it is disabled. On the Mars
+only: PERST# is held 300 ms and the driver waits 300 ms after release (as
+U-Boot and RenkuOS do), the link is polled 20 times, and the PHY0 mode word
+and the PERST#/CLKREQ#/WAKE# pins of both ports (GPIO 26/27/32, 28/29/21)
+are logged ("Mars pins (...)"). The other boards are unchanged.
+
+
+Root port command register (Beacon, all boards): after the bus numbers and
+windows, Memory Space + Bus Master are set in the root port's command
+register when either is off. U-Boot's PCI auto-config does this on boards
+where it enumerates the port; on a cold-started port (Milk-V Mars PCIe 0)
+nothing else does, and without Memory Space the bridge does not latch MSI
+writes to its IMSI_ADDR doorbell (0x190), so no MSI interrupt arrives. The
+log prints the command value and the first PLIC interrupts per port.
+
 ## Verified vs untested
 
 Verified:

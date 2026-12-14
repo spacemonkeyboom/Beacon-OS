@@ -97,7 +97,16 @@ arch_debug_serial_early_boot_message(const char *string)
 status_t
 arch_debug_console_init(kernel_args *args)
 {
-	if (strncmp(args->arch_args.uart.kind, UART_KIND_8250_DW,
+	if (strncmp(args->arch_args.uart.kind, UART_KIND_8250_MMIO,
+			sizeof(args->arch_args.uart.kind)) == 0) {
+		// Beacon: layout from the device tree (boot loader dtb.cpp), e.g.
+		// the SpacemiT K1 PXA-style UART. The kernel never re-initialises
+		// the port, so the XScale unit-enable bit set by firmware stays.
+		sArchDebugUART = arch_get_uart_8250_mmio(
+			args->arch_args.uart.regs.start, args->arch_args.uart.clock,
+			args->arch_args.uart.reg_shift, args->arch_args.uart.reg_io_width,
+			(args->arch_args.uart.flags & UART_FLAG_XSCALE) != 0);
+	} else if (strncmp(args->arch_args.uart.kind, UART_KIND_8250_DW,
 			sizeof(args->arch_args.uart.kind)) == 0) {
 		sArchDebugUART = arch_get_uart_8250_dw(args->arch_args.uart.regs.start,
 			args->arch_args.uart.clock);

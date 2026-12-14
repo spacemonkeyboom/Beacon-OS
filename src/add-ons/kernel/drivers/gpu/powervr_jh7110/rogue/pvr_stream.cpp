@@ -41,6 +41,23 @@ pvr_device_desc_init_bxe_4_32(pvr_device_desc* desc)
 }
 
 
+/*!	Beacon K1 M7 (MIT, 2026-12-08): BXE-2-32 MC1, BVNC 36.29.52.182 (the
+	SpacemiT K1). From the feature list in the firmware image header
+	(rogue_36.29.52.182_v1.fw, decoded as Linux' pvr_device_info.c does)
+	compared with rogue_36.50.54.182_v1.fw: the same as the BXE-4-32 but
+	no tpu_dm_global_registers (nor tpu_cem_datamaster_global_registers)
+	and 2 ISP IPP pipes; Mesa's bxe-2-32.h agrees. BRN mask: 63553 only
+	(the BXE-4-32 also has 71242); neither is one of the quirks here.
+*/
+void
+pvr_device_desc_init_bxe_2_32(pvr_device_desc* desc)
+{
+	pvr_device_desc_init_bxe_4_32(desc);
+	desc->tpu_dm_global_registers = false;
+	desc->num_isp_ipp_pipes = 2;
+}
+
+
 bool
 pvr_device_has_feature(const pvr_device_desc& desc, uint32 feature)
 {

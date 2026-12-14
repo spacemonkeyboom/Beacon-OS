@@ -27,6 +27,11 @@ if $(BEACON_AIC8800_FIRMWARE_DIR) && $(TARGET_ARCH) = riscv64 {
 	packages += Aic8800Firmware ;
 }
 
+# Beacon: RTL8852B (rtw89) firmware package, only when its files are supplied
+if $(BEACON_RTW89_FIRMWARE_DIR) && $(TARGET_ARCH) = riscv64 {
+	packages += Rtw89Firmware ;
+}
+
 # Beacon: Wave511 decoder firmware package, only when its files are supplied
 if $(BEACON_WAVE511_FIRMWARE_DIR) && $(TARGET_ARCH) = riscv64 {
 	packages += Wave511Firmware ;
@@ -35,6 +40,12 @@ if $(BEACON_WAVE511_FIRMWARE_DIR) && $(TARGET_ARCH) = riscv64 {
 # Beacon: PowerVR GPU firmware package, only when its files are supplied
 if $(BEACON_POWERVR_FIRMWARE_DIR) && $(TARGET_ARCH) = riscv64 {
 	packages += PowervrFirmware ;
+}
+
+# Beacon (agent VPU, 2026-12-09): SpacemiT K1 Linlon VPU firmware package,
+# only when its files are supplied (build/jam/packages/K1xVpuFirmware)
+if $(BEACON_K1_VPU_FIRMWARE_DIR) && $(TARGET_ARCH) = riscv64 {
+	packages += K1xVpuFirmware ;
 }
 
 local archDependentPackages =

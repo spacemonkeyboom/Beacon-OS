@@ -20,6 +20,11 @@
 
 #include "mmu.h"
 
+#include <arch/riscv64/beacon_k1_diag.h>
+
+
+extern bool arch_dtb_is_k1();
+
 
 //#define TRACE_SMP
 #ifdef TRACE_SMP
@@ -181,6 +186,15 @@ arch_smp_init_other_cpus(void)
 		gKernelArgs.num_cpus = 1;
 	}
 
+#if BEACON_K1_DIAG_SINGLE_HART
+	// Beacon M1e-b diagnostic image: boot hart only on the K1.
+	if (arch_dtb_is_k1() && gKernelArgs.num_cpus > 1) {
+		dprintf("K1 diag: single-hart image, %" B_PRIu32 " other harts left "
+			"parked\n", gKernelArgs.num_cpus - 1);
+		gKernelArgs.num_cpus = 1;
+	}
+#endif
+
 	if (gKernelArgs.num_cpus < 2)
 		return;
 
@@ -245,8 +259,20 @@ arch_smp_add_safemode_menus(Menu *menu)
 		menu->AddItem(item);
 		item->SetData("beacon_no_cpu_boost");
 		item->SetType(MENU_ITEM_MARKABLE);
-		item->SetHelpText("Do not raise the StarFive JH7110 CPU clock and "
-			"voltage (1.5 GHz, 1.25 GHz on the JH7110S) at boot.");
+		item->SetHelpText("Do not raise the CPU clock and voltage at boot "
+			"(StarFive JH7110: 1.5 GHz, 1.25 GHz on the JH7110S; SpacemiT "
+			"K1: 1.6 GHz).");
+	}
+
+	// Beacon: K1 only (arch_k1_cpufreq.cpp); same as the item above but
+	// leaves the JH7110 boost alone when one settings file serves both.
+	item = new(nothrow) MenuItem("K1: keep CPU at firmware clock");
+	if (item != NULL) {
+		menu->AddItem(item);
+		item->SetData("beacon_k1_no_cpu_boost");
+		item->SetType(MENU_ITEM_MARKABLE);
+		item->SetHelpText("Do not raise the SpacemiT K1 CPU voltage (P1 "
+			"BUCK1 1.05 V) and clock (1.6 GHz) at boot.");
 	}
 
 	// Beacon: opt-in, off by default: the JH7110S (VisionFive 2 Lite) and

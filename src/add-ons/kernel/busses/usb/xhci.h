@@ -286,6 +286,9 @@ private:
 			// Beacon: VIA VL805 (Raspberry Pi 4, Orange Pi RV) quirks
 			bool				fVL805;
 			bool				fVL805HubTT;
+			// Beacon MARS-IRQ: event interrupts seen by Interrupt() (log
+			// and adaptive polling only)
+			int32				fVL805Interrupts;
 
 			area_id				fErstArea;
 			xhci_erst_element *	fErst;

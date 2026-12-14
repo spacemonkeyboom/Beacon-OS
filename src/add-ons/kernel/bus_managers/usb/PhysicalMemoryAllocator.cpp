@@ -15,6 +15,10 @@
 
 #include "PhysicalMemoryAllocator.h"
 
+#if defined(__riscv)
+#include <arch/riscv64/arch_memory_attr.h>
+#endif
+
 
 //#define TRACE_PHYSICAL_MEMORY_ALLOCATOR
 #ifdef TRACE_PHYSICAL_MEMORY_ALLOCATOR
@@ -82,6 +86,17 @@ PhysicalMemoryAllocator::PhysicalMemoryAllocator(const char* name, size_t minSiz
 		TRACE_ERROR(("PMA: failed to create memory area\n"));
 		return;
 	}
+
+#if defined(__riscv)
+	// Beacon K1 M2: transfer descriptors and bounce buffers are DMA; map them
+	// non-cacheable on non-coherent SoCs (SpacemiT K1). No-op elsewhere.
+	// (M9: the memset is gated too, so JH7110 boards run exactly the 0.7
+	// code path.)
+	if (riscv_dma_non_coherent()) {
+		riscv_dma_area_uncached(fArea, fName);
+		memset(fLogicalBase, 0, roundedSize);
+	}
+#endif
 
 	physical_entry physicalEntry;
 	if (get_memory_map(fLogicalBase, roundedSize, &physicalEntry, 1) < B_OK) {

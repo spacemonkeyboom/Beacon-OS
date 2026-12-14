@@ -12,6 +12,7 @@
 
 #include <Autolock.h>
 
+#include <stdio.h>
 #include <string.h>
 
 #include "MediaDebug.h"
@@ -131,6 +132,36 @@ BTimeSource::~BTimeSource()
 	delete fSlaveNodes;
 }
 
+// Beacon: helpers for PerformanceTimeFor() / RealTimeFor(). File-static, so
+// the class layout and the exported symbols stay as in Haiku.
+static bigtime_t
+scaled_time(bigtime_t difference, double factor)
+{
+	double scaled = (double)difference * factor;
+	// keep the result well inside bigtime_t, whatever the drift
+	const double kLimit = 4.0e18;
+	if (scaled > kLimit)
+		scaled = kLimit;
+	else if (scaled < -kLimit)
+		scaled = -kLimit;
+	return (bigtime_t)scaled;
+}
+
+
+static void
+warn_large_difference(const char* kind, bigtime_t difference)
+{
+	// Once per team: this means a time source was restarted (or warped)
+	// while somebody still used times from before. Not fatal any more.
+	static int32 sWarned = 0;
+	if (atomic_or(&sWarned, 1) == 0) {
+		fprintf(stderr, "BTimeSource: %s time differs by %" B_PRId64
+			" us from the time source's last published time (time source "
+			"restarted?); continuing\n", kind, difference);
+	}
+}
+
+
 /*************************************************************
  * public BTimeSource
  *************************************************************/
@@ -170,15 +201,19 @@ BTimeSource::PerformanceTimeFor(bigtime_t real_time)
 		debugger("BTimeSource::PerformanceTimeFor: GetTime failed");
 
 	bigtime_t real_time_difference = real_time - last_real_time;
-	if (real_time_difference >= (1 << FLT_MANT_DIG)) {
-		// The difference is too large fit in a float.
-		if (last_drift == 1.0f)
-			return last_perf_time + real_time_difference;
+	if (last_drift == 1.0f)
+		return last_perf_time + real_time_difference;
 
-		debugger("BTimeSource::PerformanceTimeFor: real time too large");
-	}
-
-	return last_perf_time + (bigtime_t)(real_time_difference * last_drift);
+	// Beacon: the product used to be computed in float, which is only exact
+	// below 2^24 us (16.8 s), and anything larger ended in debugger(). Large
+	// differences are legal (a time source that was stopped and restarted
+	// publishes a new base, while slaved nodes still hold older times), so
+	// compute in double (exact to 2^53 us) and clamp instead.
+	if (real_time_difference >= (1 << FLT_MANT_DIG)
+		|| real_time_difference <= -(1 << FLT_MANT_DIG))
+		warn_large_difference("real", real_time_difference);
+	return last_perf_time
+		+ scaled_time(real_time_difference, (double)last_drift);
 }
 
 
@@ -199,16 +234,18 @@ BTimeSource::RealTimeFor(bigtime_t performance_time,
 		debugger("BTimeSource::RealTimeFor: GetTime failed");
 
 	bigtime_t perf_time_difference = performance_time - last_perf_time;
-	if (perf_time_difference >= (1 << FLT_MANT_DIG)) {
-		// The difference is too large to fit in a float.
-		if (last_drift == 1.0f)
-			return last_real_time - with_latency + perf_time_difference;
+	if (last_drift == 1.0f)
+		return last_real_time - with_latency + perf_time_difference;
 
-		debugger("BTimeSource::RealTimeFor: performance time too large");
-	}
-
+	// Beacon: see PerformanceTimeFor(). This debugger() call took down
+	// media_addon_server when the audio output (the system time source)
+	// was restarted while other nodes had events queued at older
+	// performance times.
+	if (perf_time_difference >= (1 << FLT_MANT_DIG)
+		|| perf_time_difference <= -(1 << FLT_MANT_DIG))
+		warn_large_difference("performance", perf_time_difference);
 	return last_real_time - with_latency
-		+ (bigtime_t)(perf_time_difference / last_drift);
+		+ scaled_time(perf_time_difference, 1.0 / (double)last_drift);
 }
 
 
@@ -377,8 +414,20 @@ BTimeSource::PublishTime(bigtime_t performance_time,
 		return;
 	}
 
-	if (drift <= 0.0f)
-		debugger("BTimeSource::PublishTime: drift must be > 0");
+	// Beacon: this debugger() call took down media_addon_server (and with
+	// it all sound) when multi_audio published a bad drift after the K1
+	// output was switched during playback (2026-12-09; TimeComputer is
+	// fixed too). A drift <= 0 (or NaN) is a bug in the time source, not
+	// worth killing the team for: log it once and publish 1.0.
+	if (!(drift > 0.0f)) {
+		static int32 sWarnedDrift = 0;
+		if (atomic_or(&sWarnedDrift, 1) == 0) {
+			fprintf(stderr, "BTimeSource::PublishTime: timesource %" B_PRId32
+				" published drift %g; using 1.0 (logged once)\n", ID(),
+				drift);
+		}
+		drift = 1.0f;
+	}
 
 	int32 index = atomic_add(&fBuf->writeindex, 1);
 	index &= (TS_INDEX_COUNT - 1);

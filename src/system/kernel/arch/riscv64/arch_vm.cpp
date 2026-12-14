@@ -6,6 +6,7 @@
  */
 
 #include <vm/vm.h>
+#include <vm/vm_page.h>
 #include <vm/VMAddressSpace.h>
 #include <arch/vm.h>
 #include <boot/kernel_args.h>
@@ -304,6 +305,31 @@ arch_vm_init_post_modules(kernel_args *args)
 status_t
 arch_vm_init_end(kernel_args *args)
 {
+	// Beacon K1 (M6): what the page allocator really got, and whether the
+	// physical map covers every RAM range (VirtFromPhys() for all RAM).
+	if (args->arch_args.socId == kRiscvSocK1) {
+		uint64 ram = 0;
+		bool covered = true;
+		const uint64 mapBase = args->physical_memory_range[0].start;
+		const uint64 mapEnd = mapBase + args->arch_args.physMap.size;
+		for (uint32 i = 0; i < args->num_physical_memory_ranges; i++) {
+			const addr_range& r = args->physical_memory_range[i];
+			ram += r.size;
+			if (r.start < mapBase || r.start + r.size > mapEnd)
+				covered = false;
+		}
+		dprintf("K1: memory: kernel sees %" B_PRIu64 " MiB RAM, %" B_PRIu64
+			" MiB free after vm init (%" B_PRIu64 " pages total incl. holes),"
+			" highest page %#" B_PRIx64 "; physMap %#" B_PRIxADDR " covers PA %#"
+			B_PRIx64 "-%#" B_PRIx64 ": %s; DMA limit %#" B_PRIx64
+			" (32-bit areas stay below it)\n", ram / (1024 * 1024),
+			(uint64)vm_page_num_free_pages() * B_PAGE_SIZE / (1024 * 1024),
+			(uint64)vm_page_num_pages(), (uint64)vm_page_max_address(),
+			(addr_t)args->arch_args.physMap.start, mapBase, mapEnd,
+			covered ? "all RAM" : "NOT ALL RAM",
+			(uint64)args->arch_args.dmaLimit);
+	}
+
 	TRACE(("arch_vm_init_end(): %" B_PRIu32 " virtual ranges to keep:\n",
 		args->arch_args.num_virtual_ranges_to_keep));
 

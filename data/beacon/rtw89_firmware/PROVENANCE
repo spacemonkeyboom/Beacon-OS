@@ -1,0 +1,35 @@
+rtw89_firmware: Realtek RTL8852B Wi-Fi firmware for Beacon's rtw89 driver
+(Milk-V Jupiter on-board RTL8852BS, SDIO).
+
+Files (unmodified):
+  rtw8852b_fw-1.bin               sha256 5b68415e3bfe72715d63a70703d4471b04b5475b8ff69cfdc8cdf48233cd5d3a
+                                  (multi-firmware file, version 0.29.29.15)
+  LICENCE.rtlwifi-firmware.txt    sha256 a61351665b4f264f6c631364f85b907d8f8f41f8b369533ef4021765f9f3b62e
+
+Source: linux-firmware (git.kernel.org/pub/scm/linux/kernel/git/firmware/
+linux-firmware.git), branch main, fetched 2026-12-11:
+  rtw89/rtw8852b_fw-1.bin
+  LICENSES/LICENCE.rtlwifi-firmware.txt
+
+WHENCE excerpt (linux-firmware, sha256 of WHENCE
+199f6409d1597a5f048e2268d6f167f35c2adbdac1fd6f19e00e192267a6bf25):
+
+  Driver: rtw89 - Realtek 802.11ax and 802.11be WLAN driver
+  ...
+  File: rtw89/rtw8852b_fw-1.bin
+  ...
+  Licence: Redistributable. See LICENCE.rtlwifi-firmware.txt for details.
+  SPDX-License-Identifier: LicenseRef-LICENCE.rtlwifi-firmware.txt
+
+     These firmware support 802.11ax chips including RTL8851B, RTL8852A,
+     RTL8852B, RTL8852BT and RTL8852C and 802.11be chip including RTL8922A.
+
+Licence summary: redistribution in binary form without modification is
+allowed if the copyright notice and disclaimer are reproduced (they are:
+LICENCE.rtlwifi-firmware.txt beside the firmware and in
+/boot/system/data/licenses/); Realtek's name may not be used to endorse;
+no reverse engineering, decompilation or disassembly.
+
+Build: point BEACON_RTW89_FIRMWARE_DIR at a folder holding the two files
+(local copy: ~/beacon/firmware-local/rtw89_v1); without it the package is
+not built and the rtw89 driver says where it looked and does not attach.

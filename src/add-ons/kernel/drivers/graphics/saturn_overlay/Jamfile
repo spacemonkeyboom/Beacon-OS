@@ -1,0 +1,13 @@
+SubDir HAIKU_TOP src add-ons kernel drivers graphics saturn_overlay ;
+
+# Beacon: SpacemiT K1 Saturn DPU (HDMI) video layer, /dev/misc/video_overlay.
+# GPL-2.0 (register facts from the SpacemiT Linux Saturn DRM driver); the
+# ioctl header headers/private/drivers/video_overlay_ioctl.h is MIT.
+# See README.md and THIRD_PARTY.md.
+
+SubDirC++Flags -fno-rtti ;
+
+UsePrivateKernelHeaders ;
+UsePrivateHeaders drivers ;
+
+KernelAddon saturn_overlay : saturn_overlay.cpp ;

@@ -45,6 +45,12 @@ if $(BEACON_AIC8800_FIRMWARE_DIR) && $(TARGET_ARCH) = riscv64 {
 		: nameFromMetaInfo ;
 }
 
+# Beacon: the RTL8852B firmware package (see build/jam/packages/Rtw89Firmware)
+if $(BEACON_RTW89_FIRMWARE_DIR) && $(TARGET_ARCH) = riscv64 {
+	AddPackageFilesToHaikuImage system packages : rtw89_firmware.hpkg
+		: nameFromMetaInfo ;
+}
+
 # Beacon: the Wave511 firmware package (see build/jam/packages/Wave511Firmware)
 if $(BEACON_WAVE511_FIRMWARE_DIR) && $(TARGET_ARCH) = riscv64 {
 	AddPackageFilesToHaikuImage system packages : wave511_firmware.hpkg
@@ -54,6 +60,14 @@ if $(BEACON_WAVE511_FIRMWARE_DIR) && $(TARGET_ARCH) = riscv64 {
 # Beacon: the PowerVR firmware package (see build/jam/packages/PowervrFirmware)
 if $(BEACON_POWERVR_FIRMWARE_DIR) && $(TARGET_ARCH) = riscv64 {
 	AddPackageFilesToHaikuImage system packages : powervr_firmware.hpkg
+		: nameFromMetaInfo ;
+}
+
+# Beacon (agent VPU, 2026-12-09): the K1 Linlon VPU firmware package
+# (see build/jam/packages/K1xVpuFirmware); in every riscv64 image, read
+# only by linlon_k1 on SpacemiT K1 boards.
+if $(BEACON_K1_VPU_FIRMWARE_DIR) && $(TARGET_ARCH) = riscv64 {
+	AddPackageFilesToHaikuImage system packages : k1x_vpu_firmware.hpkg
 		: nameFromMetaInfo ;
 }
 

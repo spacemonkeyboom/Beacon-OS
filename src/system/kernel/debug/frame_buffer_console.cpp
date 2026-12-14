@@ -35,6 +35,10 @@
 
 #include "font.h"
 
+#if defined(__riscv) && !defined(_BOOT_MODE)
+#	include <arch/riscv64/arch_memory_attr.h>
+#endif
+
 
 //#define TRACE_FB_CONSOLE
 #ifdef TRACE_FB_CONSOLE
@@ -150,6 +154,29 @@ get_font_data(uint8 glyph, int y)
 }
 
 
+// Beacon: write a rectangle of the frame buffer back to memory on SoCs
+// whose display does not snoop the CPU caches (SpacemiT K1). The console
+// area is mapped cacheable there, and in KDL nothing else flushes it, so a
+// panic would otherwise never reach the screen. No-op elsewhere.
+static void
+clean_frame_buffer_rect(addr_t offsetInRow, int32 top, size_t widthBytes,
+	int32 height)
+{
+#if defined(__riscv) && !defined(_BOOT_MODE)
+	if (!riscv_cache_ops_available() || top < 0 || height <= 0)
+		return;
+	addr_t line = sConsole.frame_buffer + (addr_t)top * sConsole.bytes_per_row
+		+ offsetInRow;
+	for (int32 y = 0; y < height; y++) {
+		riscv_cache_clean_range(line, widthBytes);
+		line += sConsole.bytes_per_row;
+	}
+#else
+	(void)offsetInRow; (void)top; (void)widthBytes; (void)height;
+#endif
+}
+
+
 static void
 render_glyph(int32 column, int32 row, uint8 glyph, uint8 attr)
 {
@@ -182,6 +209,11 @@ render_glyph(int32 column, int32 row, uint8 glyph, uint8 attr)
 			base += sConsole.bytes_per_row;
 		}
 		arch_cpu_disable_user_access();
+		clean_frame_buffer_rect(
+			column * sConsole.font->glyphWidth * sConsole.bytes_per_pixel,
+			row * sConsole.font->glyphHeight,
+			sConsole.font->glyphWidth * sConsole.bytes_per_pixel,
+			sConsole.font->glyphHeight);
 	} else {
 		// VGA mode will be treated as monochrome
 		// (ie. only the first plane will be used)
@@ -236,6 +268,7 @@ draw_cursor(int32 x, int32 y)
 		endY /= 8;
 	}
 
+	int32 top = y;
 	arch_cpu_enable_user_access();
 	for (; y < endY; y++) {
 		for (int32 x2 = x; x2 < endX; x2++)
@@ -244,6 +277,7 @@ draw_cursor(int32 x, int32 y)
 		base += sConsole.bytes_per_row;
 	}
 	arch_cpu_disable_user_access();
+	clean_frame_buffer_rect(x, top, endX - x, endY - top);
 }
 
 
@@ -336,6 +370,7 @@ console_blit(int32 srcx, int32 srcy, int32 width, int32 height, int32 destx,
 				+ srcx), width);
 	}
 	arch_cpu_disable_user_access();
+	clean_frame_buffer_rect(destx, desty, width, height);
 }
 
 
@@ -375,6 +410,7 @@ console_clear(uint8 attr)
 		}
 	}
 	arch_cpu_disable_user_access();
+	clean_frame_buffer_rect(0, 0, sConsole.bytes_per_row, sConsole.height);
 
 	sConsole.cursor_x = -1;
 	sConsole.cursor_y = -1;

@@ -177,6 +177,8 @@ MultiAudioNode::MultiAudioNode(BMediaAddOn* addon, const char* name,
 	BBufferProducer(B_MEDIA_RAW_AUDIO),
 	BMediaEventLooper(),
 	fBufferLock("multi audio buffers"),
+	fResumePerformanceTime(0),
+	fResumeRealTime(0),
 	fActiveOutputs(0),
 	fQuitThread(0),
 	fThread(-1),
@@ -1778,8 +1780,19 @@ MultiAudioNode::_OutputThread()
 	// init the performance time computation
 	{
 		BAutolock locker(fBufferLock);
+		// Beacon: continue the timeline of the previous run, if any. Starting
+		// again at 0 made every slaved node's queued events lie minutes in
+		// the future of the new timeline; BTimeSource::RealTimeFor() then
+		// hit debugger() ("performance time too large") in the mixer and
+		// the sound players of media_addon_server. That happened whenever
+		// the system mixer's output was reconnected while sound played
+		// (the mixer auto-stops the output on disconnect).
+		bigtime_t now = system_time();
+		bigtime_t performanceBase = 0;
+		if (fResumeRealTime > 0)
+			performanceBase = fResumePerformanceTime + (now - fResumeRealTime);
 		fTimeComputer.Init(fOutputPreferredFormat.u.raw_audio.frame_rate,
-			system_time());
+			now, performanceBase);
 	}
 
 	while (atomic_get(&fQuitThread) == 0) {
@@ -2057,6 +2070,15 @@ MultiAudioNode::_StopOutputThread()
 	fThread = -1;
 
 	fDevice->ForceStop();
+
+	// Beacon: remember where the timeline stands, for the next start
+	{
+		BAutolock locker(fBufferLock);
+		fResumeRealTime = system_time();
+		fResumePerformanceTime = fTimeComputer.PerformanceTime()
+			+ bigtime_t((fResumeRealTime - fTimeComputer.RealTime())
+				* fTimeComputer.Drift());
+	}
 
 	PublishTime(0, 0, 1.0f);
 

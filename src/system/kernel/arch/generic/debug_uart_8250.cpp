@@ -57,6 +57,8 @@ DebugUART8250::~DebugUART8250()
 
 #define LCR_8N1		0x03
 
+#define IER_UUE		0x40	/* PXA/XScale: UART unit enable (Beacon) */
+
 #define FCR_FIFO_EN	0x01	/* Fifo enable */
 #define FCR_RXSR	0x02	/* Receiver soft reset */
 #define FCR_TXSR	0x04	/* Transmitter soft reset */
@@ -98,8 +100,11 @@ DebugUART8250::InitPort(uint32 baud)
 	// Write standard uart settings
 	Out8(UART_LCR, LCR_8N1);
 	// 8N1
-	Out8(UART_IER, 0);
-	// Disable interrupt
+	// Disable interrupts. Beacon: keep bit 6: on PXA/XScale-style UARTs
+	// (SpacemiT K1, Marvell) it is the unit enable (UUE), and clearing it
+	// switches the UART off (Linux 8250 does the same). On a 16550 and on
+	// the DesignWare UART the bit reads as 0, so this still writes 0 there.
+	Out8(UART_IER, In8(UART_IER) & IER_UUE);
 	Out8(UART_FCR, 0);
 	// Disable FIFO
 	Out8(UART_MCR, MCR_DTR | MCR_RTS);
@@ -213,5 +218,70 @@ arch_get_uart_8250_dw(addr_t base, int64 clock)
 {
 	static char buffer[sizeof(DebugUART8250DW)];
 	DebugUART8250DW* uart = new(buffer) DebugUART8250DW(base, clock);
+	return uart;
+}
+
+
+// #pragma mark - Beacon: generic 8250 layout
+
+
+void
+DebugUART8250Mmio::InitPort(uint32 baud)
+{
+	if (fXScale) {
+		// Beacon: PXA/XScale (SpacemiT K1). Never touch the divisor, FCR or
+		// MCR: the firmware set them for a clock we do not know exactly
+		// (the DT says 14 MHz; the divisor from that is wrong). Only make
+		// sure the unit stays enabled and the frame format is 8N1 with the
+		// divisor latch closed. The loader marks these ports skip-init and
+		// the kernel never calls InitPort, so this is a safety net.
+		Out8(UART_LCR, (In8(UART_LCR) & ~LCR_BKSE) | LCR_8N1);
+		Out8(UART_IER, (In8(UART_IER) & IER_UUE) | IER_UUE);
+		return;
+	}
+	DebugUART8250::InitPort(baud);
+}
+
+
+void
+DebugUART8250Mmio::Out8(int reg, uint8 value)
+{
+	addr_t address = Base() + ((addr_t)reg << fRegShift);
+	switch (fIoWidth) {
+		case 4:
+			*(volatile uint32*)address = value;
+			break;
+		case 2:
+			*(volatile uint16*)address = value;
+			break;
+		default:
+			*(volatile uint8*)address = value;
+			break;
+	}
+}
+
+
+uint8
+DebugUART8250Mmio::In8(int reg)
+{
+	addr_t address = Base() + ((addr_t)reg << fRegShift);
+	switch (fIoWidth) {
+		case 4:
+			return (uint8)*(volatile uint32*)address;
+		case 2:
+			return (uint8)*(volatile uint16*)address;
+		default:
+			return *(volatile uint8*)address;
+	}
+}
+
+
+DebugUART8250*
+arch_get_uart_8250_mmio(addr_t base, int64 clock, uint8 regShift,
+	uint8 ioWidth, bool xscale)
+{
+	static char buffer[sizeof(DebugUART8250Mmio)];
+	DebugUART8250Mmio* uart = new(buffer) DebugUART8250Mmio(base, clock,
+		regShift, ioWidth, xscale);
 	return uart;
 }

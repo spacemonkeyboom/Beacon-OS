@@ -268,7 +268,9 @@ SubInclude HAIKU_TOP src bin listusb ;
 SubInclude HAIKU_TOP src bin audio_output ;
 SubInclude HAIKU_TOP src bin hmulti_tone ;
 SubInclude HAIKU_TOP src bin wave511_h264_test ;
+SubInclude HAIKU_TOP src bin linlon_test ;	# Beacon: K1 VPU test (agent VPU)
 SubInclude HAIKU_TOP src bin dc8200_overlay_test ;
+SubInclude HAIKU_TOP src bin video_overlay_test ;
 SubInclude HAIKU_TOP src bin locale ;
 SubInclude HAIKU_TOP src bin makebootable ;
 SubInclude HAIKU_TOP src bin mail_utils ;

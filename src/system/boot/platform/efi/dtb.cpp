@@ -74,6 +74,13 @@ const struct supported_uarts {
 } kSupportedUarts[] = {
 	{ "ns16550a", UART_KIND_8250, &get_uart<DebugUART8250> },
 	{ "ns16550", UART_KIND_8250, &get_uart<DebugUART8250> },
+	// Beacon: PXA/XScale-style 8250s (mainline SpacemiT K1 uart0 is
+	// "spacemit,k1-uart", "intel,xscale-uart"). Their layout comes from
+	// reg-shift/reg-io-width (see dtb_handle_uart()).
+	{ "spacemit,k1-uart", UART_KIND_8250, &get_uart<DebugUART8250> },
+	{ "intel,xscale-uart", UART_KIND_8250, &get_uart<DebugUART8250> },
+	{ "mrvl,pxa-uart", UART_KIND_8250, &get_uart<DebugUART8250> },
+	{ "mrvl,mmp-uart", UART_KIND_8250, &get_uart<DebugUART8250> },
 #if defined(__riscv)
 	// Beacon: DW UART has 4-byte register spacing (generic 8250 is byte-spaced on riscv)
 	{ "snps,dw-apb-uart", UART_KIND_8250_DW, &get_uart<DebugUART8250DW> },
@@ -578,6 +585,121 @@ dtb_get_clock_frequency(const void* fdt, int node)
 }
 
 
+static uint32
+dtb_get_u32(const void* fdt, int node, const char* name, uint32 defaultValue)
+{
+	int len;
+	const uint32* prop = (const uint32*)fdt_getprop(fdt, node, name, &len);
+	if (prop == NULL || len < 4)
+		return defaultValue;
+	return fdt32_to_cpu(*prop);
+}
+
+
+// Beacon: a node whose "status" is present and not "okay"/"ok" is switched
+// off (SoC .dtsi files disable every UART until a board file enables one).
+static bool
+dtb_node_enabled(const void* fdt, int node)
+{
+	const char* status = (const char*)fdt_getprop(fdt, node, "status", NULL);
+	return status == NULL || strcmp(status, "okay") == 0
+		|| strcmp(status, "ok") == 0;
+}
+
+
+// Beacon: pick the 8250 register layout from the device tree instead of
+// trusting the compatible string. The SpacemiT K1 vendor U-Boot DT calls its
+// PXA-style UART plain "ns16550" with reg-shift 2 and reg-io-width 4, which
+// the byte-spaced DebugUART8250 would drive at the wrong addresses.
+// Layouts the old code already handled keep their old kind, so existing
+// boards (JH7110: "snps,dw-apb-uart", shift 2, width 4) take the same path.
+static void
+dtb_handle_uart(const void* fdt, int node, const char* compatible,
+	int compatibleLen, const supported_uarts& entry)
+{
+	uart_info &uart = gKernelArgs.arch_args.uart;
+
+	memcpy(uart.kind, entry.kind, sizeof(uart.kind));
+	dtb_get_reg(fdt, node, 0, uart.regs);
+	uart.irq = dtb_get_interrupt(fdt, node);
+	uart.clock = dtb_get_clock_frequency(fdt, node);
+	gUARTSkipInit = fdt_getprop(fdt, node, "skip-init", NULL) != NULL;
+
+	bool is8250 = strcmp(entry.kind, UART_KIND_8250) == 0
+		|| strcmp(entry.kind, UART_KIND_8250_DW) == 0;
+#if !defined(__riscv)
+	// Only the riscv64 kernel knows UART_KIND_8250_MMIO so far.
+	is8250 = false;
+#endif
+	if (!is8250) {
+		gUART = entry.uart_driver_init(uart.regs.start, uart.clock);
+		return;
+	}
+
+	bool xscale = dtb_has_fdt_string(compatible, compatibleLen,
+			"intel,xscale-uart")
+		|| dtb_has_fdt_string(compatible, compatibleLen, "spacemit,k1-uart")
+		|| dtb_has_fdt_string(compatible, compatibleLen, "mrvl,pxa-uart")
+		|| dtb_has_fdt_string(compatible, compatibleLen, "mrvl,mmp-uart");
+	// Beacon: the SpacemiT K1 vendor U-Boot DT (Orange Pi RV2 "ky,x1",
+	// Milk-V Jupiter "spacemit,k1x") calls its PXA-style UART plain
+	// "ns16550" with reg-shift 2 / reg-io-width 4. The first RV2 boot
+	// (2026-12-07) took that for a DesignWare UART, and the post-EFI
+	// serial_enable() then re-programmed the divisor from the DT's 14 MHz
+	// clock (14000000 / (16 * 115200) = 7, truncated), so everything after
+	// "So long, EFI!" came out at the wrong baud. On a K1 board every
+	// 8250 node is the XScale kind.
+	if (!xscale && (fdt_node_check_compatible(fdt, 0, "ky,x1") == 0
+			|| fdt_node_check_compatible(fdt, 0, "spacemit,k1x") == 0
+			|| fdt_node_check_compatible(fdt, 0, "spacemit,k1-x") == 0
+			|| fdt_node_check_compatible(fdt, 0, "spacemit,k1") == 0))
+		xscale = true;
+	bool isDw = strcmp(entry.kind, UART_KIND_8250_DW) == 0;
+	// Linux earlycon forces shift 2 for "intel,xscale-uart"; the DW kind has
+	// always meant shift 2 / width 4.
+	uint32 defaultShift = (xscale || isDw) ? 2 : 0;
+	uint32 defaultWidth = (xscale || isDw) ? 4 : 1;
+	uint32 shift = dtb_get_u32(fdt, node, "reg-shift", defaultShift);
+	uint32 width = dtb_get_u32(fdt, node, "reg-io-width", defaultWidth);
+	if (shift > 3)
+		shift = defaultShift;
+	if (width != 1 && width != 2 && width != 4)
+		width = defaultWidth;
+
+	uart.reg_shift = shift;
+	uart.reg_io_width = width;
+	uart.flags = xscale ? UART_FLAG_XSCALE : 0;
+
+	if (!xscale && shift == 0 && width == 1 && !isDw) {
+		// classic byte-spaced 8250: unchanged
+		gUART = entry.uart_driver_init(uart.regs.start, uart.clock);
+	} else if (!xscale && isDw) {
+		// Only a real "snps,dw-apb-uart" (JH7110) takes the DW path, and it
+		// keeps the old behaviour (divisor from clock-frequency).
+		memcpy(uart.kind, UART_KIND_8250_DW, sizeof(UART_KIND_8250_DW));
+		gUART = arch_get_uart_8250_dw(uart.regs.start, uart.clock);
+	} else {
+		memcpy(uart.kind, UART_KIND_8250_MMIO, sizeof(UART_KIND_8250_MMIO));
+		gUART = arch_get_uart_8250_mmio(uart.regs.start, uart.clock, shift,
+			width, xscale);
+		// The firmware already set the baud rate. Re-programming it from
+		// clock-frequency is what broke the K1 (14 MHz in the DT, divisor
+		// truncation) and needs a clock we may not know: leave it alone.
+		gUARTSkipInit = true;
+	}
+	if (uart.clock <= 0)
+		gUARTSkipInit = true;
+
+	// M9: only for the new generic layout, so 8250/DW (JH7110) logs stay as
+	// in 0.7.
+	if (strcmp(uart.kind, UART_KIND_8250_MMIO) == 0)
+	dprintf("efi/fdt: uart %s: reg-shift %" B_PRIu32 ", reg-io-width %"
+		B_PRIu32 "%s%s\n", uart.kind, shift, width,
+		xscale ? ", xscale (keep IER.UUE)" : "",
+		gUARTSkipInit ? ", firmware settings kept" : "");
+}
+
+
 static void
 dtb_handle_fdt(const void* fdt, int node)
 {
@@ -596,17 +718,14 @@ dtb_handle_fdt(const void* fdt, int node)
 		for (uint32 i = 0; i < B_COUNT_OF(kSupportedUarts); i++) {
 			if (dtb_has_fdt_string(compatible, compatibleLen,
 					kSupportedUarts[i].dtb_compat)) {
-
-				memcpy(uart.kind, kSupportedUarts[i].kind,
-					sizeof(uart.kind));
-
-				dtb_get_reg(fdt, node, 0, uart.regs);
-				uart.irq = dtb_get_interrupt(fdt, node);
-				uart.clock = dtb_get_clock_frequency(fdt, node);
-
-				gUART = kSupportedUarts[i].uart_driver_init(uart.regs.start,
-					uart.clock);
-				gUARTSkipInit = fdt_getprop(fdt, node, "skip-init", NULL) != NULL;
+				if (!dtb_node_enabled(fdt, node)) {
+					dprintf("efi/fdt: uart %s disabled, skipped\n",
+						fdt_get_name(fdt, node, NULL));
+					break;
+				}
+				dtb_handle_uart(fdt, node, compatible, compatibleLen,
+					kSupportedUarts[i]);
+				break;
 			}
 		}
 	}

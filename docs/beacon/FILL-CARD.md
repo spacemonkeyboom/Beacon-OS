@@ -19,6 +19,39 @@ the same as before, so U-Boot (`bootpart=3`) and the loader see no change.
 There is no GPT, so there is no backup header at the end of the image that
 would have to move.
 
+## GPT cards (Beacon 0.7.1: one card for JH7110 and K1 boards)
+
+From 0.7.1 the image is GPT (build/scripts/beacon-gpt-image.py), because
+the SpacemiT K1 vendor U-Boot finds its boot partition by GPT name
+(`bootfs`). Entry numbers and order stay as above:
+
+| GPT entry | What | Where | Size |
+|---|---|---|---|
+| 1 | ESP, name `bootfs` (loader, uEnv.txt, env_x1.txt, env_k1-x.txt, env_k1x.txt, fdt/) | 4 MiB | 64 MiB |
+| 3 | VF2 FAT (`vf2_uEnv.txt`) | 68 MiB | 32 MiB |
+| 2 | BFS "System Disk" | 100 MiB | as in the MBR image, **then grows** |
+
+A GPT has a backup header and entry array in the last 33 sectors of the
+disk. Written to a bigger card, they sit at the end of the *image*; the
+primary header points there (`alternate_lba`) and its `last_usable_lba`
+stops the BFS entry from growing. On a GPT disk `beacon_growfs` therefore
+rewrites the table itself (src/bin/beacon_growfs_gpt.h) instead of asking
+the kernel to resize the entry:
+
+1. new backup entry array + backup header at the end of the card
+   (outside every partition), flushed;
+2. primary header (new `alternate_lba`, `last_usable_lba`, entry 2 end,
+   CRCs) and the primary entry array: LBA 1-33 in one write, flushed;
+3. the protective MBR's size field.
+
+Disk/partition GUIDs and names do not change. If power is lost after step
+1, the old primary table is still valid (it still points at the old
+backup, which is untouched); after step 2 both copies are new. Haiku's GPT
+module reads the primary header and follows its `alternate_lba`, so both
+states mount. The BFS grow on the next restart is the same as on MBR.
+Host test: `sfdisk -V` on an image grown with the same code reports no
+errors (2026-12-08, ~/beacon/local-build/k1-07_v1/gpt-test/growtest.cpp).
+
 ## How it works
 
 1. **The image builder** formats BFS with `grow_reserve 262144`
@@ -45,7 +78,7 @@ The tool does nothing (it logs why and marks itself done) when:
 
 * the boot device is an image file;
 * the disk is read-only;
-* the disk does not use an MBR;
+* the disk uses neither an MBR nor a GPT (0.7.1);
 * the boot volume is not BFS on a primary partition;
 * another partition follows the boot partition (images built before this
   change);

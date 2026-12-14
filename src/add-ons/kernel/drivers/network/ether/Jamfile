@@ -3,6 +3,7 @@ SubDir HAIKU_TOP src add-ons kernel drivers network ether ;
 # Haiku-native drivers
 HaikuSubInclude dwmac ;
 HaikuSubInclude etherpci ;
+HaikuSubInclude k1_emac ;
 HaikuSubInclude virtio ;
 HaikuSubInclude usb_davicom ;
 HaikuSubInclude usb_ecm ;

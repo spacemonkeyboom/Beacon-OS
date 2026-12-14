@@ -63,7 +63,37 @@ Marked "Beacon" in the files:
   DDK's post-clock-change step (`core_clock_speed` in the runtime
   configuration); no DDK code.
 
+* K1 M7 (2026-12-08), Beacon's own MIT code: `PowerVRDeviceK1.cpp` (new),
+  K1 branches in `PowerVRDevice.cpp/.h` and `driver.cpp`,
+  `pvr_device_desc_init_bxe_2_32()` in `rogue/pvr_stream.cpp/.h`: the
+  SpacemiT K1's BXE-2-32 (36.29.52.182). No code copied. Facts (register
+  offsets, bit numbers, orders) from: the vendor Orange Pi RV2 Linux
+  (orangepi-xunlong/linux-orangepi `ae9e974d3e19`, orange-pi-6.6-ky):
+  `x1.dtsi` (GPU node, power domain bits, dma-ranges), `x1-pm_domain.c`
+  (GPL-2.0-only; power-on order) and the IMG DDK glue
+  `img-rogue/ky/sysconfig.c` (Dual MIT/GPLv2; CPU-to-GPU address
+  translation, 614.4 MHz, snoop emulated); mainline Linux `ccu-k1.c`,
+  `reset-spacemit-k1.c`, `k1-syscon.h` (GPL-2.0; GPU clock/reset bits,
+  MPMU_ACGR taps) and the `img,powervr-rogue.yaml` binding
+  (`spacemit,k1-gpu`, `img,img-bxe-2-32`); RT-Thread
+  `bsp/spacemit/dm` `ccu-spacemit-k1x.c` / `reset-spacemit-k1x.c`
+  (Apache-2.0; same bits); NoBlobs/Imagination_BXE-2-32 docs (GPL-2.0 /
+  CC-BY-SA-4.0; power-domain sequence, "never touch the GPU registers with
+  the domain off"). The BXE-2-32 device description comes from the feature
+  bits in the firmware image header, decoded as Linux `pvr_device_info.c`
+  does. Sources and hashes: `~/beacon/jupiter/upstream/gpu-k1_v1/` in the
+  Beacon work area.
+
 ## Firmware
+
+K1 (M7): `rogue_36.29.52.182_v1.fw` (BXE-2-32, 126976 bytes, sha256
+`1ca06dd4c721751b45ab023ce35790d5245c4fed0d636dd03b973d1fea478e30`, FW 1.1
+build 6976702) comes from the same repository and commit (added there in
+`965a9656db8e`), under the same `LICENSE.powervr` (identical file). It is
+not in this tree either; the M7 test image carries it in
+`/boot/system/non-packaged/data/firmware/powervr/` with the licence beside
+it. For a release it belongs in the `powervr_firmware` package next to the
+JH7110 file.
 
 `rogue_36.50.54.182_v1.fw` is **not** in this tree. It is Imagination's
 proprietary binary, redistributed unmodified in the separate

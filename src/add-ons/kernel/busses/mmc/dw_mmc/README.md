@@ -47,7 +47,15 @@ the controller:
 * SYSRST status (offset 0x308, bits 64/65).
 
 If either check fails the driver does not attach, because an access to a
-gated or reset block can stall the bus. The card clock is then programmed
+gated or reset block can stall the bus.
+
+The card input (ciu) rate is then measured from the same registers (PLL2 in
+the SYS syscon, bus_root mux, axi_cfg0 and sdioN_sdcard dividers) and
+replaces the DT or assumed rate: the Milk-V Mars factory U-Boot leaves
+divider 2 (~198 MHz), the VisionFive 2 / Orange Pi RV divider 8 (49.5 MHz).
+Block I/O that fails with data CRC / start / end bit errors is retried up to
+4 times, and every 2 such errors in a row halve the card clock (25 -> 12.5
+-> 6.25 MHz, kept for the boot). The card clock is then programmed
 only through the controller's own CLKDIV/CLKENA registers:
 `card = ciu / (2 * CLKDIV)`, with 400 kHz for enumeration and 25 MHz after
 it (`mmc_bus` asks for those).

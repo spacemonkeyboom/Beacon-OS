@@ -243,6 +243,10 @@ private:
 
 			BList				fInputs;
 			TimeComputer		fTimeComputer;
+			// Beacon: where the performance timeline stood when the output
+			// thread last stopped, so a restart continues it (0 = never ran)
+			bigtime_t			fResumePerformanceTime;
+			bigtime_t			fResumeRealTime;
 
 			bigtime_t 			fLatency;
 			BList				fOutputs;

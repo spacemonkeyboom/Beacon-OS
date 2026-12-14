@@ -1,0 +1,29 @@
+# Beacon: k1x_vpu_firmware.hpkg, the SpacemiT K1 video codec firmware for the
+# Arm China Linlon v52_v76 VPU (HW id 0x5662/3, revision 80, patch 2), used
+# by the linlon_k1 driver on Orange Pi RV2 and Milk-V Jupiter. Sixteen .fwb
+# files (decoders: h264 hevc vp8 vp9 mpeg2 mpeg4 vc1 rv avs avs2 jpeg;
+# encoders: h264 hevc vp8 vp9 jpeg), 4.3 MB, unmodified, BSD-3-Clause
+# (Copyright (c) 2024, SpacemiT), with the licence beside them
+# (data/beacon/k1x_vpu_firmware/PROVENANCE). Installed in every image; only
+# the K1 driver ever reads them.
+#
+# The firmware is NOT in the repository. Point the environment variable
+# BEACON_K1_VPU_FIRMWARE_DIR at a folder holding the 16 *.fwb files and
+# LICENSE.k1x-vpu (github.com/spacemit-com/k1x-vpu-firmware, commit
+# c77a9486, lib/firmware/linlon-v52_v76-80-2/ and LICENSE); without it the
+# package is not built and the linlon_k1 driver fails to load firmware.
+
+local package = k1x_vpu_firmware.hpkg ;
+HaikuPackage $(package) ;
+
+local codecs = avs2dec avsdec h264dec h264enc hevcdec hevcenc jpegdec jpegenc
+	mpeg2dec mpeg4dec rvdec vc1dec vp8dec vp8enc vp9dec vp9enc ;
+local files = <k1x-vpu-firmware>$(codecs).fwb <k1x-vpu-firmware>LICENSE.k1x-vpu ;
+SEARCH on $(files) = $(BEACON_K1_VPU_FIRMWARE_DIR) ;
+AddFilesToPackage data firmware linlon-v52_v76-80-2 : $(files) ;
+
+local notes = <k1x-vpu-firmware>PROVENANCE ;
+SEARCH on $(notes) = [ FDirName $(HAIKU_TOP) data beacon k1x_vpu_firmware ] ;
+AddFilesToPackage data firmware linlon-v52_v76-80-2 : $(notes) ;
+
+BuildHaikuPackage $(package) : k1x_vpu_firmware ;

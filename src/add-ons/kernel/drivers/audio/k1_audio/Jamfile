@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: MIT
+# Copyright 2026, The Beacon Project.
+
+SubDir HAIKU_TOP src add-ons kernel drivers audio k1_audio ;
+
+# SpacemiT K1 audio (Orange Pi RV2 headphone jack + HDMI): SSPA0 I2S + PDMA +
+# ES8323 codec on I2C2, one hmulti device. Contains Apache-2.0 code
+# (RT-Thread, Apache NuttX) and ISC code (OpenBSD); no GPL code. The
+# add-on as a whole is distributed under Apache-2.0, see THIRD_PARTY.md.
+
+SubDirC++Flags -fno-rtti ;
+
+UsePrivateKernelHeaders ;
+UsePrivateHeaders audio drivers system ;
+
+KernelAddon k1_audio :
+	Engine.cpp
+	Es8323.cpp
+	K1Board.cpp
+	K1Hdmi.cpp
+	K1I2c.cpp
+	K1Pdma.cpp
+	K1Sspa.cpp
+	multi.cpp
+	kernel_interface.cpp
+;

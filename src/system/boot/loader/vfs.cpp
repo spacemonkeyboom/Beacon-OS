@@ -524,6 +524,11 @@ BootVolume::_SetTo(Directory* rootDirectory,
 	if (rootDirectory == NULL)
 		return B_BAD_VALUE;
 
+	// Beacon: Jupiter loader trap here (root directory with a NULL vtable,
+	// 2026-12-11); print what the mount handed us.
+	dprintf("BEACON-TRACE: boot volume root %p vtable %p\n", rootDirectory,
+		*(void**)rootDirectory);
+
 	fRootDirectory = rootDirectory;
 	fRootDirectory->Acquire();
 

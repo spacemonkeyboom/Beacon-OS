@@ -20,6 +20,14 @@
  * synced by the client (POWERVR_SYNC_MEMORY), so presented frames (8 MiB
  * each at 1080p) no longer cost a Flush64 walk per submit and wait; more
  * statistics. See docs/beacon/POWERVR.md "Presentation speed".
+ *
+ * Beacon change (MIT, 2026-12-08), K1 M7: also drives the SpacemiT K1's
+ * BXE-2-32 (36.29.52.182) under the same device name, where the kernel has
+ * the K1 helpers (PowerVRDeviceK1.cpp): the K1 device description, GPU
+ * bus addresses for client pages (BusAddress()), uncached client buffers
+ * through Svpbmt NC instead of the JH7110's uncached DDR alias, no
+ * physical-map imports and no JH7110 thermal thread on the K1. Off switch
+ * "k1_gpu false" in the driver settings. JH7110 behaviour is unchanged.
  */
 
 
@@ -71,6 +79,7 @@ int32 api_version = B_CUR_DRIVER_API_VERSION;
 
 static const char* sDeviceNames[] = { DEVICE_NAME, NULL };
 static PowerVRDevice* sDevice;
+static powervr_soc sSoc = POWERVR_SOC_JH7110;
 static pvr_device_desc sDeviceDesc;
 static uint32 sNextFreeListID;
 static uint32 sNextJobID;
@@ -365,7 +374,33 @@ create_buffer(Client* client, uint64 size, uint32 flags, Buffer** _buffer,
 	sync_buffer(buffer);
 
 	buffer->team = team_get_current_team_id();
-	if ((flags & POWERVR_BUFFER_UNCACHED) != 0) {
+	if ((flags & POWERVR_BUFFER_UNCACHED) != 0
+		&& sDevice->Soc() == POWERVR_SOC_K1) {
+		// Beacon K1 M7: no uncached alias of the DDR; the same pages,
+		// mapped Svpbmt NC (the cached lines went with sync_buffer() above).
+		// Without PTE memory types the buffer stays cached and synced.
+		generic_io_vec* vecs = (generic_io_vec*)malloc(
+			runCount * sizeof(generic_io_vec));
+		if (vecs == NULL) {
+			free(buffer->runs);
+			delete_area(buffer->kernelArea);
+			return B_NO_MEMORY;
+		}
+		for (uint32 i = 0; i < runCount; i++) {
+			vecs[i].base = buffer->runs[i].address;
+			vecs[i].length = buffer->runs[i].size;
+		}
+		addr_t mappedSize = size;
+		buffer->userArea = vm_map_physical_memory_vecs(buffer->team,
+			"powervr buffer", _address, B_ANY_ADDRESS, &mappedSize,
+			B_READ_AREA | B_WRITE_AREA | B_SHARED_AREA, vecs, runCount);
+		free(vecs);
+		if (buffer->userArea >= 0 && !PowerVRDevice::K1UncachedMapping(
+				buffer->userArea, buffer->runs[0].address)) {
+			// cached after all: the client's writes need the syncs
+			buffer->flags &= ~(uint32)POWERVR_BUFFER_UNCACHED;
+		}
+	} else if ((flags & POWERVR_BUFFER_UNCACHED) != 0) {
 		// the same pages through the uncached port
 		generic_io_vec* vecs = (generic_io_vec*)malloc(
 			runCount * sizeof(generic_io_vec));
@@ -417,6 +452,9 @@ create_buffer(Client* client, uint64 size, uint32 flags, Buffer** _buffer,
 static status_t
 import_device_area(Buffer* buffer, uint8* start, uint64 size)
 {
+	// Beacon K1 M7: only the JH7110's uncached DDR alias is known
+	if (sDevice->Soc() != POWERVR_SOC_JH7110)
+		return B_NOT_ALLOWED;
 	uint32 maxRuns = size / B_PAGE_SIZE;
 	buffer->runs = (physical_entry*)malloc(maxRuns * sizeof(physical_entry));
 	if (buffer->runs == NULL)
@@ -606,8 +644,11 @@ map_buffer(Client* client, Buffer* buffer, uint64 offset, uint64 size,
 		if (runEnd > offset + done) {
 			uint64 skip = offset + done - runStart;
 			uint64 length = min_c(runSize - skip, size - done);
+			// Beacon K1 M7: the GPU's view of the page (identity on the
+			// JH7110; RAM above 4 GiB shifted down 2 GiB on the K1)
 			status = pvr_mmu_map(client->mmu, deviceAddress + done,
-				buffer->runs[i].address + skip, length, flags);
+				sDevice->BusAddress(buffer->runs[i].address + skip), length,
+				flags);
 			if (status != B_OK)
 				break;
 			done += length;
@@ -2187,10 +2228,42 @@ static device_hooks sHooks = {
 //	#pragma mark - driver API
 
 
+/*!	Beacon K1 M7: the SoC, from the device tree. The K1 counts only where
+	this kernel has the K1 helpers (PowerVRDevice::K1Supported()), its
+	device tree has the GPU (vendor "img,rgx" node or the mainline
+	"spacemit,k1-gpu" compatible, or at least the SoC compatible) and the
+	settings do not say "k1_gpu false"; else POWERVR_SOC_JH7110, which
+	init_hardware() checks as before.
+*/
+static powervr_soc
+detect_soc()
+{
+	if (gFDT == NULL || !PowerVRDevice::K1Supported())
+		return POWERVR_SOC_JH7110;
+	if (fdt_node_offset_by_compatible(gFDT, -1, "spacemit,k1-gpu") < 0
+		&& fdt_node_offset_by_compatible(gFDT, -1, "img,img-bxe-2-32") < 0
+		&& fdt_node_offset_by_compatible(gFDT, -1, "img,rgx") < 0
+		&& fdt_node_offset_by_compatible(gFDT, -1, "spacemit,k1-x") < 0
+		&& fdt_node_offset_by_compatible(gFDT, -1, "ky,x1") < 0
+		&& fdt_node_offset_by_compatible(gFDT, -1, "spacemit,k1") < 0) {
+		// riscv_soc_is_k1() said K1; trust it (DT naming varies)
+		dprintf("powervr_jh7110: K1: no GPU node in the device tree, "
+			"using the K1 defaults\n");
+	}
+	if (!PowerVRDevice::K1Enabled()) {
+		dprintf("powervr_jh7110: K1: off (k1_gpu false in the settings)\n");
+		return (powervr_soc)-1;
+	}
+	return POWERVR_SOC_K1;
+}
+
+
 status_t
 init_hardware()
 {
 	// the GPU is only touched when the device is opened
+	if (sSoc == POWERVR_SOC_K1 || detect_soc() == POWERVR_SOC_K1)
+		return B_OK;
 	if (gFDT == NULL
 		|| (fdt_node_offset_by_compatible(gFDT, -1, "starfive,jh7110") < 0
 			&& fdt_node_offset_by_compatible(gFDT, -1, "starfive,jh7110s")
@@ -2390,16 +2463,26 @@ thermal_thread(void*)
 status_t
 init_driver()
 {
-	sDevice = new(std::nothrow) PowerVRDevice;
+	// Beacon K1 M7
+	sSoc = detect_soc();
+	if (sSoc != POWERVR_SOC_JH7110 && sSoc != POWERVR_SOC_K1)
+		return B_DEVICE_NOT_FOUND;
+	sDevice = new(std::nothrow) PowerVRDevice(sSoc);
 	if (sDevice == NULL)
 		return B_NO_MEMORY;
 	sDevice->SetResetHook(context_reset, NULL);
 	sDevice->SetEventHook(firmware_event, NULL);
-	pvr_device_desc_init_bxe_4_32(&sDeviceDesc);
+	if (sSoc == POWERVR_SOC_K1)
+		pvr_device_desc_init_bxe_2_32(&sDeviceDesc);
+	else
+		pvr_device_desc_init_bxe_4_32(&sDeviceDesc);
 	new(&sClients) ClientList;
 	new(&sParkedClients) ClientList;
 
-	// Beacon: GPU thermal limit
+	// Beacon: GPU thermal limit (JH7110 only: the K1 has no sensor driver
+	// and its own clock steps; Beacon K1 M7)
+	if (sSoc != POWERVR_SOC_JH7110)
+		return B_OK;
 	sThermalQuit = false;
 	sThermalWake = create_sem(0, "powervr thermal");
 	if (sThermalWake >= 0) {

@@ -1,0 +1,6 @@
+# Beacon release information. About Beacon (src/apps/aboutsystem) reads this
+# file from /boot/system/data/beacon/release at run time, so the version and
+# code name shown there always match the installed OS.
+# UPDATE THIS FILE FOR EVERY RELEASE (release checklist, step 1).
+BEACON_VERSION=0.7.1
+BEACON_CODENAME=A Driver Saved My Night

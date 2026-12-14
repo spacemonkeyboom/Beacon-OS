@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+# Copyright 2026, The Beacon Project.
+
+SubDir HAIKU_TOP src bin linlon_test ;
+
+# Shares linlon_ioctl.h (MIT) with the K1 VPU driver.
+SubDirHdrs $(HAIKU_TOP) src add-ons kernel drivers video linlon_k1 ;
+
+Application linlon_test :
+	linlon_test.cpp
+	: [ TargetLibstdc++ ]
+;

@@ -1,0 +1,25 @@
+# Beacon: rtw89_firmware.hpkg, the Realtek RTL8852B Wi-Fi firmware for the
+# rtw89 driver (Milk-V Jupiter on-board RTL8852BS), in its own package like
+# aic8800_firmware: the file unmodified, its licence beside it.
+#
+# The firmware is NOT in the repository. Point the environment variable
+# BEACON_RTW89_FIRMWARE_DIR at a folder holding rtw8852b_fw-1.bin and
+# LICENCE.rtlwifi-firmware.txt from linux-firmware (see
+# data/beacon/rtw89_firmware/PROVENANCE); without it the package is not
+# built and the image has no RTL8852B firmware.
+
+local package = rtw89_firmware.hpkg ;
+HaikuPackage $(package) ;
+
+local files = <rtw89-firmware>rtw8852b_fw-1.bin
+	<rtw89-firmware>LICENCE.rtlwifi-firmware.txt ;
+SEARCH on $(files) = $(BEACON_RTW89_FIRMWARE_DIR) ;
+AddFilesToPackage data firmware rtw89 : $(files) ;
+
+local notes = <rtw89-firmware>PROVENANCE ;
+SEARCH on $(notes) = [ FDirName $(HAIKU_TOP) data beacon rtw89_firmware ] ;
+AddFilesToPackage data firmware rtw89 : $(notes) ;
+AddFilesToPackage data licenses : <rtw89-firmware>LICENCE.rtlwifi-firmware.txt
+	: "Realtek rtlwifi Firmware" ;
+
+BuildHaikuPackage $(package) : rtw89_firmware ;

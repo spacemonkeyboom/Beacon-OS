@@ -64,7 +64,8 @@ union SstatusReg {
 		uint64 pie:     2; // previous interrupt enable
 		uint64 unused2: 2;
 		uint64 spp:     1; // previous mode (supervisor)
-		uint64 unused3: 4;
+		uint64 vs:      2; // vector unit status (Beacon: bits 9-10)
+		uint64 unused3: 2;
 		uint64 fs:      2; // FPU status
 		uint64 xs:      2; // extensions status
 		uint64 unused4: 1;

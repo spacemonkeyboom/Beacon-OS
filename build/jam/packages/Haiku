@@ -47,6 +47,7 @@ AddFilesToPackage add-ons kernel busses i2c :
 AddFilesToPackage add-ons kernel busses mmc :
 	dw_mmc@riscv64
 	sdhci
+	sdhci_k1@riscv64
 	;
 AddFilesToPackage add-ons kernel busses pci :
 	<pci>designware@riscv64
@@ -70,6 +71,8 @@ AddFilesToPackage add-ons kernel busses usb :
 	<usb>ehci
 	<usb>xhci
 	cdns3_jh7110@riscv64	# Beacon: VisionFive 2 Lite on-chip USB 3 (host glue)
+	dwc3_k1@riscv64		# Beacon: SpacemiT K1 DWC3 USB 3 (host glue); not a
+						# boot module: attaches after the boot volume mounts
 	;
 AddFilesToPackage add-ons kernel busses virtio :
 	virtio_mmio@riscv64,arm,arm64
@@ -153,16 +156,25 @@ AddNewDriversToPackage graphics :
 AddNewDriversToPackage video :
 	wave511_jh7110@riscv64
 	;
+# Beacon (agent VPU, 2026-12-09): SpacemiT K1 Linlon v52_v76 VPU (GPL-2.0,
+# legacy driver: attaches from the K1 SoC check, no DT node; bring-up at
+# first open of /dev/video/linlon/1; "k1_vpu false" turns it off). The
+# firmware is the separate k1x_vpu_firmware package.
+AddDriversToPackage video :
+	linlon_k1@riscv64
+	;
 AddNewDriversToPackage power
 	: $(SYSTEM_ADD_ONS_DRIVERS_POWER) ;
 # Beacon: JH7110 temperature sensor (RenkuOS, MIT) + CPU thermal guard
 AddNewDriversToPackage power :
 	jh7110_thermal@riscv64
+	k1_thermal@riscv64	# Beacon: K1 sensor + CPU thermal guard for the 1.6 GHz boot clock
 	;
 AddNewDriversToPackage sensor
 	: $(SYSTEM_ADD_ONS_DRIVERS_SENSOR) ;
 AddNewDriversToPackage network :
 	dwmac@riscv64	# Beacon: JH7110 Ethernet (back in, eth2: power-down + watchdog)
+	k1_emac@riscv64	# Beacon: SpacemiT K1 Ethernet (RV2, M4; OpenBSD smte based)
 	usb_ecm
 	virtio_net
 	;
@@ -177,6 +189,7 @@ AddNewDriversToPackage display :
 	;
 AddNewDriversToPackage audio hmulti :
 	pwmdac_jh7110@riscv64	# Beacon: JH7110 PWM-DAC headphone jack
+	k1_audio@riscv64		# Beacon: SpacemiT K1 ES8323 headphone jack (M5)
 #	virtio_sound
 	;
 AddNewDriversToPackage hyperv :
@@ -210,8 +223,10 @@ AddDriversToPackage dvb :
 	;
 AddDriversToPackage graphics
 	: $(SYSTEM_ADD_ONS_DRIVERS_GRAPHICS) ;
-# Beacon: JH7110 PowerVR BXE-4-32 GPU (RenkuOS, MIT; rogue/ GPL-2.0-only OR
-# MIT, used under MIT). The firmware is the separate powervr_firmware package.
+# Beacon: PowerVR Rogue GPU driver from 0.7 (JH7110 BXE-4-32), plus the K1
+# BXE-2-32 path (K1 M7, 2026-12-08). (RenkuOS, MIT; rogue/ GPL-2.0-only OR
+# MIT, used under MIT). The firmware (both BVNCs) is the separate
+# powervr_firmware package.
 AddDriversToPackage gpu :
 	powervr_jh7110@riscv64
 	;
@@ -225,6 +240,7 @@ AddDriversToPackage misc :
 	<driver>mem
 	nvmm@x86_64
 	dc8200_overlay@riscv64	# Beacon: JH7110 DC8200 overlay-plane test driver
+	saturn_overlay@riscv64	# Beacon: K1 Saturn DPU video layer (agent DISPLAY)
 	;
 AddDriversToPackage net
 	: $(SYSTEM_ADD_ONS_DRIVERS_NET) ;
@@ -319,6 +335,11 @@ SEARCH on beacon-wallpaper-7.bmp beacon-wallpaper-8.bmp beacon-wallpaper-9.bmp
 	beacon-wallpaper-10.bmp beacon-wallpaper-11.bmp beacon-wallpaper-12.bmp beacon-wallpaper-13.bmp beacon-wallpaper-14.bmp = [ FDirName $(HAIKU_TOP) data artwork beacon ] ;
 SEARCH on beacon-wallpaper-christmas.bmp = [ FDirName $(HAIKU_TOP) data artwork beacon ] ;
 SEARCH on beacon-wallpaper-christmas-2.bmp = [ FDirName $(HAIKU_TOP) data artwork beacon ] ;
+# Beacon release file: version + code name, read by About Beacon at run time.
+# Update data/beacon/release/beacon-release for EVERY release.
+SEARCH on beacon-release = [ FDirName $(HAIKU_TOP) data beacon release ] ;
+AddFilesToPackage data beacon : beacon-release : release ;
+
 # Beacon 0.6: five snowy Christmas street scenes (christmas_v1/, CREDITS.md);
 # beacon-wallpaper-xmas-01.bmp is the first-run default (BackgroundImage.cpp)
 SEARCH on beacon-wallpaper-xmas-01.bmp beacon-wallpaper-xmas-02.bmp
@@ -436,6 +457,7 @@ AddBootModuleSymlinksToPackage
 	smbios@x86,x86_64
 	dw_mmc@riscv64
 	sdhci
+	sdhci_k1@riscv64
 	ufshci
 	usb
 	usb_disk

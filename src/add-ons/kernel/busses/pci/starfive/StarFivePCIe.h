@@ -216,6 +216,8 @@ enum {
 enum {
 	kSysGpioDoen			= 0x000,
 	kSysGpioDout			= 0x040,
+	kSysGpioIn				= 0x118,	// input levels, 2 words (Beacon log)
+	kSysGpioPadcfg			= 0x120,	// one word per pad (Beacon log)
 	kSysGpioDoenMask		= 0x3f,
 	kSysGpioDoutMask		= 0x7f,
 	kGpoutLow				= 0,
@@ -272,6 +274,7 @@ private:
 			status_t	InitInterrupts();
 
 			void		SetPerst(bool asserted);
+			void		DumpMarsPins(const char* when);
 
 			bool		ValidDevice(uint8 bus, uint8 device);
 			addr_t		ConfigAddress(uint8 bus, uint8 device, uint8 function,
@@ -318,6 +321,7 @@ private:
 
 			int32			fPerstPin {-1};
 			bool			fPerstActiveLow {true};
+			bool			fMilkvMars {};
 
 			Vector<pci_resource_range> fResourceRanges;
 
@@ -325,6 +329,9 @@ private:
 			int32			fIntxBase {-1};
 			bool			fLinkUp {};
 			spinlock		fIrqLock = B_SPINLOCK_INITIALIZER;
+			// Beacon MARS-IRQ: PLIC interrupts taken by this port (log only)
+			uint32			fIrqCount {};
+			uint32			fMsiCount {};
 };
 
 

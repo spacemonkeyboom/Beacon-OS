@@ -59,6 +59,23 @@ can be proven before accelerant hooks exist. It publishes
     be open together. On a 160 MiB pool (2 GB boards) that is 154 of 160:
     when the pool is full, the scan-out ALLOC fails and EGL keeps the
     normal path.
+* Version 4 (2026-12-09, screen capture; built, not yet run on a board):
+  a second device, `/dev/misc/dc8200_overlay_capture`, that any number of
+  readers may open. It only answers `GET_CAPTURE`: whether a stream is on
+  screen, keyed or on top, its format, strides, crop, screen rectangle,
+  colour-key range, background, the shown buffer's offset and the
+  cloneable alias area. It cannot show, hide or allocate, and closing it
+  never touches the overlay (the main device stays exclusive). app_server
+  uses it in `BScreen::ReadBitmap()` to mix the video or scan-out frame
+  into screenshots and screen recordings
+  (`src/servers/app/drawing/OverlayCapture.cpp`, MIT).
+* Generic names (2026-12-09, built, not yet run on a board): the same two
+  devices are also published as `/dev/misc/video_overlay` and
+  `/dev/misc/video_overlay_capture`, the SoC-neutral contract
+  (`headers/private/drivers/video_overlay_ioctl.h`, MIT, byte-identical to
+  `dc8200_overlay_ioctl.h` v4) that `saturn_overlay` also implements on
+  the K1. The owner device stays exclusive across both names. Nothing else
+  changed; the old names keep working.
 * `BENCH` measures cached writes, Flush64, and uncached-alias writes,
   copies and reads (the cost of today's framebuffer path).
 

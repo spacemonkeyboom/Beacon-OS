@@ -63,30 +63,65 @@ EfiDevice::~EfiDevice()
 }
 
 
+// Beacon: SoCs whose block DMA does not snoop the CPU caches (SpacemiT K1)
+// need the read buffer pushed out of the cache before U-Boot's DMA lands in
+// it and dropped again afterwards, or the loader reads stale lines (or a
+// later write-back of a stale dirty line overwrites the DMA data). Defined by
+// the riscv64 arch code; other architectures leave it NULL.
+extern "C" void beacon_dma_read_sync(addr_t start, size_t size)
+	__attribute__((weak));
+
+// Beacon: bounce buffer in .bss instead of a variable-length array on the
+// firmware stack (large reads could run the firmware stack into the loader
+// image). The loader is single threaded.
+static const size_t kBounceSize = 64 * 1024;
+static char sBounceBuffer[kBounceSize] __attribute__((aligned(4096)));
+
+
 ssize_t
 EfiDevice::ReadAt(void *cookie, off_t pos, void *buffer, size_t bufferSize)
 {
 	TRACE("%s called. pos: %" B_PRIdOFF ", %p, %" B_PRIuSIZE "\n", __func__,
 		pos, buffer, bufferSize);
 
-	off_t offset = pos % BlockSize();
-	pos /= BlockSize();
-
-	uint32 numBlocks = (offset + bufferSize + BlockSize() - 1) / BlockSize();
-
-	// TODO: We really should implement memalign and align all requests to
-	// fBlockIo->Media->IoAlign. This static alignment is large enough though
-	// to catch most required alignments.
-	char readBuffer[numBlocks * BlockSize()]
-		__attribute__((aligned(2048)));
-
-	if (fBlockIo->ReadBlocks(fBlockIo, fBlockIo->Media->MediaId,
-		pos, sizeof(readBuffer), readBuffer) != EFI_SUCCESS) {
-		dprintf("%s: blockIo error reading from device!\n", __func__);
+	const size_t blockSize = BlockSize();
+	if (blockSize == 0 || blockSize > kBounceSize)
 		return B_ERROR;
-	}
 
-	memcpy(buffer, readBuffer + offset, bufferSize);
+	const size_t maxBlocks = kBounceSize / blockSize;
+	char* out = (char*)buffer;
+	size_t left = bufferSize;
+	off_t block = pos / blockSize;
+	size_t offset = pos % blockSize;
+
+	while (left > 0) {
+		size_t numBlocks = (offset + left + blockSize - 1) / blockSize;
+		if (numBlocks > maxBlocks)
+			numBlocks = maxBlocks;
+		size_t readSize = numBlocks * blockSize;
+
+		if (beacon_dma_read_sync != NULL)
+			beacon_dma_read_sync((addr_t)sBounceBuffer, readSize);
+
+		if (fBlockIo->ReadBlocks(fBlockIo, fBlockIo->Media->MediaId,
+				block, readSize, sBounceBuffer) != EFI_SUCCESS) {
+			dprintf("%s: blockIo error reading from device!\n", __func__);
+			return B_ERROR;
+		}
+
+		if (beacon_dma_read_sync != NULL)
+			beacon_dma_read_sync((addr_t)sBounceBuffer, readSize);
+
+		size_t chunk = readSize - offset;
+		if (chunk > left)
+			chunk = left;
+		memcpy(out, sBounceBuffer + offset, chunk);
+
+		out += chunk;
+		left -= chunk;
+		block += numBlocks;
+		offset = 0;
+	}
 
 	return bufferSize;
 }

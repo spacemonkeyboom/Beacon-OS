@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MIT
+# Copyright 2026, The Beacon Project.
+
+SubDir HAIKU_TOP src bin video_overlay_test ;
+
+# Test tool for the SoC-neutral video layer contract
+# (headers/private/drivers/video_overlay_ioctl.h, MIT): saturn_overlay (K1)
+# and dc8200_overlay (JH7110).
+UsePrivateHeaders drivers ;
+# saturn_overlay_debug.h (MIT): the "regs" developer command
+SubDirHdrs $(HAIKU_TOP) src add-ons kernel drivers graphics saturn_overlay ;
+
+Application video_overlay_test :
+	video_overlay_test.cpp
+	: be [ TargetLibstdc++ ]
+;

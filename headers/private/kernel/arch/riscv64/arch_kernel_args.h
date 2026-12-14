@@ -60,6 +60,47 @@ typedef struct {
 
 	// Beacon: CPU clock set or found by the boot loader (Hz), 0 = unknown.
 	uint64		cpuFrequency;
+
+	// Beacon: SoC family found by the boot loader (kRiscvSoc*), and what it
+	// knows about the memory system. SoC-neutral: the kernel acts on the
+	// back ends below, not on the SoC id.
+	uint32		socId;
+	// how page table entries carry memory types (kRiscvMemAttr*)
+	uint32		memAttrBackend;
+	// how to clean/invalidate data cache lines by address (kRiscvCacheOps*)
+	uint32		cacheOpsBackend;
+	// cache block size for cacheOpsBackend, in bytes (0 = unknown)
+	uint32		cacheBlockSize;
+	// bus masters (DMA) do not snoop the CPU caches (the K1 soc bus is
+	// "dma-noncoherent")
+	uint32		dmaNonCoherent;
+	// physical RAM at or above this address is kept away from the kernel's
+	// page allocator so that every DMA buffer is reachable (K1 low-2-GiB
+	// mode). 0 = no limit.
+	uint64		dmaLimit;
 } _PACKED arch_kernel_args;
+
+
+// Beacon: arch_kernel_args.socId
+enum {
+	kRiscvSocUnknown	= 0,
+	kRiscvSocJh7110		= 1,	// StarFive JH7110 / JH7110S
+	kRiscvSocK1			= 2,	// SpacemiT K1 / M1, Ky X1
+	kRiscvSocD1			= 3,	// Allwinner D1 (reserved, not detected yet)
+};
+
+// Beacon: arch_kernel_args.memAttrBackend
+enum {
+	kRiscvMemAttrNone		= 0,	// PTE bits 59-63 stay 0 (PMA decides)
+	kRiscvMemAttrSvpbmt		= 1,	// Svpbmt: PBMT field, bits 61-62
+	kRiscvMemAttrXTheadMae	= 2,	// T-Head MAE: bits 59-63 (not done yet)
+};
+
+// Beacon: arch_kernel_args.cacheOpsBackend
+enum {
+	kRiscvCacheOpsNone		= 0,
+	kRiscvCacheOpsZicbom	= 1,	// cbo.clean / cbo.inval / cbo.flush
+	kRiscvCacheOpsXTheadCmo	= 2,	// th.dcache.* (not done yet)
+};
 
 #endif	/* KERNEL_ARCH_RISCV64_KERNEL_ARGS_H */

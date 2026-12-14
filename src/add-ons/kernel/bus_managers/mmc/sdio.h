@@ -90,6 +90,7 @@ private:
 									uint16 size);
 			status_t			_ReadCis(uint8 function, uint32 pointer);
 			status_t			_CheckDataLines(const char* when);
+			bool				_Fn0Cmd53Safe() const;
 			void				_SetupBus();
 			status_t			_SetClock(uint32 kilohertz);
 			bool				_ValidFunction(uint8 function) const;
@@ -121,6 +122,10 @@ private:
 			bool				fPollNoticeShown;
 			int32				fSpurious;
 			int32				fErrorStreak;
+			bool				fR5IllegalSeen;
+				// Beacon: sticky; set when a CMD52's R5 has ILLEGAL_COMMAND
+				// (it describes the command before it), cleared by
+				// _SetupBus() before the 4-bit check
 };
 
 

@@ -41,6 +41,42 @@ VisionFive 2, Milk-V Mars). From RenkuOS (MIT; the `rogue/` files are
   physical map is still refused. This is how a fullscreen GL app renders
   straight into the display's overlay plane.
 
+## SpacemiT K1 (BXE-2-32), K1 M7 (2026-12-08, built, not yet run)
+
+Where the kernel has Beacon's K1 helpers (`arch/riscv64/arch_memory_attr.h`,
+K1 trees), the same driver and device (`/dev/gpu/powervr_jh7110`, so Mesa's
+Haiku winsys needs no change) also run the K1's IMG BXE-2-32 MC1, BVNC
+36.29.52.182 (Orange Pi RV2, Milk-V Jupiter, BPI-F3). K1 glue in
+`PowerVRDeviceK1.cpp`; the JH7110 path is unchanged.
+
+* Registers 0xcac00000 (32-bit accesses only; 64-bit registers as two
+  words, low first), PLIC source 75.
+* First `open()`: APMU GPU power domain on (APMU+0xd0 SLEEP1, SLEEP2,
+  isolation; APMU+0xf0 bit 0), pll1 tap in MPMU_ACGR, gpu_clk
+  (APMU+0xcc: gate bit 4, mux 20:18, divider 14:12, FC bit 15) at the
+  settings rate, then the reset (bit 1) released. Every write is traced
+  before and after (`powervr_jh7110: K1: ...`). The GPU registers are only
+  read after the domain status bit is set (reading them with the domain
+  off hangs the SoC bus).
+* Firmware `rogue_36.29.52.182_v1.fw` (same directories as above).
+* Non-coherent DMA: `Sync()` is `riscv_cache_flush_physical_range()`
+  (Zicbom). `POWERVR_BUFFER_UNCACHED` client maps are Svpbmt NC
+  (`B_WRITE_COMBINING_MEMORY`), or cached and synced without Svpbmt.
+* GPU bus addresses: RAM at CPU 0x1_0000_0000 and up is 0x8000_0000 and
+  up for the GPU (`BusAddress()`, applied when client pages enter the GPU
+  MMU); firmware memory, page tables and parameter buffers are 32-bit
+  allocations, below 2 GiB on the K1.
+* Device description: BXE-4-32 minus `tpu_dm_global_registers`, 2 ISP IPP
+  pipes (from the firmware header's feature bits).
+* `POWERVR_IMPORT_AREA` of physical maps is refused (JH7110 alias only).
+* No thermal thread on the K1 yet.
+
+K1 settings (same file):
+
+    k1_gpu false            # off switch: nothing published on the K1
+    k1_core_clock_mhz 409   # fastest of 614.4 / 491.52 / 409.6 MHz / 1..8
+                            # at or below it (default 409, highest 614)
+
 ## Thermal limit (2026-12-07)
 
 A kernel thread reads the SoC temperature once a second through
@@ -63,6 +99,11 @@ current limit. Syslog, at most one line per 30 s:
 0 changes not logged)`. `powervr_test` shows the clock in its first line.
 
 ## Settings
+
+K1 (0.7.1): `k1_verbose on` turns on the step-by-step K1 power/clock trace;
+by default one `powervr_jh7110: K1: GPU clock ... kHz` line prints. The K1
+firmware `rogue_36.29.52.182_v1.fw` now ships in the powervr_firmware
+package (1.1-2) beside the JH7110 one.
 
 `~/config/settings/kernel/drivers/powervr_jh7110`:
 

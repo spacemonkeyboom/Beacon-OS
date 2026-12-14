@@ -29,6 +29,9 @@
 #include <frame_buffer_console.h>
 
 #include <boot_splash.h>
+#if defined(__riscv)
+#	include <arch/riscv64/arch_memory_attr.h>
+#endif
 
 
 //#define TRACE_BOOT_SPLASH 1
@@ -132,4 +135,23 @@ boot_splash_set_stage(int stage)
 	params.toTop = y;
 
 	blit(params, sInfo->depth);
+
+#if defined(__riscv)
+	// Beacon: on SoCs whose display does not snoop the CPU caches (the
+	// SpacemiT K1) the "frame buffer" area is mapped cacheable, and the
+	// icon stays partly in the cache (the first K1 boot showed icon 4 torn
+	// into cache-line stripes when the kernel stopped). Write the lines
+	// back now. No-op where there are no cache ops (JH7110 has its own
+	// ccache flusher thread).
+	if (riscv_cache_ops_available()) {
+		uint32 bytesPerPixel = (sInfo->depth + 7) / 8;
+		size_t rowBytes = (size_t)(stageRightEdge - stageLeftEdge)
+			* bytesPerPixel;
+		for (int row = 0; row < height; row++) {
+			riscv_cache_clean_range(sInfo->frame_buffer
+				+ (addr_t)(y + row) * sInfo->bytes_per_row
+				+ (addr_t)destinationLeft * bytesPerPixel, rowBytes);
+		}
+	}
+#endif
 }

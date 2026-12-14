@@ -1,0 +1,46 @@
+k1x_vpu_firmware: provenance
+
+Source: https://github.com/spacemit-com/k1x-vpu-firmware
+  branch k1-bl-v2.2.y, commit c77a94860aaf4a84fcc60008c7693a38e0adc236
+  (2026-10-27, "Merge branch 'k1-release' into k1-bl-v2.2.y").
+  Files: lib/firmware/linlon-v52_v76-80-2/*.fwb and LICENSE.
+  Fetched 2026-12-09 with a shallow, blob-filtered, sparse git checkout;
+  copied unmodified. LICENSE is renamed LICENSE.k1x-vpu here.
+
+Tag note: the tag v2.0.4 (and k1-bl-v2.1/v2.2.x-release tags) point at
+  commit 144f5fd23646408573682b983f7f4225d62ac404 (2024-08-29, "Update for
+  v2.0rc4"). c77a9486 differs from it only in hevcdec.fwb (218880 ->
+  218752 bytes) and jpegdec.fwb (same size, new contents), plus CI files.
+  Beacon ships the newer c77a9486 files.
+
+Licence: BSD-3-Clause, "Copyright (c) 2024, SpacemiT" (repository LICENSE).
+  The repository's debian/copyright is an unfilled template, so the
+  repository-level LICENSE is the governing notice. Binary redistribution
+  is allowed with the notice, conditions and disclaimer (condition 2);
+  they travel in LICENSE.k1x-vpu beside the files, in
+  /boot/system/data/firmware/linlon-v52_v76-80-2/. There is no
+  reverse-engineering clause.
+
+The VPU is the Arm China Linlon v52_v76 at 0xc0500000 (IRQ 74) of the
+SpacemiT K1. The linlon_k1 driver (GPL-2.0) loads
+linlon-v52_v76-80-2/<codec><dec|enc>.fwb per session. On JH7110 boards
+nothing reads these files.
+
+sha256 (bytes):
+  c55a2b8d3345c1eb122a0fef1a1d452a1acbf511015a17becfc964176dd9bae4  avs2dec.fwb (292992)
+  a41a72e6251d7f62ef8bae79d4072e479c9b4a23790a5c2bf8ddfdf919e72924  avsdec.fwb (206336)
+  fd9f526b026f0238673cff49a4f7443a174ff7c9c7a47730a9fc78546cca60e8  h264dec.fwb (270464)
+  7c93d4ff12b54eb13bd07e6cd60d6fe58033ef022ec0bfd657754b88485e95bf  h264enc.fwb (332160)
+  45e8d3c12c9137b8c2d776f8acc086353f326b029e40e6dc97f68d860f0ed82b  hevcdec.fwb (218752)
+  35517cde744ec9e6121194c22e54f26841114cd2fb616c65337106afb8446d5e  hevcenc.fwb (324352)
+  38f720fa59e63f5a34cb95ea5ab226c5fa66138e3b1ef32fdea1b27c250f39fc  jpegdec.fwb (184704)
+  b5ef0cbd15fc4cb24e096c0f1781e91af70e7b60ce9a936ed72fd33aa82afb62  jpegenc.fwb (270080)
+  05e7bd98ee82a7442e405e0fac7e6331c6c54e59a711e69a39c697504336ee24  LICENSE.k1x-vpu (1495)
+  2955c5b7d7f2219b5911dfb3d43e3e2cc1381853d47d15bf8df0f271019a8c89  mpeg2dec.fwb (194432)
+  db7547c0e4d183d5b124910b3702d951cd50c114806ef8f32194c964dfd5e4cb  mpeg4dec.fwb (213888)
+  cdbc54261e97319f6a6e1382a08ebeeb9d1f254aca38b7f60431a54e14ab644e  rvdec.fwb (412160)
+  ab5cee6c714d294a30f0e1555852c35c39dd0fe4cd9d5217a83e3d221195faf4  vc1dec.fwb (361216)
+  217d97998ee66477b0111879d1b66c66c2d4e811307d565d31e5bf80e89f0cba  vp8dec.fwb (191360)
+  44cabc5e304b16912dcc2b5b1bba485c7ab2f5b4ff766c625da6bdd5c2970bc0  vp8enc.fwb (301440)
+  3c5fe93ef98742e93a12f4ae471d75ebcaad4e312865283b334c3a79bd4e1cb7  vp9dec.fwb (216448)
+  eeb16ff55a722749ab4f52aa947dc1ff40496c12ae91c85ed215877a665b2468  vp9enc.fwb (316288)

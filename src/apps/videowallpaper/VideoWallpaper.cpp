@@ -2,8 +2,8 @@
  * Copyright 2026, The Beacon Project.
  * Distributed under the terms of the MIT License.
  *
- * VideoWallpaper: plays a video under the desktop on the JH7110 DC8200
- * overlay plane.
+ * VideoWallpaper: plays a video under the desktop on the hardware video
+ * layer (video_overlay_ioctl.h: JH7110 DC8200, K1 Saturn).
  *
  * How it stays cheap:
  *  - decoding is the Media Kit's (FFmpeg add-on; H.264 on the Wave511
@@ -59,7 +59,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#include "dc8200_overlay_ioctl.h"
+#include <video_overlay_ioctl.h>
 
 
 static const char* kSignature = "application/x-vnd.Beacon-VideoWallpaper";
@@ -386,21 +386,25 @@ public:
 		fFrameTime = format.u.raw_video.field_rate > 0
 			? (bigtime_t)(1000000 / format.u.raw_video.field_rate) : 33333;
 
-		fOverlay = open(DC8200_OVERLAY_DEVICE, O_RDWR);
+		fOverlay = open(VIDEO_OVERLAY_DEVICE, O_RDWR);
+		if (fOverlay < 0 && errno == ENOENT) {
+			// older JH7110 images publish only the dc8200 name
+			fOverlay = open(VIDEO_OVERLAY_DC8200_DEVICE, O_RDWR);
+		}
 		if (fOverlay < 0) {
 			fprintf(stderr, "VideoWallpaper: no overlay plane (%s)\n",
 				strerror(errno));
 			return B_DEV_NOT_READY;
 		}
-		dc8200_overlay_alloc alloc = {};
+		video_overlay_alloc alloc = {};
 		// RGB32 frames go to the overlay as XRGB as they are: no colour
 		// conversion and, when the strides match, no copy either (the
 		// decoder writes straight into the overlay buffer).
-		alloc.format = fConvertRGB ? DC8200_FMT_XRGB : DC8200_FMT_YUY2;
+		alloc.format = fConvertRGB ? VIDEO_OVERLAY_FMT_XRGB : VIDEO_OVERLAY_FMT_YUY2;
 		alloc.width = (fWidth + 1) & ~1;
 		alloc.height = (fHeight + 1) & ~1;
 		alloc.count = kBufferCount;
-		if (ioctl(fOverlay, DC8200_OVERLAY_ALLOC, &alloc, sizeof(alloc)) != 0
+		if (ioctl(fOverlay, VIDEO_OVERLAY_ALLOC, &alloc, sizeof(alloc)) != 0
 			|| alloc.count < 2) {
 			fprintf(stderr, "VideoWallpaper: overlay ALLOC failed (%s)\n",
 				strerror(errno));
@@ -467,8 +471,8 @@ private:
 	{
 		BScreen screen;
 		BRect frame = screen.Frame();
-		dc8200_overlay_config config = {};
-		config.flags = DC8200_CONFIG_VISIBLE | DC8200_CONFIG_KEYED;
+		video_overlay_config config = {};
+		config.flags = VIDEO_OVERLAY_CONFIG_VISIBLE | VIDEO_OVERLAY_CONFIG_KEYED;
 		config.buffer = buffer;
 		config.src_width = fWidth & ~1;
 		config.src_height = fHeight & ~1;
@@ -480,7 +484,7 @@ private:
 		config.key_high = kKeyRGB;
 		config.background = 0;
 		fScreenFrame = frame;
-		return ioctl(fOverlay, DC8200_OVERLAY_CONFIGURE, &config,
+		return ioctl(fOverlay, VIDEO_OVERLAY_CONFIGURE, &config,
 			sizeof(config)) == 0;
 	}
 
@@ -534,9 +538,9 @@ private:
 
 			if (!configured || BScreen().Frame() != fScreenFrame)
 				configured = _Configure(next);
-			dc8200_overlay_flip flip = {};
+			video_overlay_flip flip = {};
 			flip.buffer = next;
-			ioctl(fOverlay, DC8200_OVERLAY_FLIP, &flip, sizeof(flip));
+			ioctl(fOverlay, VIDEO_OVERLAY_FLIP, &flip, sizeof(flip));
 			next = (next + 1) % fBufferCount;
 		}
 	}

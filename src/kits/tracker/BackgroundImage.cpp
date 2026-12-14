@@ -75,11 +75,13 @@ BackgroundImage::GetBackgroundImage(const BNode* node, bool isDesktop)
 	attr_info info;
 	if (node->GetAttrInfo(kBackgroundImageInfo, &info) != B_OK) {
 		// Beacon: on first run the Desktop has no background yet; give it the
-		// Beacon wallpaper (0.6: Christmas canal with arched bridge xmas-01, chosen
-		// 2026-12-04; falls back to wallpaper 6, the 0.5 default, if the
-		// file is missing), written as a normal setting so the Backgrounds
-		// preferences show it and can change it.
+		// Beacon wallpaper: every release gets a new default. 0.7.1: Christmas
+		// town square with tree and gazebo, xmas-03 (2026-12-11); 0.6/0.7 had
+		// the canal xmas-01. Falls back to xmas-01, then wallpaper 6 (the 0.5
+		// default), if a file is missing. Written as a normal setting so the
+		// Backgrounds preferences show it and can change it.
 		static const char* const kDefaultWallpapers[] = {
+			"artwork/beacon-wallpaper-xmas-03.bmp",
 			"artwork/beacon-wallpaper-xmas-01.bmp",
 			"artwork/beacon-wallpaper-6.bmp",
 		};

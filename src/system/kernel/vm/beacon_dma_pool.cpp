@@ -25,8 +25,9 @@
 
 	Size: setting `size_mib` in the driver settings file
 	`beacon_dma_pool` (~/config/settings/kernel/drivers/beacon_dma_pool);
-	0 disables it. Default: on StarFive JH7110/JH7110S (FDT root
-	compatible) 256 MiB with >= 3.5 GiB RAM, 160 MiB with >= 1.5 GiB,
+	0 disables it. Default: on StarFive JH7110/JH7110S and SpacemiT K1
+	(FDT root compatible, kPoolSocs) 256 MiB with >= 3.5 GiB RAM,
+	160 MiB with >= 1.5 GiB,
 	96 MiB with >= 768 MiB; off on every other machine. Never more than a
 	quarter of the RAM below 4 GiB.
 */
@@ -86,13 +87,27 @@ static uint32 sFailures = 0;
 #ifdef __riscv
 extern void* gFDT;
 
+/*!	Root "compatible" prefixes of the SoCs whose media drivers use the
+	pool: StarFive JH7110/JH7110S (dc8200_overlay, wave511_jh7110,
+	powervr_jh7110) and SpacemiT K1 (saturn_overlay; mainline "spacemit,k1",
+	vendor "spacemit,k1x"/"spacemit,k1-x" on the Milk-V Jupiter, "ky,x1" on
+	the Orange Pi RV2). On the K1 all RAM below 4 GiB is below 2 GiB, which
+	is what the Saturn DPU needs.
+*/
+static const char* const kPoolSocs[] = {
+	"starfive,jh7110",
+	"spacemit,k1",
+	"ky,x1",
+};
+
+
 /*!	True when the FDT root node's "compatible" list has an entry starting
-	with "starfive,jh7110" (jh7110 and jh7110s). The kernel does not link
+	with one of kPoolSocs. The kernel does not link
 	libfdt; this walks the root node's properties only (they come before
 	its first child node by the devicetree spec).
 */
 static bool
-fdt_root_is_jh7110()
+fdt_root_has_pool_soc()
 {
 	const uint8* fdt = (const uint8*)gFDT;
 	if (fdt == NULL)
@@ -136,8 +151,12 @@ fdt_root_is_jh7110()
 				while (i < length) {
 					const char* entry = list + i;
 					size_t entryLength = strnlen(entry, length - i);
-					if (strncmp(entry, "starfive,jh7110", 15) == 0)
-						return true;
+					for (size_t k = 0; k < sizeof(kPoolSocs) / sizeof(kPoolSocs[0]);
+							k++) {
+						if (strncmp(entry, kPoolSocs[k],
+								strlen(kPoolSocs[k])) == 0)
+							return true;
+					}
 					i += entryLength + 1;
 				}
 				return false;
@@ -157,7 +176,7 @@ static size_t
 default_size_mib(phys_size_t totalMemory)
 {
 #ifdef __riscv
-	if (!fdt_root_is_jh7110())
+	if (!fdt_root_has_pool_soc())
 		return 0;
 	const phys_size_t MiB = 1024 * 1024;
 	if (totalMemory >= 3584 * MiB)

@@ -15,6 +15,18 @@
 #define POWERVR_TRACE(x...)	dprintf("powervr_jh7110: " x)
 
 
+/*!	Beacon K1 M7: the SoC the GPU sits in. The driver keeps its name and
+	device (/dev/gpu/powervr_jh7110, what Mesa's Haiku winsys opens) on
+	every SoC; only the platform glue differs. The K1 path is built only
+	where the kernel has the K1 DMA helpers (arch_memory_attr.h), see
+	PowerVRDeviceK1.cpp.
+*/
+enum powervr_soc {
+	POWERVR_SOC_JH7110 = 0,		// BXE-4-32, 36.50.54.182 (JH7110, JH7110S)
+	POWERVR_SOC_K1				// BXE-2-32, 36.29.52.182 (SpacemiT K1)
+};
+
+
 /*!	Pages of one physically contiguous area below 4 GB, for everything the
 	firmware or the GPU reads before any client mapping exists: the firmware
 	image, the MIPS page table, the firmware interface objects, the client
@@ -91,7 +103,8 @@ typedef void (*powervr_event_hook)(void* cookie, uint32 type,
 */
 class PowerVRDevice {
 public:
-								PowerVRDevice();
+								PowerVRDevice(powervr_soc soc
+									= POWERVR_SOC_JH7110);
 								~PowerVRDevice();
 
 			status_t			Start();
@@ -143,6 +156,18 @@ public:
 			// write back and invalidate the L2 cache lines of a range
 			void				Sync(phys_addr_t physical, size_t size);
 
+			// Beacon K1 M7
+			powervr_soc			Soc() const { return fSoc; }
+			uint64				BusAddress(phys_addr_t physical) const
+									{ return fSoc == POWERVR_SOC_K1
+										? K1BusAddress(physical)
+										: physical; }
+	static	uint64				K1BusAddress(phys_addr_t physical);
+	static	bool				K1Supported();
+	static	bool				K1Enabled();
+	static	bool				K1UncachedMapping(area_id area,
+									phys_addr_t physicalBase);
+
 			// waits until the next firmware interrupt or the timeout
 			status_t			WaitForEvent(bigtime_t timeout);
 			// for a waiter that checks its condition after adding itself,
@@ -183,13 +208,24 @@ private:
 									{ return *(volatile uint32*)
 										(fRegisters + offset); }
 			uint64				_Read64(uint32 offset) const
-									{ return *(volatile uint64*)
+									{ if (fSoc == POWERVR_SOC_K1) {
+										// Beacon K1: aligned 32-bit MMIO
+										uint64 low = _Read32(offset);
+										return low | (uint64)_Read32(
+											offset + 4) << 32; }
+									  return *(volatile uint64*)
 										(fRegisters + offset); }
 			void				_Write32(uint32 offset, uint32 value)
 									{ *(volatile uint32*)(fRegisters + offset)
 										= value; }
 			void				_Write64(uint32 offset, uint64 value)
-									{ *(volatile uint64*)(fRegisters + offset)
+									{ if (fSoc == POWERVR_SOC_K1) {
+										// Beacon K1: low word first
+										_Write32(offset, (uint32)value);
+										_Write32(offset + 4,
+											(uint32)(value >> 32));
+										return; }
+									  *(volatile uint64*)(fRegisters + offset)
 										= value; }
 
 			status_t			_MapRegisters();
@@ -208,6 +244,15 @@ private:
 	static	status_t			_EventWorker(void* data);
 
 			status_t			_MeasureCoreClock();
+
+			// Beacon K1 M7 (PowerVRDeviceK1.cpp)
+			status_t			_K1MapRegisters();
+			void				_K1UnmapRegisters();
+			status_t			_K1PowerUp();
+			void				_K1PowerDown();
+			void				_K1Sync(phys_addr_t physical, size_t size);
+			status_t			_K1SetCoreClock(uint64 limit);
+			uint64				_K1CoreClock();
 			uint64				_PLL2Rate();
 			void				_SetCoreClock();
 			uint32				_CoreDivider(uint64 limit, uint64 pll2);
@@ -227,6 +272,10 @@ private:
 			volatile uint32*	fPMU;
 			volatile uint32*	fClocks;
 			volatile uint64*	fFlush64;
+			powervr_soc			fSoc;
+			area_id				fK1Areas[3];
+			volatile uint32*	fK1Apmu;
+			volatile uint32*	fK1Mpmu;
 
 			uint8*				fImage;
 			size_t				fImageSize;

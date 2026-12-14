@@ -14,6 +14,13 @@
 
 #include "efi_platform.h"
 
+#ifdef __riscv
+#	include <arch/riscv64/beacon_k1_diag.h>
+//! Beacon M9: load option "beacon_trace" (U-Boot: setenv bootargs
+//! beacon_trace before bootefi); see beacon_k1_diag.h.
+bool gBeaconK1Trace = false;
+#endif
+
 
 static const char sBootMenu[] = "boot_menu";
 static const char sBootDebugOutput[] = "boot_debug_output";
@@ -86,6 +93,10 @@ get_loader_boot_options(void)
 
 		if (match_option_name(option, sBootDebugOutput))
 			boot_options |= BOOT_OPTION_DEBUG_OUTPUT;
+#ifdef __riscv
+		if (match_option_name(option, "beacon_trace"))
+			gBeaconK1Trace = true;
+#endif
 
 		option = next_option(options, option.end - options, length);
 	}

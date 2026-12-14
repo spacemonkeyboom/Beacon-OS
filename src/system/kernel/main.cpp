@@ -50,6 +50,7 @@
 #include <posix/xsi_semaphore.h>
 #include <real_time_clock.h>
 #include <sem.h>
+#include <safemode.h>
 #include <smp.h>
 #include <stack_protector.h>
 #include <system_profiler.h>
@@ -70,6 +71,48 @@
 #	define TRACE(x...) dprintf("INIT: " x)
 #else
 #	define TRACE(x...) ;
+#endif
+
+// Beacon: plain-ASCII progress lines for SpacemiT K1 bring-up boards only
+// (arch_args.socId set by the boot loader), so a garbled or short serial log
+// still shows how far the kernel got. Other boards print nothing new.
+#if defined(__riscv)
+#	include <arch/riscv64/beacon_k1_diag.h>
+#endif
+#if defined(__riscv)
+#	define K1_TRACE(msg) \
+		do { \
+			if (BEACON_K1_TRACE_ON() \
+				&& sKernelArgs.arch_args.socId == kRiscvSocK1) \
+				dprintf("K1: " msg "\n"); \
+		} while (false)
+#else
+#	define K1_TRACE(msg) do {} while (false)
+#endif
+
+
+#if defined(__riscv)
+#	include <arch/riscv64/beacon_k1_diag.h>
+#	include <arch/riscv64/beacon_k1_timer.h>
+#endif
+
+#if defined(__riscv) && BEACON_K1_DIAG_HEARTBEAT
+// Beacon M1e diagnostic: on the K1, a high-priority kernel thread prints a
+// heartbeat every 50 ms for the first 30 s. When the board freezes, the last
+// heartbeat (time, CPU) and whether heartbeats outlive the last other line
+// tell a whole-system stop from one stuck thread.
+static status_t
+k1_heartbeat_thread(void*)
+{
+	bigtime_t end = system_time() + 30000000;
+	while (system_time() < end) {
+		dprintf("K1: hb %" B_PRId64 " cpu %" B_PRId32 "\n",
+			system_time() / 1000, smp_get_current_cpu());
+		snooze(50000);
+	}
+	dprintf("K1: hb stopped after 30 s (system alive)\n");
+	return B_OK;
+}
 #endif
 
 
@@ -141,6 +184,14 @@ _start(kernel_args *bootKernelArgs, int currentCPU)
 		debug_init(&sKernelArgs);
 		set_dprintf_enabled(true);
 		dprintf("Welcome to kernel debugger output!\n");
+#if defined(__riscv)
+		// Beacon M9: run-time trace switch (loader load option beacon_trace)
+		gBeaconK1Trace = get_safemode_boolean_early(&sKernelArgs,
+			"beacon_trace", false);
+		if (gBeaconK1Trace)
+			dprintf("Beacon: beacon_trace on (bring-up trace lines)\n");
+#endif
+		K1_TRACE("kernel entry (debug output up)");
 		dprintf("Haiku revision: %s, debug level: %d\n", get_haiku_revision(),
 			KDEBUG_LEVEL);
 
@@ -152,7 +203,9 @@ _start(kernel_args *bootKernelArgs, int currentCPU)
 		interrupts_init(&sKernelArgs);
 
 		TRACE("init VM\n");
+		K1_TRACE("vm init");
 		vm_init(&sKernelArgs);
+		K1_TRACE("vm init done");
 			// Before vm_init_post_sem() is called, we have to make sure that
 			// the boot loader allocated region is not used anymore
 		boot_item_init();
@@ -172,6 +225,7 @@ _start(kernel_args *bootKernelArgs, int currentCPU)
 		TRACE("init ELF loader\n");
 		elf_init(&sKernelArgs);
 		TRACE("init modules\n");
+		K1_TRACE("modules init");
 		module_init(&sKernelArgs);
 		TRACE("init semaphores\n");
 		haiku_sem_init(&sKernelArgs);
@@ -188,9 +242,11 @@ _start(kernel_args *bootKernelArgs, int currentCPU)
 		system_info_init(&sKernelArgs);
 
 		TRACE("init SMP\n");
+		K1_TRACE("smp init");
 		smp_init(&sKernelArgs);
 		cpu_build_topology_tree();
 		TRACE("init timer\n");
+		K1_TRACE("timer init");
 		timer_init(&sKernelArgs);
 		TRACE("init real time clock\n");
 		rtc_init(&sKernelArgs);
@@ -208,6 +264,7 @@ _start(kernel_args *bootKernelArgs, int currentCPU)
 		TRACE("init scheduler\n");
 		scheduler_init();
 		TRACE("init threads\n");
+		K1_TRACE("threads init");
 		thread_init(&sKernelArgs);
 		TRACE("init kernel daemons\n");
 		kernel_daemon_init();
@@ -223,6 +280,7 @@ _start(kernel_args *bootKernelArgs, int currentCPU)
 		TRACE("init DPC\n");
 		dpc_init();
 		TRACE("init VFS\n");
+		K1_TRACE("vfs init");
 		vfs_init(&sKernelArgs);
 #if ENABLE_SWAP_SUPPORT
 		TRACE("init swap support\n");
@@ -240,11 +298,29 @@ _start(kernel_args *bootKernelArgs, int currentCPU)
 			B_NORMAL_PRIORITY, NULL);
 		resume_thread(thread);
 
+#if defined(__riscv)
+		// Beacon: K1 only (no-op elsewhere): check that the chosen timer
+		// path really traps before the scheduler depends on it.
+		beacon_k1_timer_delivery_test();
+#endif
+
+#if defined(__riscv) && BEACON_K1_DIAG_HEARTBEAT
+		if (sKernelArgs.arch_args.socId == kRiscvSocK1) {
+			thread_id heartbeat = spawn_kernel_thread(k1_heartbeat_thread,
+				"K1 heartbeat", B_URGENT_DISPLAY_PRIORITY, NULL);
+			if (heartbeat >= 0)
+				resume_thread(heartbeat);
+			dprintf("K1: heartbeat thread %" B_PRId32 " (50 ms, 30 s), %"
+				B_PRIu32 " cpu(s)\n", heartbeat, sKernelArgs.num_cpus);
+		}
+#endif
+
 		// We're ready to start the scheduler and enable interrupts on all CPUs.
 		scheduler_enable_scheduling();
 
 		// bring up the AP cpus in a lock step fashion
 		TRACE("waking up AP cpus\n");
+		K1_TRACE("waking other harts");
 		sCpuRendezvous = sCpuRendezvous2 = 0;
 		smp_wake_up_non_boot_cpus();
 		smp_cpu_rendezvous(&sCpuRendezvous); // wait until they're booted
@@ -287,6 +363,16 @@ _start(kernel_args *bootKernelArgs, int currentCPU)
 	enable_interrupts();
 #endif
 
+#if defined(__riscv) && BEACON_K1_DIAG_HEARTBEAT
+	if (sKernelArgs.arch_args.socId == kRiscvSocK1) {
+		// Interrupts off: no mutex in dprintf from an idle thread.
+		cpu_status state = disable_interrupts();
+		dprintf("K1: cpu %" B_PRId32 " entered the scheduler, idle loop\n",
+			currentCPU);
+		restore_interrupts(state);
+	}
+#endif
+
 	for (;;)
 		cpu_idle();
 
@@ -298,6 +384,7 @@ static int32
 main2(void* /*unused*/)
 {
 	TRACE("start of main2: initializing devices\n");
+	K1_TRACE("main2 running (scheduler up)");
 
 #if SYSTEM_PROFILER
 	start_system_profiler(SYSTEM_PROFILE_SIZE, SYSTEM_PROFILE_STACK_DEPTH,
@@ -326,6 +413,7 @@ main2(void* /*unused*/)
 	scheduler_loadavg_init();
 
 	TRACE("Init modules\n");
+	K1_TRACE("stage 1: modules");
 	boot_splash_set_stage(BOOT_SPLASH_STAGE_1_INIT_MODULES);
 	module_init_post_threads();
 
@@ -339,10 +427,12 @@ main2(void* /*unused*/)
 
 	/* bootstrap all the filesystems */
 	TRACE("Bootstrap file systems\n");
+	K1_TRACE("stage 2: bootstrap file systems");
 	boot_splash_set_stage(BOOT_SPLASH_STAGE_2_BOOTSTRAP_FS);
 	vfs_bootstrap_file_systems();
 
 	TRACE("Init Device Manager\n");
+	K1_TRACE("stage 3: device manager");
 	boot_splash_set_stage(BOOT_SPLASH_STAGE_3_INIT_DEVICES);
 	device_manager_init(&sKernelArgs);
 
@@ -352,8 +442,10 @@ main2(void* /*unused*/)
 	interrupts_init_post_device_manager(&sKernelArgs);
 
 	TRACE("Mount boot file system\n");
+	K1_TRACE("stage 4: mounting the boot volume");
 	boot_splash_set_stage(BOOT_SPLASH_STAGE_4_MOUNT_BOOT_FS);
 	vfs_mount_boot_file_system(&sKernelArgs);
+	K1_TRACE("boot volume mounted");
 
 #if ENABLE_SWAP_SUPPORT
 	TRACE("swap_init_post_modules\n");
@@ -361,6 +453,7 @@ main2(void* /*unused*/)
 #endif
 
 	// CPU specific modules may now be available
+	K1_TRACE("stage 5: cpu modules");
 	boot_splash_set_stage(BOOT_SPLASH_STAGE_5_INIT_CPU_MODULES);
 	cpu_init_post_modules(&sKernelArgs);
 
@@ -374,6 +467,7 @@ main2(void* /*unused*/)
 	TRACE("device_manager_init_post_modules\n");
 	device_manager_init_post_modules(&sKernelArgs);
 
+	K1_TRACE("stage 7: starting launch_daemon");
 	boot_splash_set_stage(BOOT_SPLASH_STAGE_7_RUN_BOOT_SCRIPT);
 	boot_splash_uninit();
 		// NOTE: We could introduce a syscall to draw more icons indicating

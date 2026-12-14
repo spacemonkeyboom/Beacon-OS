@@ -34,7 +34,9 @@ SYSTEM_BIN = [ FFilterByBuildFeatures
 	audio_output@riscv64	# Beacon: switch audio output (JH7110 jack / HDMI)
 	hmulti_tone@riscv64	# Beacon: hmulti test tone (JH7110 audio)
 	wave511_h264_test@riscv64	# Beacon: Wave511 H.264 decode proof
+	linlon_test@riscv64	# Beacon: K1 Linlon VPU test (agent VPU)
 	dc8200_overlay_test@riscv64	# Beacon: DC8200 overlay-plane test
+	video_overlay_test@riscv64	# Beacon: generic video layer test (agent DISPLAY)
 	screenshot
 	getarch
 	groupadd
@@ -385,6 +387,16 @@ SYSTEM_ADD_ONS_DRIVERS_NET += [ FFilterByBuildFeatures
 SYSTEM_ADD_ONS_DRIVERS_NET += [ FFilterByBuildFeatures
 	riscv64 @{
 		aic8800
+	}@ # riscv64
+] ;
+
+# Beacon: Milk-V Jupiter onboard Wi-Fi (Realtek RTL8852BS, SDIO), rtw89.
+# Firmware: rtw89_firmware package (build/jam/packages/Rtw89Firmware) or
+# /boot/system/non-packaged/data/firmware/rtw89/. Only matches SDIO
+# 0x024c:0xb852, so other boards are unaffected.
+SYSTEM_ADD_ONS_DRIVERS_NET += [ FFilterByBuildFeatures
+	riscv64 @{
+		rtw89
 	}@ # riscv64
 ] ;
 

@@ -62,3 +62,19 @@ Repo: https://github.com/u-boot/u-boot
 
 ### Haiku: hrev60441 (branch `beacon` base)
 | src/add-ons/kernel/busses/pci/designware/{DWPCIController.cpp,DWPCIController.h,MsiInterruptCtrlDW.cpp,kernel_interface.cpp} | MIT, Copyright 2022 Haiku, Inc. | Module structure, FDT ranges parser, MSIInterface pattern |
+
+### Milk-V Mars SDK U-Boot: milkv-mars/mars-buildroot-sdk (branch dev, 2026-12-14)
+Repo: https://github.com/milkv-mars/mars-buildroot-sdk. Local copy:
+`~/beacon/refs/milkv-mars-uboot-2026-12-14/` (with SHA256SUMS).
+
+| Path | SPDX | Used for |
+|------|------|----------|
+| u-boot/arch/riscv/dts/starfive_visionfive2.dts, jh7110.dtsi; commit f4abec3934dad8c6d92ece704fa5e18031045156 ("dts: starfive: Enable pcie0 and set cdns3 mode to device", 2023-08-10) | GPL-2.0 OR MIT | Shows that U-Boot builds before 2023-08-10 (the Mars factory build is from Jul 22 2023) have pcie0 disabled. Reference only, no code taken |
+
+### RenkuOS: RenkuOS/Source (commit 746c76fe8003a57789ecf0cac32899f7221c5efb, 2026-12-14)
+Repo: https://github.com/RenkuOS/Source, MIT, Copyright 2026 The RenkuOS Authors.
+
+| Path | SPDX | Used for |
+|------|------|----------|
+| src/add-ons/kernel/busses/pci/plda/PldaPCIController.cpp | MIT | The finding that the Mars factory U-Boot leaves PCIe 0 (the VL805) off and that the port must be cold-started from the OS; their cold-start timing (300 ms after PERST# release). Idea only; no code copied. Thanks to the RenkuOS authors |
+

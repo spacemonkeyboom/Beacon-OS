@@ -185,6 +185,85 @@ PldaMsiController::Dispatch(uint32 status)
 }
 
 
+//#pragma mark - board identification
+
+
+/*!	Beacon: true on a Milk-V Mars (not the Mars CM): root compatible
+	"milkv,mars" (mainline DT) or a model "Milk-V Mars..." (factory
+	U-Boot 2021.10 DT, whose root compatible is only "starfive,jh7110").
+*/
+static bool
+RootIsMilkvMars(device_node* node)
+{
+	// Walk up to the topmost "fdt" bus node (the DT root).
+	device_node* root = NULL;
+	device_node* current = gDeviceManager->get_parent_node(node);
+	while (current != NULL) {
+		const char* bus;
+		if (gDeviceManager->get_attr_string(current, B_DEVICE_BUS, &bus,
+				false) != B_OK || strcmp(bus, "fdt") != 0) {
+			break;
+		}
+		if (root != NULL)
+			gDeviceManager->put_node(root);
+		root = current;
+		current = gDeviceManager->get_parent_node(current);
+	}
+	if (current != NULL)
+		gDeviceManager->put_node(current);
+	if (root == NULL)
+		return false;
+
+	bool mars = false;
+	fdt_device_module_info* module;
+	fdt_device* device;
+	if (gDeviceManager->get_driver(root, (driver_module_info**)&module,
+			(void**)&device) == B_OK) {
+		int length = 0;
+		const char* list = (const char*)module->get_prop(device, "compatible",
+			&length);
+		for (const char* it = list; list != NULL && it < list + length;
+				it += strlen(it) + 1) {
+			if (strcmp(it, "milkv,mars") == 0)
+				mars = true;
+		}
+		const char* model = (const char*)module->get_prop(device, "model",
+			&length);
+		// "Milk-V Mars" and any revision suffix, but not "Milk-V Mars CM".
+		if (model != NULL && length > 11 && strnlen(model, length) < (size_t)length
+			&& strncmp(model, "Milk-V Mars", 11) == 0
+			&& strstr(model, "CM") == NULL) {
+			mars = true;
+		}
+	}
+	gDeviceManager->put_node(root);
+	return mars;
+}
+
+
+/*!	Beacon: the Milk-V Mars factory U-Boot 2021.10 (built Jul 22 2023) has
+	pcie@2B000000 "disabled" in its DT (StarFive VF2_v3.0.4 base; enabled
+	upstream only by "dts: starfive: Enable pcie0 and set cdns3 mode to
+	device", 2023-08-10). But the Mars's VIA VL805 (all four USB-A ports)
+	sits behind PCIe 0, as on the VisionFive 2, and the mainline Mars DT
+	enables it. So on a Mars, PCIe 0 is brought up even when disabled.
+*/
+static bool
+IsMarsPcie0(device_node* parent, fdt_device_module_info* fdtModule,
+	fdt_device* fdtDev)
+{
+	bool isPcie0 = false;
+	for (int i = 0; i < 2 && !isPcie0; i++) {
+		uint64 base = 0, size = 0;
+		if (fdtModule->get_reg(fdtDev, i, &base, &size)
+			&& base == kJh7110Pcie0ApbBase) {
+			isPcie0 = true;
+		}
+	}
+	return isPcie0 && RootIsMilkvMars(parent);
+}
+
+
 //#pragma mark - driver
 
 
@@ -219,6 +298,12 @@ StarFivePCIeController::SupportsDevice(device_node* parent)
 			&propLen);
 		if (okay != NULL && strcmp(okay, "okay") != 0
 			&& strcmp(okay, "ok") != 0) {
+			if (IsMarsPcie0(parent, fdtModule, fdtDev)) {
+				INFO("Milk-V Mars: pcie@2b000000 is \"%s\" in the firmware "
+					"DT but carries the VL805 (USB-A ports); enabling it\n",
+					okay);
+				return 1.0f;
+			}
 			return 0.0f;
 		}
 	}
@@ -616,6 +701,39 @@ StarFivePCIeController::SetPerst(bool asserted)
 }
 
 
+/*!	Beacon (Milk-V Mars only): log the PCIe sideband pins of both ports, so
+	a serial log shows what the firmware left on them and what PERST# does.
+	PCIe0: PERST# 26, CLKREQ# 27, WAKE# 32; PCIe1: PERST# 28, CLKREQ# 29,
+	WAKE# 21 (jh7110-common.dtsi, factory DT pinctrl states).
+*/
+void
+StarFivePCIeController::DumpMarsPins(const char* when)
+{
+	if (!fMilkvMars || fGpioBase == 0)
+		return;
+
+	static const struct { int pin; const char* name; } kPins[] = {
+		{ 26, "pcie0 PERST#" }, { 27, "pcie0 CLKREQ#" }, { 32, "pcie0 WAKE#" },
+		{ 28, "pcie1 PERST#" }, { 29, "pcie1 CLKREQ#" }, { 21, "pcie1 WAKE#" },
+	};
+	for (size_t i = 0; i < B_COUNT_OF(kPins); i++) {
+		int pin = kPins[i].pin;
+		uint32 shift = 8 * (pin % 4);
+		uint32 doen = (ReadReg(fGpioBase + kSysGpioDoen + 4 * (pin / 4))
+			>> shift) & kSysGpioDoenMask;
+		uint32 dout = (ReadReg(fGpioBase + kSysGpioDout + 4 * (pin / 4))
+			>> shift) & kSysGpioDoutMask;
+		uint32 in = (ReadReg(fGpioBase + kSysGpioIn + 4 * (pin / 32))
+			>> (pin % 32)) & 1;
+		uint32 pad = ReadReg(fGpioBase + kSysGpioPadcfg + 4 * pin);
+		INFO("Mars pins (%s): GPIO%d %s: DOEN %" B_PRIu32 "%s, DOUT %"
+			B_PRIu32 ", input %" B_PRIu32 ", PADCFG %#" B_PRIx32 "\n", when,
+			pin, kPins[i].name, doen, doen == 0 ? " (output)"
+				: doen == 1 ? " (input)" : " (peripheral OE)", dout, in, pad);
+	}
+}
+
+
 void
 StarFivePCIeController::InitPhy()
 {
@@ -624,6 +742,12 @@ StarFivePCIeController::InitPhy()
 	// sys syscon USB_PDRSTN_SPLIT part, which belongs to the USB 2.0 PHY).
 	if (fPort == 0) {
 		uint32 mode = SysconRead(kStgPhy0ModeOffset);
+		if (fMilkvMars) {
+			INFO("Mars: PHY0 mode word %#" B_PRIx32 " (bits 21:20 = %" B_PRIu32
+				", 0 = PCIe), USB word %#" B_PRIx32 "\n", mode,
+				(mode & kStgPciePhyModeMask) >> 20,
+				SysconRead(kStgPhy0UsbOffset));
+		}
 		if ((mode & kStgPciePhyModeMask) != 0) {
 			INFO("PHY0 was in USB 3.0 mode (%#" B_PRIx32 "), switching to "
 				"PCIe\n", mode);
@@ -834,11 +958,18 @@ StarFivePCIeController::LinkUp()
 void
 StarFivePCIeController::WaitForLink()
 {
-	// starfive_pcie_host_wait_for_link(): 10 tries, ~100 ms apart
-	for (int i = 0; i < 10; i++) {
+	// starfive_pcie_host_wait_for_link(): 10 tries, ~100 ms apart.
+	// Beacon: 20 on the Milk-V Mars, whose PCIe 0 always starts cold.
+	int tries = fMilkvMars ? 20 : 10;
+	for (int i = 0; i < tries; i++) {
 		if (LinkUp()) {
 			fLinkUp = true;
-			INFO("port %" B_PRId32 " link up\n", fPort);
+			if (fMilkvMars) {
+				INFO("port %" B_PRId32 " link up after %d polls (LNKSTA %#"
+					B_PRIx32 ")\n", fPort, i,
+					SysconRead(fStgPcieBase + kStgLnkStaOffset));
+			} else
+				INFO("port %" B_PRId32 " link up\n", fPort);
 			return;
 		}
 		snooze(100000);
@@ -907,7 +1038,11 @@ StarFivePCIeController::InitInterrupts()
 
 	bool msiOk = PldaMsiController::Get()->Init() == B_OK;
 
-	CHECK_RET(install_io_interrupt_handler(fIrq, InterruptReceived, this, 0));
+	status = install_io_interrupt_handler(fIrq, InterruptReceived, this, 0);
+	// Beacon MARS-IRQ: decisive log of the bridge interrupt set-up.
+	INFO("port %" B_PRId32 ": PLIC %" B_PRIu64 " handler install: %s\n",
+		fPort, fIrq, strerror(status));
+	CHECK_RET(status);
 
 	uint32 mask = kPldaIntErrorMask;
 	if (fIntxBase >= 0)
@@ -915,6 +1050,10 @@ StarFivePCIeController::InitInterrupts()
 	if (msiOk)
 		mask |= kPldaIntMsi;
 	ApbWrite(kPldaImaskLocal, mask);
+	INFO("port %" B_PRId32 ": IMASK_LOCAL %#" B_PRIx32 " (MSI %s), "
+		"IMSI_ADDR register %#" B_PRIx32 " (MSI address used %#x)\n", fPort,
+		ApbRead(kPldaImaskLocal), msiOk ? "on" : "off",
+		ApbRead(kPldaImsiAddr), kPldaImsiAddr);
 	return B_OK;
 }
 
@@ -925,10 +1064,25 @@ StarFivePCIeController::InitDriverInt(device_node* node)
 	fNode = node;
 	INFO("init\n");
 
+	{
+		DeviceNodePutter<&gDeviceManager> fdtNode(
+			gDeviceManager->get_parent_node(node));
+		fMilkvMars = RootIsMilkvMars(fdtNode.Get());
+	}
+
 	CHECK_RET(ReadResourceInfo());
 
-	if (LinkUp())
+	bool firmwareLink = LinkUp();
+	if (firmwareLink)
 		INFO("link already up from firmware; re-initialising\n");
+	if (fMilkvMars) {
+		INFO("Milk-V Mars: port %" B_PRId32 " %s (PERST# GPIO %" B_PRId32
+			", firmware link %s)%s\n", fPort,
+			fPort == 0 ? "= VL805 USB 3 controller (USB-A ports)"
+				: "(no VL805 here; link down is normal when empty)", fPerstPin,
+			firmwareLink ? "up" : "down", ", PERST# 300 ms as U-Boot");
+		DumpMarsPins("firmware");
+	}
 
 	// Linux requests PERST# as GPIOD_OUT_HIGH (asserted) in parse_dt.
 	SetPerst(true);
@@ -943,10 +1097,18 @@ StarFivePCIeController::InitDriverInt(device_node* node)
 
 	InitBridge();
 
-	// T_PVPERL: PERST# asserted >= 100 ms, then 100 ms before config cycles
-	snooze(100000);
+	// T_PVPERL: PERST# asserted >= 100 ms, then 100 ms before config cycles.
+	// Beacon: on the Milk-V Mars, 300 ms each, as U-Boot's
+	// starfive_pcie_init_port() (300 ms PERST#) and RenkuOS's cold start
+	// (300 ms after release) do: no firmware ever enabled this port.
+	bigtime_t perstDelay = fMilkvMars ? 300000 : 100000;
+	if (fMilkvMars)
+		DumpMarsPins("PERST# asserted");
+	snooze(perstDelay);
 	SetPerst(false);
-	snooze(100000);
+	snooze(perstDelay);
+	if (fMilkvMars)
+		DumpMarsPins("PERST# released");
 	WaitForLink();
 
 	SetupWindows();
@@ -987,6 +1149,34 @@ StarFivePCIeController::InitDriverInt(device_node* node)
 					"\n", base, limit);
 				break;
 			}
+		}
+
+		// Beacon MARS-IRQ: the root port's Memory Space and Bus Master
+		// enables. U-Boot's PCI auto-config sets both on every bridge it
+		// enumerates (VisionFive 2, VF2 Lite, Orange Pi RV: PCIe 0 is
+		// enabled in their firmware DT), and Haiku's PCI bus manager never
+		// sets Memory Space on a bridge on this architecture. On the Milk-V
+		// Mars no firmware touched PCIe 0, so the command register stayed 0
+		// (Haiku later sets only Bus Master, when xhci enables bus
+		// mastering): DMA worked, but the VL805's MSI writes to the bridge
+		// doorbell (IMSI_ADDR 0x190 behind BAR0 at PCI address 0) were never
+		// latched, so no xhci interrupt ever arrived. RenkuOS
+		// (PldaPCIController::ConfigureJH7110Bridge) and Linux (bridge
+		// windows enabled by pci_enable_device) set both bits too. On boards
+		// where firmware already did it, this is a no-op.
+		vuint32* commandStatus = (vuint32*)(fCfgBase + PCI_command);
+		uint32 before = *commandStatus;
+		uint32 wanted = PCI_command_memory | PCI_command_master;
+		if ((before & wanted) != wanted) {
+			// Upper half (status) written as 0: its error bits are RW1C.
+			*commandStatus = (before & 0xffff) | wanted;
+			INFO("root port command %#06" B_PRIx32 " -> %#06" B_PRIx32
+				" (memory space + bus master; status %#06" B_PRIx32 ")\n",
+				before & 0xffff, *commandStatus & 0xffff, before >> 16);
+		} else {
+			INFO("root port command %#06" B_PRIx32 " (memory space + bus "
+				"master already on; status %#06" B_PRIx32 ")\n",
+				before & 0xffff, before >> 16);
 		}
 	}
 
@@ -1225,7 +1415,22 @@ StarFivePCIeController::InterruptReceivedInt()
 	SpinLocker locker(fIrqLock);
 	int32 result = B_UNHANDLED_INTERRUPT;
 
-	uint32 status = ApbRead(kPldaIstatusLocal) & ApbRead(kPldaImaskLocal);
+	uint32 rawStatus = ApbRead(kPldaIstatusLocal);
+	uint32 status = rawStatus & ApbRead(kPldaImaskLocal);
+
+	// Beacon MARS-IRQ: prove the PLIC source fires at all. First 8 calls
+	// per port, then at 100, 1000, 10000, ... calls.
+	uint32 count = ++fIrqCount;
+	if ((status & kPldaIntMsi) != 0)
+		fMsiCount++;
+	if (count <= 8 || count == 100 || count == 1000 || count == 10000
+		|| count == 100000 || count == 1000000) {
+		INFO("port %" B_PRId32 " PLIC %" B_PRIu64 " interrupt #%" B_PRIu32
+			": ISTATUS_LOCAL %#" B_PRIx32 ", ISTATUS_MSI %#" B_PRIx32
+			" (MSI summaries so far %" B_PRIu32 ")\n", fPort, fIrq, count,
+			rawStatus, ApbRead(kPldaIstatusMsi), fMsiCount);
+	}
+
 	if (status == 0)
 		return result;
 

@@ -18,6 +18,7 @@ for platform in [ MultiBootSubDirSetup efi ] {
 			relocation_func.cpp
 			arch_dtb.cpp
 			arch_jh7110_cpufreq.cpp
+			arch_k1_cpufreq.cpp
 			arch_mmu.cpp
 			arch_smp.cpp
 			arch_start.cpp

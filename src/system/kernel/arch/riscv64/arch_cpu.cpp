@@ -13,6 +13,7 @@
 #include <elf.h>
 #include <Htif.h>
 #include <platform/sbi/sbi_syscalls.h>
+#include <arch/riscv64/beacon_k1_timer.h>
 
 #include <algorithm>
 
@@ -24,6 +25,9 @@ extern uint32 gPlatform;
 // Beacon: arch_jh7110_restart.cpp
 void arch_jh7110_restart_init(kernel_args* args);
 void arch_jh7110_restart_prepare(bool reboot);
+// Beacon: arch_k1_restart.cpp (SpacemiT K1 + P1 PMIC)
+void arch_k1_restart_init(kernel_args* args);
+void arch_k1_restart_prepare(bool reboot);
 
 
 status_t
@@ -42,8 +46,17 @@ arch_cpu_init_percpu(kernel_args *args, int curr_cpu)
 	sstatus.ie = 0;
 	sstatus.fs = extStatusInitial; // enable FPU
 	sstatus.xs = extStatusOff;
+	// Beacon: vector unit off. Firmware may hand over with sstatus.VS on
+	// (SpacemiT K1 vendor OpenSBI sets mstatus.VS, "Enable Vector context"),
+	// and new threads copy sstatus, so every thread would run with V enabled
+	// while the kernel never saves V registers. With VS = Off any vector
+	// instruction traps cleanly instead. Also the GhostWrite mitigation for
+	// T-Head C906/C910. No-op on cores without V (JH7110 U74: VS reads 0).
+	sstatus.vs = extStatusOff;
 	SetSstatus(sstatus.val);
 	SetBitsSie((1 << sTimerInt) | (1 << sSoftInt) | (1 << sExternInt));
+	// Beacon: K1 per-hart timer path check (no-op elsewhere).
+	beacon_k1_timer_init_percpu(curr_cpu);
 
 	SetScounteren((1U << riscvCounterCycle)
 			| (1U << riscvCounterTime)
@@ -88,6 +101,8 @@ arch_cpu_init_post_vm(kernel_args *args)
 
 	// Beacon: map I2C5/SYSCRG for the JH7110 PMIC restart path
 	arch_jh7110_restart_init(args);
+	// Beacon: map TWSI8/APBC/MPMU/WDT for the K1 restart path (K1 only)
+	arch_k1_restart_init(args);
 
 	return B_OK;
 }
@@ -173,6 +188,8 @@ arch_cpu_shutdown(bool reboot)
 		// Beacon: JH7110 + AXP15060: clean I2C5 and do the PMIC write
 		// ourselves; returns only if the board is still running.
 		arch_jh7110_restart_prepare(reboot);
+		// Beacon: K1 + P1 PMIC (the RV2 vendor OpenSBI has no SRST device).
+		arch_k1_restart_prepare(reboot);
 		sbi_system_reset(
 			reboot ? SBI_RESET_TYPE_COLD_REBOOT : SBI_RESET_TYPE_SHUTDOWN,
 			SBI_RESET_REASON_NONE);

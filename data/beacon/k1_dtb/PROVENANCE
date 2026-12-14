@@ -1,0 +1,38 @@
+k1-x_milkv-jupiter.dtb  Milk-V Jupiter device tree (SpacemiT K1), for the
+Milk-V/SpacemiT vendor U-Boot when it cannot identify the board.
+
+Source:  https://github.com/milkv-jupiter/uboot-2022.10
+         commit 29c150fab9473bc44f35bddce131f3b303e20bea (2024-09-07)
+         arch/riscv/dts/k1-x_milkv-jupiter.dts (+ k1-x.dtsi, k1-x_pinctrl.dtsi,
+         k1-x_spm8821.dtsi, include/dt-bindings), unmodified; the U-Boot-only
+         /binman node is removed after compiling (fdtput -r).
+         This is the U-Boot tree, the same family as the k1-x_evb control DT
+         Beacon already boots with (same /soc nodes; usb3@0 okay, + usb3hub).
+         The Linux 6.1 tree (milkv-jupiter/linux-6.1) did NOT boot Beacon
+         (different node names/compatibles; loader went silent).
+License: GPL-2.0 OR MIT (SPDX headers); Beacon uses it under MIT.
+Built:   cpp -nostdinc -undef -D__DTS__ -DCONFIG_SYS_TEXT_BASE=0x00200000
+             -DCONFIG_SPL_TEXT_BASE=0xc0801000 -x assembler-with-cpp
+             -I include -I arch/riscv/dts k1-x_milkv-jupiter.dts
+         | dtc -I dts -O dtb   (dtc 1.7, 2026-12-11); fdtput -r ... /binman
+Why:     a Jupiter whose EEPROM has no product_name makes U-Boot fall back
+         to its k1-x_evb control DT, where usbdrd3 (the USB3/DWC3 host for
+         every USB port) is disabled. env_k1-x.txt loads this file instead.
+         See docs/beacon/FINDINGS.md.
+4c1ddf4e292a888be173e5b11767ed870591015d47f0b4517ca85fefa6c7b3a0  data/beacon/k1_dtb/k1-x_milkv-jupiter.dtb
+
+x1_orangepi-rv2.dtb  Orange Pi RV2 device tree, for Milk-V's SD-card U-Boot,
+which does not know the RV2's EEPROM name (x1_orangepi-rv2) and falls back
+to its k1-x_deb1 tree.
+
+Source:  https://github.com/orangepi-xunlong/u-boot-orangepi
+         branch v2022.10-ky, commit 89bff4a7e4cadfb5f130edb1ec44c39bff20a427
+         (2025-03-11), arch/riscv/dts/x1_orangepi-rv2.dts (+ x1.dtsi,
+         x1_pinctrl.dtsi, x1_spm8821.dtsi, include/dt-bindings), unmodified
+         (identical to the copy in jupiter/upstream/rv2-vendor_v1); the
+         U-Boot-only /binman node is removed after compiling (fdtput -r).
+         This is the tree the RV2's own SPI U-Boot hands to Beacon (model
+         "ky x1 orangepi-rv2 board"), which every RV2 driver is tested on.
+License: GPL-2.0 OR MIT (SPDX headers); Beacon uses it under MIT.
+Built:   same cpp | dtc recipe as above (dtc 1.7, 2026-12-11).
+879637d26f6553addd78504b6a6ef18164718efea4e79c4cff87058cbfd52c38  data/beacon/k1_dtb/x1_orangepi-rv2.dtb

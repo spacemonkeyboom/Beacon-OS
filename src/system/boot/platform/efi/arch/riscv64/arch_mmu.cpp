@@ -16,6 +16,8 @@
 
 #include "dtb.h"
 #include "efi_platform.h"
+
+#include <arch/riscv64/beacon_k1_diag.h>
 #include "generic_mmu.h"
 #include "mmu.h"
 
@@ -295,6 +297,70 @@ arch_mmu_init()
 }
 
 
+// Beacon: low-DMA mode (SpacemiT K1; arch_dtb.cpp sets dmaLimit = 2 GiB).
+// Every K1 bus master reaches RAM below 2 GiB with bus address = physical
+// address (all vendor "ky-dram-bus" dma-ranges start with an identity
+// 0-2 GiB window; the high RAM is remapped differently per bus, and the USB/
+// SDH bus has no high window at all). Haiku's own 32-bit restrictions
+// (B_32_BIT_FULL_LOCK / B_32_BIT_CONTIGUOUS, DMAResource high_address
+// UINT32_MAX) cap DMA memory at 4 GiB. So only RAM in [dmaLimit, 4 GiB) has
+// to be kept away from the page allocator; RAM at 4 GiB and above is normal
+// memory. On the K1 the 2-4 GiB range is the MMIO hole (DRAM is 0-2 GiB +
+// 4 GiB up), so nothing is held back and all 8 GB are usable, while every
+// 32-bit allocation still lands below 2 GiB. (M0 held back ALL RAM above
+// 2 GiB: the kernel saw < 2 of 8 GB and ran out of memory under Netfarer.)
+// Must run after build_physical_allocated_list(), which starts the list from
+// scratch.
+static void
+reserve_ram_above_dma_limit()
+{
+	if (gKernelArgs.arch_args.dmaLimit == 0)
+		return;
+	const uint64 limit = gKernelArgs.arch_args.dmaLimit;
+	const uint64 window = 1ULL << 32;	// Haiku's 32-bit DMA restriction
+	uint64 total = 0, above4G = 0, held = 0;
+	for (size_t i = 0; i < gKernelArgs.num_physical_memory_ranges; i++) {
+		const addr_range& r = gKernelArgs.physical_memory_range[i];
+		uint64 end = r.start + r.size;
+		total += r.size;
+		if (end > window)
+			above4G += end - std::max((uint64)r.start, window);
+		if (end <= limit || r.start >= window)
+			continue;
+		uint64 start = std::max((uint64)r.start, limit);
+		uint64 stop = std::min(end, window);
+		if (insert_physical_allocated_range(start, stop - start) == B_OK)
+			held += stop - start;
+		else
+			dprintf("low-DMA mode: could not reserve %#" B_PRIx64 "-%#"
+				B_PRIx64 "\n", start, stop);
+	}
+	sort_address_ranges(gKernelArgs.physical_allocated_range,
+		gKernelArgs.num_physical_allocated_ranges);
+
+	uint64 allocated = 0;
+	for (size_t i = 0; i < gKernelArgs.num_physical_allocated_ranges; i++)
+		allocated += gKernelArgs.physical_allocated_range[i].size;
+	dprintf("K1: memory: RAM %" B_PRIu64 " MiB in %" B_PRIu32 " ranges (%"
+		B_PRIu64 " MiB at or above 4 GiB), in use/held %" B_PRIu64
+		" MiB, usable ~%" B_PRIu64 " MiB\n", total / (1024 * 1024),
+		gKernelArgs.num_physical_memory_ranges, above4G / (1024 * 1024),
+		allocated / (1024 * 1024),
+		(total > allocated ? total - allocated : 0) / (1024 * 1024));
+	if (BEACON_K1_TRACE_ON()) {
+	for (size_t i = 0; i < gKernelArgs.num_physical_memory_ranges; i++) {
+		const addr_range& r = gKernelArgs.physical_memory_range[i];
+		dprintf("K1: memory: RAM range %" B_PRIuSIZE ": %#" B_PRIx64 "-%#"
+			B_PRIx64 "\n", i, (uint64)r.start, (uint64)(r.start + r.size));
+	}
+	dprintf("K1: memory: DMA limit %#" B_PRIx64 ": %" B_PRIu64 " MiB of RAM "
+		"in [limit, 4 GiB) held back; 32-bit DMA allocations land below the "
+		"limit, RAM above 4 GiB is normal memory\n", limit,
+		held / (1024 * 1024));
+	}
+}
+
+
 void
 arch_mmu_post_efi_setup(size_t memory_map_size,
 	efi_memory_descriptor *memory_map, size_t descriptor_size,
@@ -302,6 +368,7 @@ arch_mmu_post_efi_setup(size_t memory_map_size,
 {
 	build_physical_allocated_list(memory_map_size, memory_map,
 		descriptor_size, descriptor_version);
+	reserve_ram_above_dma_limit();
 
 	// Switch EFI to virtual mode, using the kernel pmap.
 	kRuntimeServices->SetVirtualAddressMap(memory_map_size, descriptor_size,
@@ -449,6 +516,17 @@ arch_mmu_generate_post_efi_page_tables(size_t memoryMapSize, efi_memory_descript
 	gKernelArgs.arch_args.physMap.size = physMemRange.size;
 	MapRange(gKernelArgs.arch_args.physMap.start, physMemRange.start, physMemRange.size,
 		Pte {.isRead = true, .isWrite = true}.val);
+	if (BEACON_K1_TRACE_ON() && gKernelArgs.arch_args.dmaLimit != 0) {
+		// Beacon K1: the kernel's VirtFromPhys() covers every RAM range
+		// (one window from the lowest to the highest RAM byte, the 2-4 GiB
+		// MMIO hole included).
+		dprintf("K1: memory: physMap %#" B_PRIx64 "-%#" B_PRIx64 " = PA %#"
+			B_PRIx64 "-%#" B_PRIx64 "\n",
+			(uint64)gKernelArgs.arch_args.physMap.start,
+			(uint64)(gKernelArgs.arch_args.physMap.start + physMemRange.size),
+			(uint64)physMemRange.start,
+			(uint64)(physMemRange.start + physMemRange.size));
+	}
 
 	// Boot loader
 	TRACE("Boot loader:\n");

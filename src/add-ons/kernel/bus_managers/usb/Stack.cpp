@@ -19,6 +19,10 @@
 #include <fs/devfs.h>
 #include <kdevice_manager.h>
 
+#if defined(__riscv)
+#include <arch/riscv64/arch_memory_attr.h>
+#endif
+
 
 Stack::Stack()
 	:	fExploreThread(-1),
@@ -322,6 +326,13 @@ Stack::AllocateArea(void **logicalAddress, phys_addr_t *physicalAddress, size_t 
 		TRACE_ERROR("couldn't allocate area %s\n", name);
 		return B_ERROR;
 	}
+
+#if defined(__riscv)
+	// Beacon K1 M2: on SoCs whose bus masters do not snoop the CPU caches
+	// (SpacemiT K1) map controller rings/contexts non-cacheable before the
+	// memset below. No-op on cache-coherent SoCs (JH7110).
+	riscv_dma_area_uncached(area, name);
+#endif
 
 	physical_entry physicalEntry;
 	status_t result = get_memory_map(logAddress, size, &physicalEntry, 1);

@@ -16,6 +16,7 @@
 #include <kernel.h>
 #include <OS.h>
 #include <vm/vm.h>
+#include <arch/riscv64/arch_memory_attr.h>
 
 
 uint32 gPlatform;
@@ -233,6 +234,66 @@ start_frame_buffer_flusher(kernel_args* args)
 }
 
 
+// #pragma mark - Beacon: frame buffer flusher, Zicbom variant
+
+
+// For SoCs whose display does not snoop the caches (SpacemiT K1): write the
+// frame buffer back with cbo.clean through a cached mapping, like the
+// ccache flusher above. Runs with or without Svpbmt (see below).
+static addr_t sCboFrameBuffer = 0;
+static size_t sCboFrameBufferSize = 0;
+
+
+static status_t
+frame_buffer_cbo_flusher(void*)
+{
+	while (true) {
+		riscv_cache_clean_range(sCboFrameBuffer, sCboFrameBufferSize);
+		snooze(kFrameBufferFlushInterval);
+	}
+	return B_OK;
+}
+
+
+static void
+start_frame_buffer_cbo_flusher(kernel_args* args)
+{
+	if (!args->frame_buffer.enabled || !args->arch_args.dmaNonCoherent)
+		return;
+	// Beacon (2026-12-07, first K1 boot): even with Svpbmt the kernel's own
+	// "frame buffer" area (frame_buffer_console.cpp, map_physical_memory()
+	// default type = B_UNCACHED_MEMORY = PMA = cacheable RAM) is NOT mapped
+	// non-cacheable; only B_WRITE_COMBINING mappings are. So the flusher is
+	// needed on the K1 as well, until the console maps the frame buffer
+	// write-combining.
+	if (!riscv_cache_ops_available()) {
+		dprintf("frame buffer: display is not coherent and there are no "
+			"cache ops: expect a stale screen\n");
+		return;
+	}
+
+	void* fb;
+	area_id area = map_physical_memory("frame buffer flush view",
+		args->frame_buffer.physical_buffer.start,
+		args->frame_buffer.physical_buffer.size, B_ANY_KERNEL_ADDRESS,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &fb);
+	if (area < 0) {
+		dprintf("frame buffer: flush view failed: %s\n", strerror(area));
+		return;
+	}
+	sCboFrameBuffer = (addr_t)fb;
+	sCboFrameBufferSize = args->frame_buffer.physical_buffer.size;
+
+	thread_id thread = spawn_kernel_thread(frame_buffer_cbo_flusher,
+		"frame buffer flusher", B_DISPLAY_PRIORITY, NULL);
+	if (thread < 0)
+		return;
+	resume_thread(thread);
+	dprintf("frame buffer: cbo.clean flusher every %" B_PRIdBIGTIME " us\n",
+		kFrameBufferFlushInterval);
+}
+
+
 // #pragma mark - Beacon: enter KDL from the serial console
 
 // Boards without a keyboard (or a keyboard without SysRq) can't use the
@@ -270,6 +331,7 @@ status_t
 arch_platform_init_post_thread(struct kernel_args *kernelArgs)
 {
 	start_frame_buffer_flusher(kernelArgs);
+	start_frame_buffer_cbo_flusher(kernelArgs);
 	start_serial_debugger_key_watcher();
 	return B_OK;
 }

@@ -1027,6 +1027,33 @@ Desktop::UnlockDirectScreen(team_id team)
 }
 
 
+/*!	Beacon: whether anything draws straight into the front buffer, past
+	the back buffer: a connected BDirectWindow (e.g. SDL2's frame buffer
+	path) or a BWindowScreen holding the direct screen lock. ReadBitmap may
+	read the (cached, much faster) back buffer only when this is false.
+	Must not be called with the window lock held.
+*/
+bool
+Desktop::FrontBufferHasDirectWriters()
+{
+	if (fDirectScreenTeam >= 0)
+		return true;
+
+	if (!LockSingleWindow())
+		return true;
+	bool found = false;
+	for (Window* window = fAllWindows.FirstWindow(); window != NULL;
+			window = window->NextWindow(kAllWindowList)) {
+		if (window->ServerWindow()->IsDirectlyAccessing()) {
+			found = true;
+			break;
+		}
+	}
+	UnlockSingleWindow();
+	return found;
+}
+
+
 // #pragma mark - Workspaces methods
 
 

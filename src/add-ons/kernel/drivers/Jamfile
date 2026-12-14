@@ -10,6 +10,7 @@ SubInclude HAIKU_TOP src add-ons kernel drivers dvb ;
 SubInclude HAIKU_TOP src add-ons kernel drivers hyperv ;
 SubInclude HAIKU_TOP src add-ons kernel drivers input ;
 SubInclude HAIKU_TOP src add-ons kernel drivers joystick ;
+SubInclude HAIKU_TOP src add-ons kernel drivers gpu ;	# Beacon (0.7 PowerVR, K1 M7)
 SubInclude HAIKU_TOP src add-ons kernel drivers graphics ;
 # Beacon: JH7110 PowerVR BXE-4-32 GPU kernel driver (from RenkuOS, MIT)
 SubInclude HAIKU_TOP src add-ons kernel drivers gpu ;

@@ -15,3 +15,4 @@ KernelAddon sdhci :
 ;
 
 SubInclude HAIKU_TOP src add-ons kernel busses mmc dw_mmc ;
+SubInclude HAIKU_TOP src add-ons kernel busses mmc sdhci_k1 ;

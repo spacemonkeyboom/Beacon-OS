@@ -49,10 +49,17 @@ Object::PutUSBID(bool waitForIdle)
 void
 Object::WaitForIdle()
 {
-	int32 retries = 20;
-	while (CountReferences() != 1 && retries--)
+	// Beacon: taken from RenkuOS (MIT, 2026-12-13). Cancelled transfers are
+	// freed by the host controller's finisher thread, which can take well over
+	// 2 ms after an unplug (a USB gamepad unplugged on a Milk-V Mars panicked
+	// here, 2026-12-14). Wait up to 2 s, and test the reference count, not the
+	// retry counter: `retries--` is skipped when the && short-circuits, so an
+	// object that went idle on the last retry used to panic too.
+	int32 retries = 20000;
+	while (CountReferences() != 1 && retries-- > 0)
 		snooze(100);
-	if (retries <= 0)
+
+	if (CountReferences() != 1)
 		panic("USB object did not become idle! @! calling -m usb");
 }
 

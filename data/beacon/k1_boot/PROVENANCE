@@ -1,0 +1,45 @@
+SpacemiT K1 SD-card boot chain (Milk-V Jupiter, Orange Pi RV2)
+===============================================================
+
+What: the boot partitions of Milk-V's official Bianbu 2.1.1 card image,
+copied byte for byte, unmodified:
+
+  milkv-jupiter-bianbu-24.04-minimal-k1-v2.1.1-release-2025-0305.img
+  https://github.com/milkv-jupiter/jupiter-bianbu-build/releases/tag/v2.1.1
+  (zip md5 de31b2c7b51d2395ad438bf08f37cc6d, as published)
+
+  bootinfo_sd.bin  sector 0, bytes 0-79 (K1 BootROM header, magic b00714f0)
+  fsbl.bin         GPT "fsbl",    LBA 256,  512 sectors (U-Boot SPL)
+  env.bin          GPT "env",     LBA 768,  128 sectors (U-Boot env)
+  opensbi.bin      GPT "opensbi", LBA 2048, 2048 sectors (OpenSBI FIT)
+  uboot.bin        GPT "uboot",   LBA 4096, 4096 sectors (U-Boot FIT)
+
+Why: the K1 BootROM tries the SD card before SPI NOR. The U-Boot in the
+Jupiter's SPI NOR (Jun 2024) fails its first SD probe ("Card did not respond
+to voltage select"), so it never imports the card's env_k1-x.txt and stops
+at the prompt. With this chain on the card the board runs this newer U-Boot
+(Jan 2025) from the card, which imports env_k1-x.txt from the "bootfs"
+partition and starts EFI/BOOT/BOOTRISCV64.EFI. Nothing writes SPI NOR.
+
+Licences and source:
+  U-Boot SPL + U-Boot: GPL-2.0-or-later. Built by SpacemiT/Milk-V from
+    https://github.com/spacemit-com/uboot-2022.10
+    commit aebacc0c4343b86734ce09ebcb085095b9512546 (version string
+    "2022.10spacemit-gaebacc0c-dirty", Jan 24 2025). Beacon mirrors that
+    source: uboot-2022.10-aebacc0c.tar.gz, sha256
+    b249d1711ae0e772f5ba9891b44df91db20dff50c710bf86bc5d4ad8fe1a338f
+    (DDR init is source: drivers/ddr/spacemit/k1x).
+  OpenSBI: BSD-2-Clause. https://github.com/spacemit-com/opensbi branch
+    k1-bl-v2.2.y, nearest release merge before the build:
+    7947489e171d54d1e71a179ebea2b32f0ce16003; mirrored as
+    opensbi-7947489e.tar.gz, sha256
+    f64f2c733ff8dec3dcffa89e518085dd990f74397a9e1eb3f2767c81f08b8aef
+  The source archives are published with each Beacon release that
+  carries these files (GPL-2.0 section 3).
+
+sha256 of the files here:
+f339e3e576ce94d7812c2887622c5882ae12ac3c9a98059aef37741850a43cb6  bootinfo_sd.bin
+a434c8e97656ae5cdccb458b6c1d30a02b808b77efb92a7c6cce752e557d761f  fsbl.bin
+5a0590155280863cbb315bb27329c9336f94a151a9c245186def1cbf72954499  env.bin
+f760ae7210195f7125183beb9f055bcda7605da03c51fdf1cbe7058e224702da  opensbi.bin
+0bac41d7e20fb1f195fb2ad004be7ce942557aa75d167f5c452f57a7df0ccae7  uboot.bin

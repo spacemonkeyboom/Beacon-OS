@@ -60,6 +60,12 @@ static const bigtime_t kInterruptFallbackPoll = 20000;
 static const bigtime_t kSpinBeforeSleep = 30;
 
 static const uint32 kBlockSize = 512;
+// Beacon: data CRC handling in DoIO. Each I/O is tried up to kDataAttempts
+// times on CRC-class errors; every kCrcErrorsPerStep such errors in a row
+// halve the card clock, down to kCrcFloorHz.
+static const int kDataAttempts = 4;
+static const int32 kCrcErrorsPerStep = 2;
+static const uint32 kCrcFloorHz = 6250000;
 
 // Beacon SDIO power sequence. Linux mmc_power_up() holds the pwrseq reset
 // for power_delay_ms (10 ms) and waits 10 ms more after releasing it; we hold
@@ -157,6 +163,9 @@ DwMmcHost::DwMmcHost()
 	fGpio(NULL),
 	fCardType(CARD_TYPE_UNKNOWN),
 	fCurrentHz(0),
+	fClockCapHz(0),
+	fCrcStreak(0),
+	fLastDataError(0),
 	fBusWidth(1),
 	fSendInit(true)
 {
@@ -268,7 +277,100 @@ DwMmcHost::_CheckJh7110Clocks()
 			"touching it (an access could stall the bus)\n", fConfig.name);
 		return B_DEV_NOT_READY;
 	}
+
+	// Beacon: the card input clock is whatever firmware left in the SYSCRG,
+	// not what the DT says or what we assume. The Milk-V Mars factory U-Boot
+	// (2021.10) leaves sdioN_sdcard at divider 2 (~198 MHz), not 8 (~50 MHz)
+	// as on the VisionFive 2, and its DT has no rate; assuming 50 MHz there
+	// ran the "25 MHz" card clock at ~99 MHz (mars 2026-12-14: CRC errors).
+	uint32 measured = _MeasureJh7110Ciu(index);
+	if (measured != 0) {
+		uint32 diff = measured > fConfig.busHz ? measured - fConfig.busHz
+			: fConfig.busHz - measured;
+		if (diff > fConfig.busHz / 50) {
+			INFO("%s: ciu is %" B_PRIu32 " Hz per the SYSCRG, not the %"
+				B_PRIu32 " Hz %s; using the SYSCRG rate\n", fConfig.name,
+				measured, fConfig.busHz,
+				fConfig.busHzFromDt ? "the DT says" : "assumed");
+		}
+		fConfig.busHz = measured;
+	}
 	return B_OK;
+}
+
+
+/*!	Beacon: the real JH7110 sdioN_sdcard ("ciu") rate from the clock
+	registers: PLL2 (or osc) -> bus_root mux -> axi_cfg0 divider ->
+	sdioN_sdcard divider (Linux clk-starfive-jh7110-sys.c and -pll.c; the
+	same tree as RenkuOS jh7110_clock_reset, MIT). Read-only. Returns 0 if
+	the registers do not make sense.
+*/
+uint32
+DwMmcHost::_MeasureJh7110Ciu(int index)
+{
+	void* address = NULL;
+	area_id area = map_physical_memory("jh7110 syscrg (dw_mmc ciu)",
+		kJh7110SysCrgBase, B_PAGE_SIZE, B_ANY_KERNEL_ADDRESS,
+		B_KERNEL_READ_AREA, &address);
+	if (area < 0)
+		return 0;
+	volatile uint32* crg = (volatile uint32*)address;
+	uint32 busRoot = crg[kJh7110SysClkBusRoot];
+	uint32 axiCfg0 = crg[kJh7110SysClkAxiCfg0];
+	uint32 card = crg[kJh7110SysClkSdio0Card + index];
+	delete_area(area);
+
+	bool fromPll2 = ((busRoot >> kJh7110ClkMuxShift) & 1) != 0;
+	uint64 rootHz = kJh7110OscHz;
+	const char* pllNote = "";
+	if (fromPll2) {
+		rootHz = 0;
+		area = map_physical_memory("jh7110 sys syscon (dw_mmc pll2)",
+			kJh7110SysSysconBase, B_PAGE_SIZE, B_ANY_KERNEL_ADDRESS,
+			B_KERNEL_READ_AREA, &address);
+		if (area >= 0) {
+			volatile uint32* syscon = (volatile uint32*)address;
+			uint32 reg2c = syscon[kJh7110Pll2Fbdiv / 4];
+			uint32 reg30 = syscon[kJh7110Pll2Frac / 4];
+			uint32 prediv = syscon[kJh7110Pll2Prediv / 4] & 0x3f;
+			delete_area(area);
+
+			uint32 dacpd = (reg2c >> 15) & 1;
+			uint32 dsmpd = (reg2c >> 16) & 1;
+			uint64 fbdiv = (reg2c >> 17) & 0xfff;
+			uint64 frac = reg30 & 0xffffff;
+			uint32 postdiv = 1u << ((reg30 >> 28) & 3);
+			if (dacpd == 1 && dsmpd == 1)
+				frac = 0;
+			if (prediv != 0 && fbdiv != 0 && dacpd == dsmpd) {
+				rootHz = (uint64)kJh7110OscHz * ((fbdiv << 24) + frac)
+					/ ((uint64)prediv * postdiv << 24);
+			}
+		}
+		if (rootHz < 100000000 || rootHz > 2000000000) {
+			rootHz = kJh7110Pll2NominalHz;
+			pllNote = " (PLL2 unreadable, nominal rate)";
+		}
+	}
+
+	uint32 axiDiv = axiCfg0 & kJh7110ClkDivMask;
+	uint32 cardDiv = card & kJh7110ClkDivMask;
+	if (axiDiv == 0 || cardDiv == 0) {
+		ERROR("%s: SYSCRG divider 0 (axi_cfg0 %#" B_PRIx32 ", sdcard %#"
+			B_PRIx32 "); keeping %" B_PRIu32 " Hz\n", fConfig.name, axiCfg0,
+			card, fConfig.busHz);
+		return 0;
+	}
+	uint64 ciu = rootHz / axiDiv / cardDiv;
+	INFO("%s: ciu from SYSCRG: %s %" B_PRIu64 " Hz%s / axi_cfg0 %" B_PRIu32
+		" / sdcard %" B_PRIu32 " = %" B_PRIu64 " Hz\n", fConfig.name,
+		fromPll2 ? "pll2" : "osc", rootHz, pllNote, axiDiv, cardDiv, ciu);
+	if (ciu < 1000000 || ciu > 400000000) {
+		ERROR("%s: SYSCRG ciu rate out of range; keeping %" B_PRIu32 " Hz\n",
+			fConfig.name, fConfig.busHz);
+		return 0;
+	}
+	return (uint32)ciu;
 }
 
 
@@ -510,6 +612,8 @@ DwMmcHost::_SetClockHz(uint32 hz)
 		hz = maxHz;
 	if (fConfig.maxKhzSetting != 0 && hz > fConfig.maxKhzSetting * 1000)
 		hz = fConfig.maxKhzSetting * 1000;
+	if (fClockCapHz != 0 && hz > fClockCapHz)
+		hz = fClockCapHz;
 	if (hz == fCurrentHz)
 		return B_OK;
 
@@ -1105,6 +1209,7 @@ DwMmcHost::_TransferPio(const DataPhase& data, bigtime_t deadline)
 
 		uint32 rintsts = _Status();
 		if ((rintsts & kDwIntDataError) != 0) {
+			fLastDataError = rintsts;
 			ERROR("%s: data error, RINTSTS %#" B_PRIx32 ", %" B_PRIuSIZE
 				" of %" B_PRIuSIZE " bytes left\n", fConfig.name, rintsts,
 				remaining, data.length);
@@ -1147,6 +1252,7 @@ DwMmcHost::_TransferPio(const DataPhase& data, bigtime_t deadline)
 		return B_TIMED_OUT;
 	}
 	if ((rintsts & kDwIntDataError) != 0) {
+		fLastDataError = rintsts;
 		ERROR("%s: data error at end, RINTSTS %#" B_PRIx32 "\n", fConfig.name,
 			rintsts);
 		return data_error_to_status(rintsts);
@@ -1198,23 +1304,76 @@ DwMmcHost::DoIO(uint8_t command, IOOperation* operation, bool offsetAsSectors)
 			length, offset, command, data.vecCount);
 	}
 
+	status_t status = B_ERROR;
+	for (int attempt = 0; attempt < kDataAttempts; attempt++) {
+		if (attempt > 0) {
+			INFO("%s: retrying %s of %" B_PRIuSIZE " bytes at %" B_PRIdOFF
+				" (attempt %d of %d, card clock %" B_PRIu32 " Hz)\n",
+				fConfig.name, isWrite ? "write" : "read", data.length, offset,
+				attempt + 1, kDataAttempts, fCurrentHz);
+		}
+		fLastDataError = 0;
+		status = _DoIOAttempt(command, (uint32)address, data, multiBlock);
+		if (status == B_OK) {
+			fCrcStreak = 0;
+			break;
+		}
+		// Beacon: only signal-integrity errors (data CRC, start/end bit)
+		// are retried. If they repeat, the clock is too fast for this
+		// board's wiring or the ciu rate is wrong: step it down.
+		if ((fLastDataError & kDwIntCrcErrors) == 0)
+			break;
+		if (++fCrcStreak >= kCrcErrorsPerStep) {
+			fCrcStreak = 0;
+			_StepDownClock();
+		}
+	}
+	return status;
+}
+
+
+/*!	Beacon: lowers the card clock after repeated data CRC errors, 25 ->
+	12.5 -> 6.25 MHz. The cap stays for the life of the controller, so the
+	bus manager cannot raise it again. Returns false at the floor.
+*/
+bool
+DwMmcHost::_StepDownClock()
+{
+	if (fCurrentHz <= kCrcFloorHz) {
+		ERROR("%s: data CRC errors at %" B_PRIu32 " Hz, already at the "
+			"floor; not stepping down\n", fConfig.name, fCurrentHz);
+		return false;
+	}
+	uint32 hz = std::max(fCurrentHz / 2, (uint32)kCrcFloorHz);
+	ERROR("%s: repeated data CRC errors (RINTSTS %#" B_PRIx32 ") at %"
+		B_PRIu32 " Hz; stepping the card clock down to %" B_PRIu32 " Hz\n",
+		fConfig.name, fLastDataError, fCurrentHz, hz);
+	fClockCapHz = hz;
+	return _SetClockHz(hz) == B_OK;
+}
+
+
+status_t
+DwMmcHost::_DoIOAttempt(uint8_t command, uint32 address, const DataPhase& data,
+	bool multiBlock)
+{
 	// Data path setup, U-Boot dwmci_send_cmd() fifo_mode branch.
 	if (!_ResetController(kDwCtrlFifoReset))
 		return B_IO_ERROR;
 	_Write(kDwFifoth, fFifoth);
 	_Write(kDwTmout, 0xffffffff);
 	_Write(kDwBlksiz, kBlockSize);
-	_Write(kDwBytcnt, (uint32)length);
+	_Write(kDwBytcnt, (uint32)data.length);
 
 	// Generous deadline: 10x the wire time plus 2 s.
 	uint64 hz = fCurrentHz != 0 ? fCurrentHz : 400000;
-	bigtime_t wireTime = (bigtime_t)((uint64)length * 8 * 1000000
+	bigtime_t wireTime = (bigtime_t)((uint64)data.length * 8 * 1000000
 		/ (hz * fBusWidth));
 	bigtime_t deadline = system_time() + 2000000 + wireTime * 10;
 
 	uint32 response = 0;
-	status_t status = _ExecuteCommandLocked(command, (uint32)address,
-		&response, &data);
+	status_t status = _ExecuteCommandLocked(command, address, &response,
+		&data);
 	if (status != B_OK) {
 		_RecoverFromDataError();
 		return status;
@@ -1237,7 +1396,7 @@ DwMmcHost::DoIO(uint8_t command, IOOperation* operation, bool offsetAsSectors)
 		if (status != B_OK)
 			ERROR("%s: stop after transfer failed: %s\n", fConfig.name,
 				strerror(status));
-	} else if (isWrite && _WaitWhileBusy(5000000) != B_OK) {
+	} else if (data.isWrite && _WaitWhileBusy(5000000) != B_OK) {
 		ERROR("%s: card still busy after write\n", fConfig.name);
 		status = B_TIMED_OUT;
 	}
@@ -1423,7 +1582,8 @@ DwMmcHost::_SetupJh7110Gpio()
 {
 	// Read-only pin logging on the JH7110 sdio0 (the Orange Pi RV Wi-Fi),
 	// plus the reset line if we drive one.
-	if (!fConfig.isJh7110Sdio0 && fConfig.resetGpio < 0)
+	bool milkvSd = fConfig.isMilkv && fConfig.physBase == kJh7110Sdio1Base;
+	if (!fConfig.isJh7110Sdio0 && fConfig.resetGpio < 0 && !milkvSd)
 		return;
 
 	fGpio = new(std::nothrow) Jh7110SysGpio();
@@ -1437,7 +1597,20 @@ DwMmcHost::_SetupJh7110Gpio()
 		return;
 	}
 
-	if (fConfig.isJh7110Sdio0) {
+	if (milkvSd) {
+		// Beacon (Milk-V Mars): read-only look at the microSD pads the
+		// factory U-Boot left (Linux mmc1_pins: pull-up, 12 mA, CLK GPIO10,
+		// CMD GPIO9, DATA0-3 GPIO11, 12, 7, 8).
+		static const int kMarsSdPins[] = { 10, 9, 11, 12, 7, 8 };
+		for (size_t i = 0; i < B_COUNT_OF(kMarsSdPins); i++)
+			fGpio->LogPin(kMarsSdPins[i], "Mars microSD (sdio1)");
+	}
+	if (fConfig.isJh7110Sdio0 && fConfig.isMilkv) {
+		SDIO_INFO("%s: firmware pin state for the eMMC socket:\n",
+			fConfig.name);
+		fGpio->LogPin(62, "SDIO0_RST (eMMC reset)");
+		fGpio->LogSd0Pads();
+	} else if (fConfig.isJh7110Sdio0) {
 		SDIO_INFO("%s: firmware pin state for the Wi-Fi slot:\n",
 			fConfig.name);
 		fGpio->LogPin(62, "WL_REG_ON on Orange Pi RV");

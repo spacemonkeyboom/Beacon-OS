@@ -34,3 +34,4 @@ KernelAddon <usb>xhci :
 	;
 
 SubInclude HAIKU_TOP src add-ons kernel busses usb cdns3_jh7110 ;
+SubInclude HAIKU_TOP src add-ons kernel busses usb dwc3_k1 ;

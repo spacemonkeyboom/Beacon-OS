@@ -36,6 +36,12 @@
 #include "serial.h"
 #include "smp.h"
 #include "timer.h"
+#include "../../loader/load_driver_settings.h"
+
+#ifdef __riscv
+#	include <arch/riscv64/beacon_k1_diag.h>
+extern "C" void beacon_loader_trap_install(void);
+#endif
 
 
 extern void (*__ctor_list)(void);
@@ -177,6 +183,13 @@ get_kernel_regions(addr_range& text, addr_range& data)
 extern "C" void
 platform_start_kernel(void)
 {
+#ifdef __riscv
+	// Beacon M9: pass the loader's beacon_trace option on to the kernel
+	// (safe mode setting, read early in kernel main.cpp).
+	if (gBeaconK1Trace)
+		add_safe_mode_settings("beacon_trace true\n");
+#endif
+
 	smp_init_other_cpus();
 #ifdef _BOOT_FDT_SUPPORT
 	dtb_set_kernel_args();
@@ -262,6 +275,11 @@ efi_main(efi_handle image, efi_system_table *systemTable)
 #ifdef _BOOT_FDT_SUPPORT
 	dtb_init();
 	dprintf("BEACON-TRACE: dtb_init done\n");
+#endif
+#ifdef __riscv
+	// Beacon M9: on the K1 (or with beacon_trace) our own trap handler
+	// reports loader faults with offsets into this image.
+	beacon_loader_trap_install();
 #endif
 	timer_init();
 	dprintf("BEACON-TRACE: timer_init done\n");

@@ -88,6 +88,11 @@ struct pvr_device_desc {
 */
 void pvr_device_desc_init_bxe_4_32(pvr_device_desc* desc);
 
+/*!	Beacon K1 M7: BXE-2-32 MC1, BVNC 36.29.52.182 (SpacemiT K1): the
+	BXE-4-32 description without tpu_dm_global_registers, 2 ISP IPP pipes.
+*/
+void pvr_device_desc_init_bxe_2_32(pvr_device_desc* desc);
+
 
 /* pvr_device_info.h */
 enum {

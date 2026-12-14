@@ -1,0 +1,18 @@
+name			rtw89_firmware
+version			0.29.29.15-1
+architecture	any
+summary			"Firmware for Realtek RTL8852B Wi-Fi (rtw89)"
+description		"Firmware for the Realtek RTL8852B/RTL8852BS Wi-Fi chip (Milk-V Jupiter on-board Wi-Fi), loaded by the rtw89 driver. Realtek firmware from linux-firmware (rtw89/rtw8852b_fw-1.bin), redistributed unmodified under its licence; see data/firmware/rtw89/LICENCE.rtlwifi-firmware.txt and PROVENANCE."
+
+packager		"The Beacon build system"
+vendor			"Beacon"
+
+copyrights		"Realtek Semiconductor Corporation"
+licenses		"Realtek rtlwifi Firmware"
+
+provides {
+	rtw89_firmware=0.29.29.15
+}
+
+requires {
+}

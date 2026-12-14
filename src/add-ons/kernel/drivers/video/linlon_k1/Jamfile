@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright 2026, The Beacon Project.
+
+SubDir HAIKU_TOP src add-ons kernel drivers video linlon_k1 ;
+
+# SpacemiT K1 Arm China Linlon v52_v76 video codec (VPU). The add-on is
+# GPL-2.0 (decode core ported from the Linux mvx driver); linlon_ioctl.h,
+# linlon_pool.* and k1_vpu_power.* are MIT. See README.md and
+# THIRD_PARTY.md. tools/linlon_host_test.cpp is a host-only check, not
+# built here.
+
+SubDirC++Flags -fno-rtti ;
+
+UsePrivateKernelHeaders ;
+UsePrivateHeaders drivers ;
+
+KernelAddon linlon_k1 :
+	driver.cpp
+	k1_vpu_power.cpp
+	linlon_fw.cpp
+	linlon_hw.cpp
+	linlon_mmu.cpp
+	linlon_pool.cpp
+	linlon_session.cpp
+;

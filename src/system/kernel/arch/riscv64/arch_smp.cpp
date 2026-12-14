@@ -19,6 +19,7 @@
 
 #include <cpu.h>
 #include <platform/sbi/sbi_syscalls.h>
+#include <arch/riscv64/beacon_k1_timer.h>
 
 
 extern uint32 gPlatform;
@@ -51,7 +52,8 @@ arch_smp_send_multicast_ici(CPUSet& cpuSet)
 					hartMask |= (uint64)1 << gCPU[i].arch.hartId;
 			}
 			// TODO: handle hart ID >= 64
-			sbi_send_ipi(hartMask, 0);
+			sbiret res = sbi_send_ipi(hartMask, 0);
+			beacon_k1_note_ipi_send(hartMask, 0, res.error);	// Beacon
 			break;
 		}
 		case kPlatformMNative:
@@ -71,7 +73,11 @@ arch_smp_send_ici(int32 target_cpu)
 	switch (gPlatform) {
 	case kPlatformSbi:
 		// dprintf("arch_smp_send_ici(%" B_PRId32 ")\n", target_cpu);
-		sbi_send_ipi((uint64)1 << gCPU[target_cpu].arch.hartId, 0);
+	{
+		sbiret res = sbi_send_ipi((uint64)1 << gCPU[target_cpu].arch.hartId, 0);
+		beacon_k1_note_ipi_send((uint64)1 << gCPU[target_cpu].arch.hartId, 0,
+			res.error);	// Beacon: K1 trace
+	}
 		break;
 	case kPlatformMNative:
 	default:
@@ -86,7 +92,10 @@ arch_smp_send_broadcast_ici()
 	switch (gPlatform) {
 	case kPlatformSbi:
 		// dprintf("arch_smp_send_broadcast_ici()\n");
-		sbi_send_ipi(0, -1);
+	{
+		sbiret res = sbi_send_ipi(0, -1);
+		beacon_k1_note_ipi_send(0, (uint64)-1, res.error);	// Beacon
+	}
 		break;
 	case kPlatformMNative:
 	default:

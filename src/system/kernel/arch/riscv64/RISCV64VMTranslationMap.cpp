@@ -10,6 +10,7 @@
 #include "RISCV64VMTranslationMap.h"
 
 #include <kernel.h>
+#include <arch/riscv64/arch_memory_attr.h>
 #include <vm/vm_priv.h>
 #include <vm/vm_page.h>
 #include <vm/VMAddressSpace.h>
@@ -296,6 +297,9 @@ RISCV64VMTranslationMap::Map(addr_t virtualAddress, phys_addr_t physicalAddress,
 		}
 	}
 
+	// Beacon: memory type (Svpbmt PBMT on the SpacemiT K1; 0 elsewhere)
+	newPte.val |= riscv_pte_memory_type_bits(memoryType);
+
 	pte->store(newPte);
 
 	// Note: We don't need to invalidate the TLB for this address, as previously
@@ -521,9 +525,24 @@ status_t RISCV64VMTranslationMap::Protect(addr_t base, addr_t top,
 				newPte.isWrite = (attributes & B_KERNEL_WRITE_AREA)   != 0;
 				newPte.isExec  = (attributes & B_KERNEL_EXECUTE_AREA) != 0;
 			}
+			// Beacon: memory type (vm_set_area_memory_type() comes here)
+			newPte.val = (newPte.val & ~RISCV_PTE_MEMORY_TYPE_MASK)
+				| riscv_pte_memory_type_bits(memoryType);
 
 			if (pte->compare_exchange_strong(oldPte, newPte))
 				break;
+		}
+
+		// Beacon: a page that was cached and is now not (the boot frame
+		// buffer turning write-combining on the K1) may still have dirty
+		// lines in the caches; a later eviction would write stale pixels
+		// over what is drawn through the new mapping. Write them back now,
+		// through the kernel's physical map (caches are physically tagged).
+		if ((oldPte.val & RISCV_PTE_MEMORY_TYPE_MASK) == 0
+			&& (newPte.val & RISCV_PTE_MEMORY_TYPE_MASK) != 0
+			&& riscv_cache_ops_available()) {
+			riscv_cache_flush_range(
+				(addr_t)VirtFromPhys(oldPte.ppn * B_PAGE_SIZE), B_PAGE_SIZE);
 		}
 
 		fInvalidCode |= newPte.isExec;

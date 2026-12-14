@@ -20,7 +20,10 @@
 
 
 #define DC8200_OVERLAY_DEVICE		"/dev/misc/dc8200_overlay"
-#define DC8200_OVERLAY_VERSION		3
+#define DC8200_OVERLAY_VERSION		4
+
+// Version 4: read-only observer device for screen capture (see the end).
+#define DC8200_OVERLAY_CAPTURE_DEVICE	"/dev/misc/dc8200_overlay_capture"
 
 enum {
 	DC8200_OVERLAY_GET_INFO = B_DEVICE_OP_CODES_END + 0x8200,
@@ -33,6 +36,8 @@ enum {
 	DC8200_OVERLAY_FLIP,		// dc8200_overlay_flip
 	// version 3: scan-out (fullscreen GL, see below)
 	DC8200_OVERLAY_WAIT_FLIP,	// dc8200_overlay_wait_flip
+	// version 4: what the overlay shows now (screen capture)
+	DC8200_OVERLAY_GET_CAPTURE,	// dc8200_overlay_capture
 };
 
 // Picture formats the stage-1 driver understands.
@@ -220,6 +225,52 @@ struct dc8200_overlay_wait_flip {
 	bigtime_t	latched;		// system_time() when seen latched
 	bigtime_t	frame_period;	// microseconds, from the display timing
 	uint32		reserved[4];
+};
+
+
+// #pragma mark - version 4: screen capture
+//
+// The overlay plane is mixed in by the display controller, so app_server's
+// frame buffer never contains the video (only the colour key, or nothing
+// under a fullscreen scan-out). app_server's BScreen::ReadBitmap path
+// opens DC8200_OVERLAY_CAPTURE_DEVICE (any number of readers, never
+// exclusive, cannot change anything), asks GET_CAPTURE and, when an
+// overlay is visible, clones 'area' read-only and composites the shown
+// buffer into the captured picture. The area is the uncached alias pool
+// from ALLOC: reads are slow, copy whole rows with 64-bit loads.
+// GET_CAPTURE also works on the owner's device.
+
+enum {
+	DC8200_CAPTURE_VISIBLE	= 1 << 0,	// a stream is on screen now
+	DC8200_CAPTURE_KEYED	= 1 << 1,	// under the desktop, colour-keyed
+	DC8200_CAPTURE_BT601	= 1 << 2,	// default BT.709, limited range
+};
+
+struct dc8200_overlay_capture {
+	uint32	flags;				// DC8200_CAPTURE_*
+	uint32	format;				// DC8200_FMT_*
+	area_id	area;				// cloneable alias area with the buffers
+	uint32	area_size;
+	uint32	buffer_offset;		// shown buffer, from the area start
+	uint32	bytes_per_row;		// luma / packed stride
+	uint32	chroma_offset;		// from the buffer start (NV12 CbCr, I420 Cb)
+	uint32	chroma_bytes_per_row;
+	uint32	cr_offset;			// I420 Cr plane, 0 otherwise
+	uint16	width;				// picture size
+	uint16	height;
+	uint16	src_x;				// shown crop inside the picture
+	uint16	src_y;
+	uint16	src_width;
+	uint16	src_height;
+	int32	dst_x;				// screen rectangle
+	int32	dst_y;
+	uint16	dst_width;
+	uint16	dst_height;
+	uint32	key_low;			// 0x00RRGGBB, keyed mode
+	uint32	key_high;
+	uint32	background;			// keyed holes outside the rectangle
+	uint32	flip_count;			// increases with every FLIP
+	uint32	reserved[6];
 };
 
 

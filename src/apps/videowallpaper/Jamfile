@@ -1,10 +1,9 @@
 SubDir HAIKU_TOP src apps videowallpaper ;
 
-# Beacon: video wallpaper on the JH7110 DC8200 overlay plane.
+# Beacon: video wallpaper on the hardware video layer
+# (video_overlay_ioctl.h: JH7110 DC8200, K1 Saturn).
 
-UsePrivateHeaders interface ;
-SubDirHdrs [ FDirName $(HAIKU_TOP) src add-ons kernel drivers graphics
-	dc8200_overlay ] ;
+UsePrivateHeaders interface drivers ;
 
 Application VideoWallpaper :
 	VideoWallpaper.cpp

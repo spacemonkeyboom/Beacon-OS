@@ -68,6 +68,41 @@ PCI/xHCI MSI rework, UR-DP1000-only changes, the PLIC IRQ limit (we reserve
 
 ## SD / SDIO (Synopsys DesignWare `dw_mmc`)
 
+### Milk-V Mars: SD card clock 4x too fast, the ciu clock is ~198 MHz, not 50 (2026-12-14) — CONFIRMED on the Mars (12-14b boots, BFS mounts, no data errors)
+* **Seen (Mars 4 GB, factory Milk-V U-Boot 2021.10 + OpenSBI 1.2, image
+  12-14a):** dw_mmc on mmc@16020000 identifies the microSD (CMD8/41/2/3/9/7,
+  ACMD6 4-bit) and logs "card clock 25000000 Hz (ciu 50000000 Hz, CLKDIV 1)",
+  then multi-block reads fail with data CRC errors (RINTSTS 0xa0 / 0xa8 /
+  0x100a8, 428 times); the BFS partition is never identified and the kernel
+  panics "did not find any boot partitions".
+* **Why:** the old Milk-V DT has no `clock-frequency` / `assigned-clock-rates`
+  on the sdio nodes, so the driver assumed a 50 MHz ciu. The same log shows
+  `sdio1_sdcard 0x80000002` and `sdio0_sdcard 0x80000002`: SYSCRG divider 2
+  from axi_cfg0 (PLL2 1188 MHz / 3 = 396 MHz), so ciu = 198 MHz. The Orange
+  Pi RV / VisionFive 2 firmware leaves divider 8 (49.5 MHz), which is why the
+  50 MHz guess worked there. Proof from the firmware's own CLKDIVs: U-Boot
+  left sdio0 (empty eMMC, probed at 400 kHz) at CLKDIV 0xf8 = 198 MHz / 496 =
+  399 kHz, and sdio1 at CLKDIV 2 = 198 / 4 = 49.5 MHz (SD high speed). Our
+  CLKDIV 1 gave 99 MHz to a card that was never switched to high speed
+  (and the "400 kHz" enumeration ran at ~1.57 MHz). Not pads, phase or
+  voltage: U-Boot read the same card fine at 49.5 MHz with the same pads.
+  The VF2 Lite sdio1 hit the same reset-default divider 2 earlier (vf2lite-08).
+  RenkuOS designware_mmc (Mars) also takes the ciu rate from the DT only;
+  their Mars DT presumably carries it.
+* **Fix:** `_MeasureJh7110Ciu()` reads the real rate, read-only: PLL2 from the
+  SYS syscon (0x13030000 + 0x2c/0x30/0x34, Linux clk-starfive-jh7110-pll.c,
+  layout as in RenkuOS Jh7110ClockTree.cpp), bus_root mux, axi_cfg0 and
+  sdioN_sdcard dividers; it replaces the DT/assumed rate (logged as "ciu from
+  SYSCRG: ..."). Generic safety net: DoIO retries a transfer up to 4 times on
+  CRC-class errors (DCRC, SBE, EBE), and every 2 in a row halve the card clock
+  (25 -> 12.5 -> 6.25 MHz, capped for the rest of the boot, logged "stepping
+  the card clock down"). Also: on a Milk-V board (root compatible "milkv,*" or
+  model "Milk-V ...") sdio0 is the 8-bit eMMC socket and GPIO62 is its
+  SDIO0_RST, so the Orange Pi RV Wi-Fi GPIO62 fallback is not used there.
+  `src/add-ons/kernel/busses/mmc/dw_mmc/DwMmc.cpp`, `kernel_interface.cpp`.
+  VF2 / Orange Pi RV: ciu 49.5 MHz instead of the assumed 50; same CLKDIVs
+  (1 at 25 MHz; 62 instead of 63 at 400 kHz).
+
 ### No 50 MHz SDIO without sample-phase tuning — confirmed
 * **Seen:** BCM43456 firmware upload fails: long CMD53 block reads return
   I/O errors ("firmware verification failed"), small reads work.
@@ -1599,6 +1634,15 @@ Clocks and resets are raw SYSCRG words, same numbering as `pwmdac_jh7110` (PWMDA
 - **Streaming (driver version 2):** buffers come from one contiguous pool mapped through the uncached alias as a cloneable area. The client writes the frame with 64-bit stores (no flush), and FLIP swaps the address inside the 0x2518 hold bracket. The pool is never freed while a clone may exist, because a stale clone would otherwise write into reused RAM. Files: `src/add-ons/kernel/drivers/graphics/dc8200_overlay/`, Netfarer `gfx/webrender_bindings/HaikuVideoOverlay.cpp`. Board (1.5 GHz): `dc8200_overlay_test stream` 720p at 30 fps copies a frame in 3.4 ms (10% of one core), 1080p at 60 fps in 8.0 ms, flip 5-20 us. Moving and scaled planes were smooth with no tearing (user). Netfarer showed a 720p video on the overlay with the right placement and colours.
 - **Gotcha (Netfarer):** WebRender reports the video rect in the `StartCompositing` dirty rects on every new picture. Unless that rect is dropped while the video is on the overlay, the window is repainted with the key every frame (21 ms present, app_server 14%). Dropping it brought presents from 27/s to 2/s.
 
+### Screenshots and screen recordings missed the hardware video (DC8200 overlay); reads of the uncached front buffer were slow (2026-12-09) — pending (compiled for riscv64 and host-tested, not yet run on a board)
+* **Seen:** on the JH7110 boards the Screenshot tool, `BScreen::ReadBitmap()` and Beacon Screen Recorder showed the colour key (magenta-black, 16,0,16) or plain black where Netfarer's video played; one screenshot (0.7 RC2, 2026-12-07 19:42) was fully black.
+* **Why:** the video (zero-copy from Wave511) and fullscreen GL games (scan-out) sit on DC8200 overlay plane 0, which the display controller mixes in at scan-out. app_server's frame buffer only holds the key colour (keyed video under the desktop) or whatever was under a fullscreen scan-out, mostly black: a screenshot taken while a fullscreen GL game used scan-out is all black. That is the likely cause of the black shot (not confirmed); a running screen saver gives a black shot too (expected: that is what is on screen). Separately, `DrawingEngine::ReadBitmap()` read the **front** buffer, which on the JH7110 is the uncached DDR alias: every load is a bus transaction, so a full 1080p read (8 MiB) was the recorder's main cost.
+* **Fix:** (1) `dc8200_overlay` version 4 publishes a second, non-exclusive, read-only device `/dev/misc/dc8200_overlay_capture` with one ioctl, `DC8200_OVERLAY_GET_CAPTURE` (state of the shown stream: format, strides, crop, screen rectangle, key range, background, shown buffer offset, cloneable alias area). (2) app_server `composite_hardware_overlay()` (new `src/servers/app/drawing/OverlayCapture.cpp`, MIT), called at the end of `DrawingEngine::ReadBitmap()`: clones the alias area read-only once, copies each needed source row with aligned 64-bit loads into cached memory (never per-pixel uncached loads), converts NV12/I420/YUY2 (BT.709 or BT.601 limited range, as configured) or XRGB to RGB, scales bilinearly into the screen rectangle on up to four cores (`parallel_rows`), and mixes it the way the DC does: on top, or keyed (only desktop pixels inside the key range per channel; key pixels outside the rectangle get the background colour). (3) `ReadBitmap()` reads the cached **back buffer** in 32-bit modes (`_CopyToFront()` copies those bytes unchanged) unless a connected BDirectWindow (e.g. SDL2) or a BWindowScreen draws into the front buffer alone (`Desktop::FrontBufferHasDirectWriters()`, checked by `ServerApp` before taking the drawing lock; new `frontBufferOnly` argument, default true for other callers).
+* **Cost when nobody captures:** none. Nothing is opened before the first screen read; video playback, FLIP and the scan-out path are unchanged. On boards without the driver (K1: RV2, Jupiter; no overlay, video is drawn normally) the open fails and is retried at most every 5 s.
+* **Host test:** keyed NV12 2x upscale (key range, stray key -> background, opaque desktop pixel kept), on-top clipping with an offset capture rectangle, YUY2 BT.709 2:1 downscale, I420 BT.601 and XRGB colours: all as expected.
+* **Reusable:** any compositor whose video or game plane is a hardware layer needs its screen-read path to mix that layer back in; read source rows from uncached/write-combined memory in bulk, then convert from cache. A non-exclusive "observer" device node next to an exclusive one keeps the owner model intact.
+* **Files:** `src/add-ons/kernel/drivers/graphics/dc8200_overlay/` (`dc8200_overlay.cpp`, `dc8200_overlay_ioctl.h`, README), `src/servers/app/drawing/OverlayCapture.{h,cpp}`, `drawing/DrawingEngine.{h,cpp}`, `drawing/interface/remote/RemoteDrawingEngine.{h,cpp}`, `drawing/Jamfile`, `Desktop.{h,cpp}`, `ServerApp.cpp`. Patch: `~/beacon/local-build/overlay-capture_v1/overlay-capture.patch`.
+
 ## Storage / boot volume
 
 ### The SD image's boot volume never grew past 1.4 GiB; it now fills the card (2026-12-04) — pending (host-tested, not yet on a board)
@@ -2475,3 +2519,1764 @@ BEOS:ICON` (`games/icons_v1/apply-game-icons.py`, pkg_v12).
   * 3 fullscreen apps with message boxes and no `SDL_Quit`: all show their box, then exit. No processes left.
 * **Proper fix (prepared, not applied while the RC2 build runs; needs jam, untested):** release `sInitLocker` before `wait_for_thread()` in the undertaker. Patch: `~/beacon/games/sdlbox_v2/libmedia/libmedia-undertaker-deadlock.patch`.
 * **Package:** `~/beacon/games/sdlbox_v2/pkg_v2/libsdl2-2.32.10-106-riscv64.hpkg` (sha256 `485ce8f0…`). It is built from pkg_v15's -105 with only the library swapped and the version/description changed. Not in any pkg set.
+
+## SpacemiT K1: root causes found bringing up the Orange Pi RV2 (summary, 0.7.1)
+
+All confirmed on hardware on the Orange Pi RV2 (K1, 8 GB) on 2026-12-08 with
+the M1f-M8 test images; details in the sections below. The Milk-V Jupiter
+(same SoC) is **untested**.
+
+* **Timer: use Sstc.** On the K1 the SBI TIME `set_timer` path armed timers
+  that never raised an interrupt (every `snooze()` hung). The vendor OpenSBI
+  enables Sstc (`menvcfg.STCE`), so the kernel writes `stimecmp` directly,
+  as Linux does on Sstc harts. arch_timer.cpp still probes each path at
+  boot (quietly since 0.7.1) and picks Sstc first. *Confirmed (m1f).*
+* **Device-manager driver modules must be named `.../driver_v1`.** The
+  sdhci_k1 SDIO module was registered under another suffix and the device
+  manager never asked it to attach. *Confirmed (m3c).*
+* **K1 EMAC: set the MDIO/RGMII pads and let the PHY settle.** The vendor
+  U-Boot leaves GPIO0-14 out of the GMAC function and the PHY needs ~100 ms
+  after reset; until then no PHY answered on MDIO. *Confirmed (m4b).*
+* **RAM above 2 GiB.** K1 RAM is 0-2 GiB plus 4 GiB up (2-4 GiB is MMIO).
+  Holding back everything above 2 GiB for DMA reach left Haiku with <2 of
+  8 GB ("low resource memory", then a fault under Netfarer). Only
+  [dmaLimit, 4 GiB) is held back now; 32-bit DMA allocations still land
+  below 2 GiB. *Confirmed (m6).*
+* **Restart/power-off through the P1 PMIC.** The vendor OpenSBI 1.3 has no
+  K1 system-reset device, so SBI SRST did nothing. The kernel writes the P1
+  (TWSI8, 0x41: reboot flag 0xab, PWR_CTRL2 0x7e) itself, with the SoC
+  watchdog as fallback. Since 0.7.1 only on boards known to carry the P1
+  there (RV2, Jupiter). *Confirmed (m6).*
+* **HDMI audio without the RCPU.** The vendor stack starts the HDMI audio
+  ADMA through RPMsg to the RCPU firmware (esos.elf), but that firmware only
+  forwards the ADMA interrupt; the application cores can program the ADMA
+  and SRAM ring themselves, so no firmware is needed or shipped.
+  *Confirmed (m8).*
+
+## SpacemiT K1 (Orange Pi RV2, Milk-V Jupiter): M0 bring-up
+
+Written for the first K1 test image (`test-k1-m0-2026-12-04`), from the
+vendor and mainline device trees and the vendor OpenSBI/U-Boot sources
+(`~/beacon/jupiter/RESEARCH-v2.md`). Nothing below has run on a K1 yet.
+
+### The K1 UART is a PXA/XScale 8250: honour reg-shift/reg-io-width and keep IER bit 6 (2026-12-04) — pending — **0.7.1 status: confirmed on hardware (Orange Pi RV2, serial log from m1f on)**
+* **Seen (from the trees):** the vendor U-Boot DT on both boards describes
+  uart0 as plain `"ns16550"` with `reg-shift = <2>`, `reg-io-width = <4>`,
+  `clock-frequency = <14000000>`; mainline says `"spacemit,k1-uart",
+  "intel,xscale-uart"`. The loader mapped `ns16550` to the byte-spaced
+  `DebugUART8250`, so it would poke the wrong registers, and
+  `DebugUART8250::InitPort()` wrote IER = 0, which on XScale-style UARTs also
+  clears bit 6 (UUE, unit enable) and turns the UART off. It then
+  re-programmed the divisor from 14 MHz by truncation (14000000 / (16 *
+  115200) = 7, 9 % too fast; U-Boot rounds to 8).
+* **Fix:** the loader now reads `reg-shift`/`reg-io-width` for every 8250
+  node (`dtb_handle_uart()`); layouts the old code knew keep their old kind
+  (byte-spaced `8250`, JH7110 `8250-dw`), anything else becomes the new
+  `8250-mmio` kind with shift and width carried in `uart_info`, and the
+  kernel debug console uses the same accessors. `InitPort()` now keeps
+  IER bit 6 (reads 0 on 16550 and DesignWare UARTs, so they still get 0),
+  and XScale compatibles set it. For `8250-mmio` UARTs and for nodes without
+  a clock the loader keeps the firmware's baud settings instead of
+  re-programming them. UART nodes whose `status` is not okay are skipped.
+* **Files:** `src/system/boot/platform/efi/dtb.cpp`,
+  `src/system/kernel/arch/generic/debug_uart_8250.cpp`,
+  `headers/private/kernel/arch/generic/debug_uart_8250.h`,
+  `headers/private/kernel/boot/uart.h`,
+  `src/system/kernel/arch/riscv64/arch_debug_console.cpp`.
+
+### Firmware can hand over with the vector unit on: clear sstatus.VS at CPU init (2026-12-04) — pending — **0.7.1 status: confirmed on hardware (Orange Pi RV2, boots since m1f)**
+* **Seen (from the source):** the K1 vendor OpenSBI 1.3 sets `mstatus.VS`
+  ("Enable Vector context", `sbi_hart.c`). Haiku's `arch_cpu_init_percpu()`
+  kept every sstatus bit it did not know, and new threads copy sstatus, so
+  every thread would run with V enabled while the kernel never saves the
+  vector registers: silent corruption as soon as any code uses V.
+* **Fix:** `arch_cpu_init_percpu()` sets sstatus.VS = Off (new `vs` field in
+  `SstatusReg`). Vector instructions now trap; real V context switching is
+  later work. The same line is the GhostWrite mitigation for T-Head C906/C910
+  (MangoPi MQ-Pro). No-op on the JH7110's U74 (no V).
+* **Files:** `src/system/kernel/arch/riscv64/arch_cpu.cpp`,
+  `headers/private/system/arch/riscv64/arch_cpu_defs.h`.
+
+### Non-coherent display on Svpbmt/Zicbom SoCs: PTE memory types and cache ops as one SoC-neutral layer (2026-12-04) — pending — **0.7.1 status: confirmed on hardware (Orange Pi RV2: desktop since m1f)**
+* **Why:** the K1 has no coherent DMA (mainline `k1.dtsi` puts
+  `dma-noncoherent` on the whole soc bus), so the display engine scanning out
+  the EFI GOP frame buffer never sees pixels that sit in the CPU caches.
+  Haiku's riscv64 page tables ignored the memory type completely.
+* **Fix:** new layer `arch_memory_attr` with back ends picked by the loader:
+  Svpbmt (PBMT = NC, PTE bits 61-62, for `B_WRITE_COMBINING_MEMORY`) and
+  Zicbom (`cbo.clean/flush/inval` by address, 64-byte blocks). `Map()` and
+  `Protect()` add the bits; when a page goes from cached to non-cacheable
+  (the frame buffer console and the framebuffer driver both switch to
+  write-combining after mapping) its lines are flushed first so a later
+  eviction cannot overwrite the screen with stale pixels.
+  `B_UNCACHED_MEMORY` deliberately stays PMA (it is the default type of every
+  `map_physical_memory()`, RAM included) until the M1 DMA work. Without
+  Svpbmt but with Zicbom, a 20 Hz `cbo.clean` frame buffer flusher runs
+  instead (like the JH7110 ccache flusher). The XTheadMae/XTheadCmo back ends
+  (Allwinner D1) have their enum values reserved but are not written.
+* **Detection:** the K1 vendor U-Boot DT says only `riscv,isa =
+  "rv64imafdcv"`, so extensions come from the DT when listed
+  (`riscv,isa-extensions`, `_zicbom`/`_svpbmt` in `riscv,isa`,
+  `riscv,cbom-block-size`) or from the SoC table (K1: both, 64 bytes). The
+  loader proves Zicbom works in S-mode by executing one `cbo.clean` under a
+  private trap vector (it traps if the core lacks it or firmware left
+  `menvcfg.CBCFE` off). Svpbmt cannot be probed that way; vendor OpenSBI 1.3
+  sets `menvcfg.PBMTE`, and the kernel setting `beacon_no_pbmt` turns the
+  PTE bits off if a firmware does not.
+* **Loader:** with the MMU off (U-Boot leaves satp bare) the loader flushes
+  the frame buffer by physical address with `cbo.flush` after drawing.
+* **Files:** `src/system/kernel/arch/riscv64/arch_memory_attr.cpp`,
+  `headers/private/kernel/arch/riscv64/arch_memory_attr.h`,
+  `src/system/kernel/arch/riscv64/RISCV64VMTranslationMap.cpp`,
+  `src/system/kernel/arch/riscv64/arch_platform.cpp`,
+  `src/system/boot/platform/efi/arch/riscv64/arch_dtb.cpp`,
+  `headers/private/kernel/arch/riscv64/arch_kernel_args.h`.
+
+### K1 DMA reach: low-2-GiB mode in the loader (2026-12-04) — pending
+* **Why:** K1 RAM sits at 0-2 GiB and from 4 GiB up, and the soc buses remap
+  the high part differently (`dma-ranges`); DWC3 USB reaches only the low
+  2 GiB. Haiku has no per-bus DMA translation yet.
+* **Fix:** the loader marks RAM at or above `dmaLimit` (2 GiB on the K1) as
+  allocated, after the EFI allocation list is rebuilt. It stays in the memory
+  list, so the kernel's physical map still covers anything firmware or the
+  loader put there, but the page allocator never hands it out, so every DMA
+  buffer has bus address = physical address. Lifted in M2 with dma-ranges.
+  No effect on 2 GB boards or on the JH7110 (dmaLimit 0).
+* **Files:** `src/system/boot/platform/efi/arch/riscv64/arch_mmu.cpp`
+  (`reserve_ram_above_dma_limit()`), `arch_dtb.cpp`.
+
+### K1 vendor U-Boot DT says timebase 10 MHz; the timer runs at 24 MHz (2026-12-04) — pending (verify on the board) — **0.7.1 status: confirmed on hardware (Orange Pi RV2, m1f)**
+* **Seen (from the trees):** `timebase-frequency = <10000000>` in the vendor
+  U-Boot DTs of both boards, `<24000000>` in the vendor Linux 6.1 DTS and in
+  mainline `k1.dtsi`. Haiku takes the value from the DT the loader gets, so
+  kernel time would run 2.4 times too fast.
+* **Fix:** on the K1 the loader passes 24 MHz to the kernel and logs the
+  override. To verify: KDL `time` / uptime against a stopwatch.
+* **File:** `src/system/boot/platform/efi/arch/riscv64/arch_dtb.cpp`.
+
+### K1 boot card: GPT with the ESP named "bootfs" and env_*.txt (2026-12-04) — pending — **0.7.1 status: confirmed on hardware (Orange Pi RV2: env_x1.txt loaded, every test image)**
+* **Why:** the K1 vendor U-Boot (Bianbu-derived 2022.10, on SPI NOR) looks
+  for a partition whose GPT *name* is `bootfs`, then imports
+  `env_<CONFIG_SYS_CONFIG_NAME>.txt` from it with `env import -t` in
+  `board_late_init()`, before autoboot (`k1x.c` `_load_env_from_blk()`).
+  Milk-V names it `env_k1-x.txt`; on the Orange Pi RV2 (board `x1`) it is
+  probably `env_x1.txt`.
+* **Fix:** `build/scripts/beacon-k1-image.py` turns a finished Beacon MMC
+  image into a K1 card: GPT, p1 = FAT ESP named `bootfs` with
+  `EFI/BOOT/BOOTRISCV64.EFI` and `env_x1.txt`, `env_k1-x.txt`, `env_k1x.txt`
+  (same text: `autoboot`/`bootcmd` = load the loader from
+  `${bootfs_devname} ${boot_devnum}:${bootfs_part}` and
+  `bootefi ${kernel_addr_r} ${fdtcontroladdr}`), p2 = BFS, last. The JH7110
+  MBR image and its jam rules are unchanged. Never writes SPI NOR.
+* **Not yet:** the fill-card tool (`beacon_growfs`) only handles MBR and
+  leaves a GPT card alone (it says so and marks itself done); GPT growing is
+  M1 work.
+
+### First RV2 boot (2026-12-07): serial garbage after "So long, EFI!" = the loader re-programmed the UART divisor; splash stopped at the boot-disk icon — pending (image test-k1-m0-2026-12-07b)
+* **Seen (Orange Pi RV2, `serial-logs/rv2_2026-12-07_230127_ttyUSB0.log`):**
+  the loader runs to "Calling ExitBootServices. So long, EFI!", then about
+  2.2 KB of baud-mismatch noise and silence. The loader log said
+  `Chosen UART: kind 8250-dw ... clock 14000000`. HDMI (photos 23:02:43/47)
+  showed the Beacon splash with icons 1-3 lit and icon 4 (mount boot volume)
+  torn into cache-line stripes, so the kernel ran for a long time.
+* **Why (UART):** the vendor DT calls the PXA-style UART plain `"ns16550"`
+  with reg-shift 2 / reg-io-width 4, and `dtb_handle_uart()` turned every
+  non-XScale shift-2/width-4 node into the DesignWare kind. That kind does not
+  set `gUARTSkipInit`, so after ExitBootServices the loader's second
+  `serial_enable()` called `InitPort(115200)` with divisor
+  14000000 / (16 * 115200) = 7 (truncated; the firmware's divisor is right for
+  the real clock). The kernel never re-programs the UART (`InitEarly()` is
+  empty), so all kernel output kept that wrong baud. The M0 "keep firmware
+  baud for 8250-mmio" rule never applied, because the port was not
+  `8250-mmio`.
+* **Fix (UART):** on a K1 board (root `ky,x1`, `spacemit,k1x`,
+  `spacemit,k1-x`, `spacemit,k1`) every 8250 node is the XScale kind, so it
+  becomes `8250-mmio` + skip-init (firmware divisor, FCR and MCR kept, IER
+  bit 6 kept). Only a real `snps,dw-apb-uart` takes the DW path now (JH7110
+  unchanged). `DebugUART8250Mmio::InitPort()` for XScale ports no longer
+  touches the divisor, FCR or MCR at all (only LCR 8N1 + IER.UUE).
+* **Why (screen):** the kernel's `"frame buffer"` area
+  (`frame_buffer_console_init_post_vm()`) uses the default
+  `map_physical_memory()` type, `B_UNCACHED_MEMORY`, which the M0 layer keeps
+  as PMA = cacheable RAM. Nothing switches it to write-combining (the earlier
+  entry assumed it would), and the cbo flusher was skipped whenever Svpbmt
+  was available. So splash icons (and a KDL screen) stay in the CPU caches.
+* **Fix (screen):** `boot_splash_set_stage()` cleans the icon rectangle with
+  `cbo.clean` after drawing; the frame buffer console cleans each glyph,
+  cursor, scroll and clear (so a panic in KDL reaches HDMI); the 20 Hz cbo
+  flusher now runs on non-coherent SoCs even with Svpbmt. All no-ops without
+  Zicbom (JH7110 unchanged).
+* **Why it stops at icon 4 (believed, to confirm on serial):** there is no
+  disk driver for the K1 yet. Its SD/eMMC hosts are SDHCI on the fdt bus
+  (`spacemit,k1-sdhci`); Beacon's `sdhci` only attaches to PCI/ACPI and
+  always uses SDMA, which on the non-coherent K1 needs cache maintenance
+  (M1). USB is DWC3, also unsupported. `vfs_mount_boot_file_system()` waits
+  15 s and panics "did not find any boot partitions"; on the K1 it now prints
+  a plain line first: `K1: no boot volume: no disk driver for this board yet`.
+* **Trace lines:** K1-only `K1: ...` dprintfs in `main.cpp` (kernel entry,
+  vm init, modules, smp, timer, threads, vfs, waking harts, main2, stages
+  1-7, boot volume mounted).
+* **Files:** `src/system/boot/platform/efi/dtb.cpp`,
+  `src/system/kernel/arch/generic/debug_uart_8250.cpp`,
+  `src/system/kernel/main.cpp`, `src/system/kernel/fs/vfs_boot.cpp`,
+  `src/system/kernel/boot_splash.cpp`,
+  `src/system/kernel/debug/frame_buffer_console.cpp`,
+  `src/system/kernel/arch/riscv64/arch_platform.cpp`.
+
+## SpacemiT K1: M1 (SD card as the boot volume)
+
+### The K1 SD slot is SDHCI on the FDT bus with vendor quirks; drive it with PIO first (2026-12-07) — pending (image test-k1-m0-2026-12-08-m1, not yet on a board) — **0.7.1 status: confirmed on hardware (Orange Pi RV2, m1f: SD card is the boot volume)**
+* **Seen:** RV2 boot of 2026-12-07 stopped at "K1: stage 4: mounting the
+  boot volume" / "vfs_boot: no boot partition yet": no disk driver. The SD
+  host is SDHCI (`ky,x1-sdhci` in the RV2 vendor U-Boot DT, sdhci0 @
+  0xd4280000, PLIC 99; `spacemit,k1-x-sdhci` on the Jupiter;
+  `spacemit,k1-sdhci` in mainline). Haiku's `sdhci` add-on only attaches
+  via PCI/ACPI, always uses SDMA on raw physical addresses (no cache
+  maintenance; wrong on the non-coherent K1), and enables preset values on
+  spec 3.0+ controllers, which the K1 does not support.
+* **K1 facts (Linux `sdhci-of-k1.c`, `ccu-k1.c`):** capabilities base clock
+  is broken (use the SDH "io" clock: APMU `SDHx_CLK_RES_CTRL` @ 0xd4282800
+  + 0x54/0x58/0xe0, div bits 10:8 (+1), mux bits 7:5, gate bit 4; U-Boot DT
+  `clk-src-freq` = 204.8 MHz); card detect is a GPIO (GPIO80), so the
+  SDHCI CD state is not trusted; timeout value broken (use 0xE); after a
+  full reset set PHY_CTRL(0x160) FUNC_EN|PLL_LOCK, PADCFG(0x178) drive 4 +
+  RX bias, LEGACY_CTRL(0x10C) pad clock on, and OP_EXT(0x108)
+  OVRRD_CLK_OEN|FORCE_CLK_ON for SD slots (MMC_CTRL(0x114) card mode for
+  eMMC); set TX_CFG(0x11C) TX_INT_CLK_SEL before clock changes up to SDR50.
+* **Fix:** new GPL-2.0-only add-on `busses/mmc/sdhci_k1`: FDT attach to the
+  three K1 compatibles (K1-only, JH7110 unaffected; Haiku's MIT `sdhci`
+  untouched), PIO through the buffer data port with a bounce buffer (no
+  DMA: no cache ops, no 2 GiB limit), polled completion, base clock = max of
+  DT and decoded APMU rate (never overclocks), card-detect test level forced
+  if the SDHCI sees no card, 3.3 V default speed only (400 kHz then 25 MHz).
+  eMMC slot skipped for now. `K1: sdhci:` trace lines, and vfs_boot lists
+  all disks and partitions on the K1 (`K1: disk ...`).
+* **Next for speed:** SDMA/ADMA2 with Zicbom clean/invalidate and buffers
+  below `dmaLimit`, high-speed (50 MHz) via CMD6.
+* **Files:** `src/add-ons/kernel/busses/mmc/sdhci_k1/*`,
+  `src/add-ons/kernel/busses/mmc/Jamfile`, `build/jam/packages/Haiku`
+  (module + boot module link, `@riscv64`),
+  `src/system/kernel/fs/vfs_boot.cpp`.
+
+### First run of sdhci_k1 froze the RV2 on the first controller store; default to U-Boot's set-up and 32-bit stores (2026-12-07) — pending (image test-k1-m0-2026-12-08-m1b)
+* **Seen:** with the M1 image the controller was found (version 0x2 =
+  SDHCI 3.00, firmware clock ctrl 0x307 = running, ~34 MHz from 204.8 MHz,
+  APMU and DT both 204.8 MHz, caps base clock 0), then the board froze: no
+  timeout message, no panic, splash stuck. The first store after those
+  lines was an 8-bit SRST_ALL at 0x2f, followed by the Linux vendor quirk
+  stores. Every wait loop there was bounded, so the CPU hung inside a bus
+  access (or the reset took the bus down), not in a loop. Which of the two
+  (narrow store vs. full reset/vendor writes) is not known yet.
+* **Fix (workaround):** by default no SRST_ALL and no vendor stores (U-Boot
+  already set up pads/PHY/clock to load our loader through this slot), only
+  a CMD+DAT line reset; U-Boot's power and SD clock kept through init; all
+  MMIO stores 32-bit aligned. Each step and each store is traced with its
+  offset ("K1: sdhci: ... write 0x.. <- 0x.." / "done"), so a new freeze
+  names the register. The Linux path stays behind `k1_full_reset on`.
+* **Files:** `src/add-ons/kernel/busses/mmc/sdhci_k1/SdhciK1.cpp`,
+  `SdhciK1.h`, `kernel_interface.cpp`, `README.md`.
+
+### K1 SDHCI: a 32-bit store of 0xffffffff to the interrupt status register (0x30) froze the hart (2026-12-08) — workaround pending (image test-k1-m0-2026-12-08-m1c)
+* **Seen (M1b, RV2 08:01):** with 32-bit-only stores, CMD+DAT reset, 0x38 <- 0 and
+  0x34 <- 0x1ff0033 all completed and read back; the next store, the common
+  "clear everything" 0x30 <- 0xffffffff, never returned (no trace line after it,
+  board frozen). So this IP does not take writes to the read-only/reserved bits
+  of 0x30 (bit 8 card interrupt, 14:9, 15 error summary, 31:27 vendor), or that
+  store triggers something that wedges the bus. Linux never writes ~0 there
+  (it writes back the bits it read), which is why mainline works.
+* **Fix:** `_ClearStatus()`: read 0x30, write back only `read & wanted &
+  0x07ff00ff` (normal 7:0, errors 26:16), skip the store when nothing is set.
+  No 0xffffffff store anywhere in the driver. The first clears are traced.
+* **Also checked:** PLIC routing. Haiku enables a source only when a handler
+  is installed; sdhci_k1 installs none and signal enable is 0, so not an IRQ
+  storm. (Haiku does not clear PLIC enables left by firmware; harmless while
+  priorities stay 0.)
+* **File:** `src/add-ons/kernel/busses/mmc/sdhci_k1/SdhciK1.cpp`, `SdhciK1.h`.
+
+### K1: firmware-left PLIC state is now cleared, and unexpected claims are masked; freezes look asynchronous (2026-12-08) — pending (image test-k1-m0-2026-12-08-m1d)
+* **Seen (M1c, RV2 10:58):** with a masked 0x30 clear the log stopped in the
+  middle of a trace line ("... step 3 cle"), ~20 ms after the CMD+DAT reset and
+  a few ms after 0x34 <- 0x1ff0033, like M1b. Haiku's dprintf runs with
+  interrupts off, so an S-mode IRQ cannot cut a line; an unhandled PLIC claim
+  only prints "unhandled io interrupt N" and completes (no masking), and no
+  such lines appear. A mid-line stop therefore points at the bus/hart wedging
+  (e.g. the UART store stalling) or an M-mode event, not at a register access
+  that never returns. U-Boot left host control 0x1e (4-bit, HS, ADMA2 64).
+* **Change:** on the K1 only, `arch_int_init()` reports and clears all
+  firmware-left S-context enables and all non-zero source priorities (1..159,
+  vendor riscv,ndev 159; priority is global, so M contexts are neutralised
+  too), keeps a bitmap of sources the kernel enabled, and masks + traces any
+  claimed source not in it. JH7110 path unchanged. sdhci_k1 prints U-Boot's
+  DMA state (SDMA/ADMA address, ADMA error, transfer-active bits) and three
+  "alive" lines ~1 ms apart after the reset and after the status-enable store.
+* **Files:** `src/system/kernel/arch/riscv64/arch_int.cpp`,
+  `src/add-ons/kernel/busses/mmc/sdhci_k1/SdhciK1.cpp`, `SdhciK1.h`.
+
+### K1: the boot freezes a roughly fixed time after stage 3, with or without the SD driver (2026-12-08) — under investigation (diagnostic images test-k1-m0-2026-12-08-m1e-a / -b)
+* **Seen:** m1/m1b/m1c/m1d each stopped later in the sdhci_k1 init sequence
+  the more serial lines were added before it (M1d with six extra 1 ms-spaced
+  lines got two steps further), and the M0b image without any SD driver
+  stopped mid-line in "vfs_boot: no boot partition yet, waiting fo..." and
+  never reached the 15 s panic. So the stop is time-based and not caused by
+  sdhci_k1 register accesses (the M1b/M1c "fixes" for 0x30 were probably not
+  needed; they are kept because they are harmless and match Linux).
+* **Suspects:** (a) the 20 Hz cbo.clean frame-buffer flusher / cbo use in
+  general, (b) the secondary harts once scheduled, (c) timer, (d) watchdog
+  (unlikely: no reset seen).
+* **Diagnostics:** `headers/private/kernel/arch/riscv64/beacon_k1_diag.h`
+  (K1-only compile-time switches): heartbeat thread "K1: hb <ms> cpu <n>"
+  every 50 ms for 30 s and per-hart idle-loop marks (`main.cpp`); NO_CBO
+  forces the kernel cache-ops back end off (`arch_memory_attr.cpp`);
+  SINGLE_HART makes the loader start only the boot hart (`arch_smp.cpp`,
+  `arch_dtb_is_k1()` in `arch_dtb.cpp`). m1e-a = NO_CBO, m1e-b = SINGLE_HART.
+
+### K1: kernel timer interrupts never arrived (snooze never returned); timer path is now tested at boot and chosen per K1 (2026-12-08) — fix pending (image test-k1-m0-2026-12-08-m1f) — **0.7.1 status: ROOT CAUSE confirmed on hardware (Orange Pi RV2, m1f): the SBI TIME path never interrupts on the K1 kernel; Sstc (stimecmp) is chosen**
+* **Seen (M1e-a, RV2 11:30, cache ops off):** exactly one heartbeat
+  ("K1: hb 12795 cpu 4"), every hart reached its idle loop, the boot thread
+  went on through busy-wait spin() calls and stopped at the first snooze()
+  in sdhci_k1 step 5. The heartbeat value is ms of `system_time()` (12.8 s
+  after power-on at 24 MHz), so rdtime and the 10->24 MHz timebase override
+  are consistent (kernel `arch_cpu_init` / `arch_init_timer` both use
+  `arch_args.timerFrequency`, which the loader sets after the override).
+  So timed wakeups (timer interrupt -> thread wake, possibly the IPI to the
+  target hart) never happen on the K1. This also explains M0b's 15 s
+  vfs_boot wait that never ended, and why the earlier "freezes" moved with
+  the number of trace lines.
+* **What the stock code does:** `arch_timer.cpp` arms with SBI TIME
+  set_timer (EID 0x54494D45) on every hart, the trap handler disarms with
+  set_timer(UINT64_MAX); `sie.STIE` is set per hart in
+  `arch_cpu_init_percpu()` and on each arm. The K1 vendor OpenSBI is 1.3:
+  it detects Sstc by a trapping stimecmp read (priv >= 1.12) and then sets
+  menvcfg.STCE and implements set_timer as a direct stimecmp write
+  (`lib/sbi/sbi_timer.c`), else CLINT mtimecmp + STIP injection. It also
+  sets mie.MTIP unconditionally after a set_timer (a known 1.3 quirk that
+  costs one spurious M trap with a stale mtimecmp). The vendor DT's
+  riscv,isa is plain "rv64imafdcv", so the kernel cannot learn Sstc from
+  the DT. Which part fails on the board is not yet known: the new traces
+  below decide it in one run.
+* **Change (K1 only, `socId == kRiscvSocK1`; JH7110 untouched):**
+  `arch_init_timer()` probes SBI (spec version, TIME / IPI / legacy timer
+  extensions), reads stimecmp through a private trap vector, then with
+  interrupts off tests each path by arming 1 ms ahead and polling sip.STIP
+  (must clear on disarm, rise 0.5-5 ms after arming, clear again): Sstc
+  stimecmp writes, SBI TIME, legacy SBI set_timer. Preference: stimecmp
+  (what mainline Linux uses on Sstc harts), then SBI TIME, then legacy.
+  `main.cpp` then runs a real delivery test on the boot hart before the
+  scheduler starts (interrupts on for up to 10 ms with only STIE enabled;
+  the normal trap path must count it); if the chosen path does not trap,
+  the other passing paths are tried. Non-boot harts re-check stimecmp in
+  `arch_cpu_init_percpu()` and fall back to SBI TIME if it traps there.
+  The trap handler disarms with the chosen path. Traces: first 3 set-timer
+  calls per hart (deadline vs now), first 3 timer IRQs per hart, first 3
+  software interrupts per hart and the first 8 IPI sends with the SBI error.
+* **Files:** `src/system/kernel/arch/riscv64/arch_timer.cpp` (MIT),
+  `arch_int.cpp`, `arch_smp.cpp`, `arch_cpu.cpp`, `src/system/kernel/main.cpp`,
+  new `headers/private/kernel/arch/riscv64/beacon_k1_timer.h`.
+* **Reading the M1f log:** all three tests FAIL -> the S-timer never
+  reaches sip (firmware/mideleg problem); a test PASSes but "timer delivery
+  ... NO TRAP" -> trap delivery (sstatus.SIE/sie/stvec) problem; delivery
+  TRAP but heartbeats still stop -> look at the "K1: ipi" lines (the wakeup
+  IPI to the hart that should run the thread).
+
+## SpacemiT K1: M2 (USB host: keyboard and mouse)
+
+### K1 USB is a DWC3 behind a vendor glue node; bring it up in Linux order with its two PHYs and the board's hub GPIOs (2026-12-08) — pending (image test-k1-m0-2026-12-08-m2, not yet on a board) — **0.7.1 status: confirmed on hardware (Orange Pi RV2, m2: keyboard + mouse)**
+* **Seen (from the trees and the U-Boot log):** the DT Beacon boots with
+  (RV2 vendor U-Boot) has `ky,x1-dwc3` (Jupiter: `spacemit,k1-x-dwc3`) with
+  a `snps,dwc3` child at 0xc0a00000, PLIC 125, `dr_mode = "host"`, PHYs
+  `ky,usb2-phy` @ 0xc0a30000 and the PCIe-port-A combo PHY @ 0xc0b10000
+  (mode select bit 3 of APMU 0xd4282910). U-Boot finds 5 devices on the
+  DWC3 bus (root hub, the GL3510's USB 2 and USB 3 halves, keyboard,
+  mouse) and only its root hub on `ky,mv-ehci`, so the USB-A ports are all
+  behind the DWC3. Board power: `ky,usb-hub` nodes with `vbus-gpios`
+  (RV2: GPIO123, GPIO79); the Jupiter's `spacemit,usb-hub` also has
+  `hub-gpios` (123 enable, 124 reset, active-low in mainline) and
+  `regulator-force-boot-off`, i.e. U-Boot switches the hub off before the OS.
+* **Fix:** new GPL add-on `busses/usb/dwc3_k1`: APMU clock/reset (CLK_USB30
+  bit 8, RESET_USB30_AHB/VCC/PHY bits 9-11 = 1 when released, PCIe0 global
+  reset bit 8 = 0 when released), hub/VBUS GPIOs from the DT, DWC3
+  GUSB2PHYCFG/GUSB3PIPECTL quirks (UTMI 8-bit, SUSPHY off, ENBLSLPM off,
+  U2_FREECLK_EXISTS off, DISRXDETINP3, DEPOCHANGE off), USB 2 PHY PLL
+  (24 MHz divider 0xbec4, wait PLL_RDY), combo PHY USB 3 mode + PLL lock,
+  GCTL host role, then the MIT xhci add-on attaches through the
+  `xhci_platform` fixed-child pattern of `cdns3_jh7110`. DWC3/xHCI registers
+  are read only after the APMU word shows the clock on and the resets
+  released (a gated access can hang the bus); an xHCI firmware left running
+  is halted before the reset cycle. Not a boot module, so it attaches at
+  the post-boot-volume re-probe and cannot break the SD boot. Settings
+  `k1_usb off` / `k1_usb_no_reset on` in `kernel/drivers/dwc3_k1`.
+* **Files:** `src/add-ons/kernel/busses/usb/dwc3_k1/*`,
+  `src/add-ons/kernel/busses/usb/Jamfile`, `build/jam/packages/Haiku`.
+
+### Non-coherent USB DMA on the K1: rings, contexts and bounce buffers mapped Svpbmt NC; physical transfers get cache flushes (2026-12-08) — pending (image test-k1-m0-2026-12-08-m2) — **0.7.1 status: confirmed on hardware (Orange Pi RV2, m2)**
+* **Why:** the USB stack allocates every controller structure (DCBAA,
+  scratchpads, ERST/event ring, command ring, device/input contexts,
+  transfer rings, TD bounce buffers) with `create_area(...,
+  B_32_BIT_CONTIGUOUS)`, i.e. ordinary cached RAM. On the K1 the DWC3 does
+  not snoop the caches, so the controller would read stale TRBs and the CPU
+  stale events. Note for anyone reusing Beacon's memory layer: on K1 M0
+  `B_UNCACHED_MEMORY` is still PMA (cacheable for RAM); only
+  `B_WRITE_COMBINING_MEMORY` gives PBMT NC.
+* **Fix:** new kernel helpers in `arch_memory_attr`:
+  `riscv_dma_area_uncached(area, who)` calls `vm_set_area_memory_type(area,
+  0, B_WRITE_COMBINING_MEMORY)` when the loader reported non-coherent DMA
+  and Svpbmt (RISCV64VMTranslationMap::Protect() flushes each page's lines
+  as it turns NC, so the zeroing done through the cached physical map is
+  written back first); `riscv_cache_flush_physical_range()` (cbo.flush via
+  the physical map), `riscv_dma_non_coherent()`, `riscv_soc_is_k1()`.
+  `Stack::AllocateArea()` and `PhysicalMemoryAllocator` call the first
+  right after `create_area()` (no-op on coherent SoCs: JH7110 unchanged).
+  The xHCI driver flushes over `generic_io_vec` buffers of physical
+  transfers before queueing and again after IN completions. Choice (a)
+  over cbo maintenance around every hand-off: rings are polled/updated in
+  place by both sides, which per-access cache ops would make fragile.
+  NC memory is RVWMO main memory, so the existing `fence ow, ow` before
+  doorbell writes still orders TRB stores. DMA stays below 2 GiB (DWC3
+  reach) through the loader's `dmaLimit` reservation.
+* **Traces (K1 only):** "K1: dma: <area>: area N mapped non-cacheable
+  (Svpbmt NC): No error" for the first areas; "K1: usb: xhci version ...,
+  N root ports", "root port N: PORTSC ...", "device enumerated: VID:PID
+  ...", "HID attached: VID:PID handler N -> /dev/input/...".
+* **Files:** `src/system/kernel/arch/riscv64/arch_memory_attr.cpp`,
+  `headers/private/kernel/arch/riscv64/arch_memory_attr.h`,
+  `src/add-ons/kernel/bus_managers/usb/Stack.cpp`,
+  `src/add-ons/kernel/bus_managers/usb/PhysicalMemoryAllocator.cpp`,
+  `src/add-ons/kernel/busses/usb/xhci.cpp`,
+  `src/add-ons/kernel/drivers/input/usb_hid/Driver.cpp`.
+
+## SpacemiT K1: M3 (Wi-Fi: AP6256 / BCM43456 on the RV2's SDIO slot)
+
+### The RV2 Wi-Fi is on sdhci1 (0xd4280800), which the RV2 U-Boot DT leaves disabled and empty: bring it up from scratch (2026-12-08) — pending (m3b ran on the RV2 2026-12-08 without attaching, see the next entry; retest with m3c) — **0.7.1 status: confirmed on hardware (Orange Pi RV2, m3c: bwfm chip 4345 rev 9, DHCP)**
+* **Seen (from the trees):** the DT Beacon boots with (Orange Pi
+  `u-boot-orangepi` `v2022.10-ky`, `x1.dtsi`) has `sdhci1: sdh@d4280800`
+  (`ky,x1-sdhci`, PLIC 100) with `status = "disabled"` and no board
+  properties, so U-Boot never clocks it, muxes its pins or powers the
+  module. The board facts are only in Orange Pi's vendor Linux DT
+  (`linux-orangepi` `orange-pi-6.6-ky`, `x1_orangepi-rv2.dts`): 4-bit,
+  non-removable, `no-mmc` + `no-sd`, `vqmmc-supply = <&dcdc_3>` (1.8 V max,
+  always on), pins `pinctrl_mmc2` = GPIO15..20 in MUX_MODE1, pull-up, 1.8 V
+  drive 2; `wlan-pwrseq` `regon-gpios = <&gpio 67 GPIO_ACTIVE_HIGH>`,
+  `hostwake-gpios = <&gpio 66 ...>`; no `32k_out` pad (the 32 kHz LPO is on
+  the board). Mainline's `k1-orangepi-rv2.dts` has no Wi-Fi node. Naming
+  trap: in these DTs eMMC is `sdhci2` @ 0xd4281000 and the SD slot `sdhci0`
+  @ 0xd4280000.
+* **Fix (design):** `busses/mmc/sdhci_k1` gets a second module,
+  `sdhci_k1/sdio/driver_v1` (m3b called it `sdhci_k1/sdio_v1`, see the next entry), with the MMC bus manager's SDIO hooks
+  (`execute_buffer_command`, `set_sdio_irq_semaphore`, `enable_sdio_irq`,
+  `power_cycle`). The SD module keeps them NULL, so the SD slot (boot
+  volume) is driven exactly as before (no CMD5 probe there). The SDIO
+  module attaches to a K1 node with `no-sd` + `no-mmc`, or to 0xd4280800 on
+  an RV2 (root `xunlong,orangepi-rv2`, or `ky,x1` with "orangepi-rv2" in
+  `model`) whatever its status. `init_driver` only stores the configuration;
+  a thread started from `set_scan_semaphore` does the rest, so a K1 bus
+  hang there cannot stop the device manager while it probes the boot disk
+  (sdhci_k1 is a boot module):
+  1. APMU 0xd4282858 (SDH1_CLK_RES_CTRL): gate bit 4 on, mux 0 (PLL1/6 =
+     409.6 MHz) with divider field 1 (/2) = 204.8 MHz, FC bit 11 set and
+     polled clear (<= 10 ms, as Linux `ccu_mix`), reset bit 1 = 1
+     (released). Kept if already running. Only then is any SDHCI register
+     read (a gated K1 peripheral can hang the bus).
+  2. Pads GPIO15..20 = 0xd041 under the vendor function mask 0xff77 (MFPR
+     at 0xd401e000 + (pin + 1) * 4). These pins are in no switchable IO
+     power domain (Linux `pinctrl-k1.c`), so no AIB/ASAR unlock writes.
+  3. CMD+DAT reset (no SRST_ALL by default; it was never proven safe on the
+     K1), the Linux K1 reset quirks for a no-mmc host (PHY_FUNC_EN |
+     PLL_LOCK, pad drive 4 + RX bias, pad clock on, OVRRD_CLK_OEN |
+     FORCE_CLK_ON, TX internal clock), host control 2 1.8 V signalling
+     (Linux `spacemit_sdhci_set_uhs_signaling()` sets SDHCI_CTRL_VDD_180 on
+     every host without `no-sdio`), bus power 3.3 V bit, 400 kHz, card
+     detect forced through the test level.
+  4. WL_REG_ON (GPIO67) low 50 ms, high, wait 200 ms (K1 GPIO: GPSR/GPCR
+     then GSDR, all write-1 registers, so other pins of the bank are never
+     disturbed), then CMD52 I/O reset, CMD0, CMD8, CMD5 up to 25 x 20 ms;
+     without an answer, one more power cycle (500 ms off), then one try with
+     the other 1.8 V setting.
+  CMD53 byte and block mode is PIO with any block size up to the
+  capabilities' max block length; multi-block CMD53 sets the multi bit
+  without auto CMD12; a CMD52 write to CCCR ABORT uses the SDHCI abort
+  command type (spec 2.2.7). The card interrupt is polled: a host thread
+  reads SDHCI status bit 8 every 1 ms while armed, masks it through the
+  status enable and releases the bus manager's semaphore, as an ISR would
+  (same idea as the VF2 Lite's dw_mmc polling); signal enable and PLIC 100
+  stay off. The bus manager runs SDIO at 25 MHz = 20.48 MHz from 204.8 MHz.
+* **Firmware/NVRAM:** the image's `brcmfmac43456-sdio.{bin,clm_blob,txt}`
+  are used unchanged. Orange Pi ships an RV2 NVRAM
+  (`orangepi-xunlong/firmware`, `nvram_ap6256.txt-orangepirv2`): the AP6256
+  V1.4 file with one tuned 5 GHz power line (`maxp5ga0`); V1.4 differs from
+  Beacon's V1.1 in RF tables, `ccode=DE` and `btc_mode`. Same 37.4 MHz
+  crystal, so V1.1 should work; the RV2 file is not shipped (licence as
+  unclear as V1.1). To try it, copy it to
+  `/system/non-packaged/data/firmware/broadcomfullmac/brcmfmac43456-sdio.txt`.
+* **Files:** `src/add-ons/kernel/busses/mmc/sdhci_k1/` (SdhciK1.{h,cpp},
+  kernel_interface.cpp, new K1Board.{h,cpp}, Jamfile, README.md,
+  THIRD_PARTY.md).
+
+### A device-manager driver module name must end in "/driver_v1", or the module is never asked (2026-12-08) — cause confirmed on the RV2 (m3b), fix pending (m3c) — **0.7.1 status: ROOT CAUSE confirmed on hardware (Orange Pi RV2, m3c)**
+* **Seen:** RV2 boot of m3b (13:01): SD boot, USB HID and the heartbeat all
+  fine, but not one line from the new SDIO module: its `supports_device()`
+  was never called, although the add-on file (also the boot module) exports
+  it in `modules[]` and the FDT bus publishes the disabled sdhci1 node.
+* **Why:** `device_node::_FindBestDriver()` lists candidates with
+  `open_module_list_etc(path, "driver_v1")`, and `match_iterator_suffix()`
+  in `module.cpp` keeps only names whose last component is exactly
+  `driver_v1`. The second module was named `busses/mmc/sdhci_k1/sdio_v1`.
+  A second driver module in one add-on works, but each name has to end in
+  `/driver_v1`.
+* **Fix:** renamed to `busses/mmc/sdhci_k1/sdio/driver_v1` (the module
+  loader still finds it in the `busses/mmc/sdhci_k1` file by name prefix).
+  Every `supports_device()` decision on a K1 SDHCI node is now traced
+  (`K1: sdhci: sdio_v1 probe mmc@...: 0.0|0.8 (...)` with status,
+  no-sd/no-mmc, sdh1 address and RV2-root results), as is
+  `register_device`.
+* **Files:** `src/add-ons/kernel/busses/mmc/sdhci_k1/SdhciK1.h`,
+  `kernel_interface.cpp`.
+
+## SpacemiT K1: M4 (wired Ethernet)
+
+### K1 EMAC: OpenBSD's ISC smte(4) is a complete permissive driver; vendor U-Boot hands over with the MAC gated and in reset, and its DT lacks the IRQ (2026-12-08) — pending (image test-k1-m0-2026-12-08-m4, not yet on a board) — **0.7.1 status: confirmed on hardware (Orange Pi RV2, m4b)**
+* **Seen (survey + trees):** drivers for the K1 EMAC exist in Linux mainline
+  (`k1_emac`, GPL-2.0), the vendor kernels/U-Boot (GPL), RT-Thread
+  (`eth-k1x-emac.c`, Apache-2.0) and **OpenBSD (`if_smte.c`, ISC, 2026)**;
+  FreeBSD has only the DT bindings, NetBSD/Zephyr nothing. The RV2 vendor
+  U-Boot DT (what an EFI OS gets) has only `ethernet@cac80000`
+  `ky,x1-emac` with **no `interrupts`** (PLIC 131; eth1 = 133),
+  `ctrl-reg 0x3e4`/`dline-reg 0x3e8` (APMU 0xd4282800), `tx-phase 90`/
+  `rx-phase 73` (raw delay-line codes), `phy-mode "rgmii"`,
+  `phy-reset-pin 110`, a PHY node claiming RTL8211F (`001c.c916`), and no
+  MAC address (no ethernet aliases). The mainline RV2 DT says
+  `rgmii-id`, MAC delays 0 and a Motorcomm YT8531. U-Boot's `emac_remove`
+  runs before the OS (DM_FLAG_OS_PREPARE): reset asserted, clock gated.
+* **Why it matters:** touching EMAC registers with the clock gated can hang
+  the bus; an OS that relies on U-Boot's state or on the DT's IRQ fails.
+* **Fix:** native ISC+MIT add-on `drivers/network/ether/k1_emac` based on
+  smte: APMU EMACx_CLK_RES_CTRL bus clock (bit 0) on, reset (bit 1, 1 =
+  released) pulsed and verified before any MAC access; RGMII select, TX
+  clock from the PHY RX clock; IRQ 131/133 by address when the DT has
+  none; PHY found by ID (YT8531 / RTL8211F / generic); vendor DT handled
+  exactly as U-Boot does (delay-line codes, YT8531 delays at reset
+  defaults), mainline DT as smte/ytphy do; YT8531 auto-sleep off; stable
+  locally administered MAC hashed from the DT root when none is given;
+  settings `k1_eth off`, `k1_eth_tx_delay`/`k1_eth_rx_delay`,
+  `k1_eth_phy_delay keep`, `k1_eth_phy_reset off`, `k1_eth_mac`.
+* **Files:** `src/add-ons/kernel/drivers/network/ether/k1_emac/*`,
+  `src/add-ons/kernel/drivers/network/ether/Jamfile`,
+  `build/jam/packages/Haiku`.
+
+### K1 EMAC DMA: packed 16-byte descriptors share cache lines; map rings and buffers Svpbmt NC instead of cache maintenance (2026-12-08) — pending (image test-k1-m0-2026-12-08-m4) — **0.7.1 status: confirmed on hardware (Orange Pi RV2, m4b)**
+* **Seen:** the EMAC descriptor is 16 bytes and the rings are contiguous
+  (no skip field Beacon can rely on), so four descriptors share a 64-byte
+  line; the K1 DMA does not snoop caches and takes 32-bit addresses inside
+  the low-2-GiB DMA window.
+* **Why:** flushing one descriptor's line can write stale CPU data over a
+  neighbour the DMA just completed (U-Boot's x1_emac comments on the same
+  hazard and uses uncached descriptors).
+* **Fix:** one `B_32_BIT_CONTIGUOUS` area for both rings and all packet
+  buffers, checked below 2 GiB and remapped non-cacheable with
+  `riscv_dma_area_uncached()` (the M2 helper); the driver refuses to start
+  DMA if that fails on a non-coherent SoC. Packets are copied in/out;
+  `fence iorw,iorw` between descriptor fields, the OWN bit and MMIO.
+* **Files:** `src/add-ons/kernel/drivers/network/ether/k1_emac/K1Emac.cpp`.
+
+## SpacemiT K1: M5 (audio: Orange Pi RV2 headphone jack)
+
+### K1 audio has complete permissive references: RT-Thread (Apache-2.0) for SSPA I2S + PDMA, OpenBSD smtiic (ISC) for I2C, NuttX es8388 (Apache-2.0) for the ES8323 (2026-12-08) — jack audio reported working on the RV2 (driver state of 13:21 inside image m3c, run 13:31; user confirmation in Netfarer pending); m5 adds only a probe trace — **0.7.1 status: confirmed on hardware (Orange Pi RV2: jack heard, m3c/m6)**
+* **Seen:** the RV2 jack is an Everest ES8323 on I2C2 (0x11) fed by SSPA0
+  (0xd4026000, a PXA SSP in PSP/I2S mode) with pdma0 request 21. The vendor
+  U-Boot DT that Beacon receives has neither the codec nor i2s0 (the block
+  only appears as a disabled spi0 "ky,x1-spi"); only the vendor Linux DT
+  describes the audio card.
+* **Why it matters:** the Linux drivers (vendor ky-snd-i2s.c, es8323.c,
+  mmp_pdma_x1.c, i2c-x1.c) are GPL. RT-Thread's K1 BSP
+  (bsp/spacemit/dm/audio, dma, i2c; Apache-2.0) covers the K1 SSPA, its
+  clocks (APBC 0x80 audio mode, MPMU ISCCR1) and the mmp_pdma engine;
+  OpenBSD's smtiic.c (ISC) is a small polled K1 I2C master; NuttX
+  es8388.c (Apache-2.0) drives a register-compatible codec. Together they
+  give a GPL-free driver.
+* **Fix:** new add-on `drivers/audio/k1_audio` (Apache-2.0 as a whole):
+  binds the 0xd4026000 node whatever its compatible/status, RV2 facts built
+  in (pins GPIO84/85 mux 4, GPIO118-122 mux 3, codec 0x11, earphone switch
+  GPIO79 high: also a USB VBUS line, never driven low), ISCCR1 for MCLK =
+  256 fs (153.6 MHz x 16/200 at 48 kHz, x 147/2000 at 44.1 kHz, BCLK = MCLK/8
+  = 32 fs), 32-bit FIFO word = one S16 stereo frame. Hardware bring-up runs
+  on the first streaming ioctl (media server after login), never on the
+  boot path; settings `k1_audio off`, `dma off`, `pins off`,
+  `i2c_timing off`, `isccr_x2`, `swap_lr`, `codec_reg`.
+* **Note:** RT-Thread programs ISCCR1 with half the vendor Linux MCLK
+  (326/32600 at "64 fs"); the driver follows the Linux values (they match
+  the card's mclk-fs 256) and logs the measured frame rate 2 s into a
+  stream so a 2x clock error is visible (`isccr_x2 on` reproduces RT-Thread).
+* **Files:** `src/add-ons/kernel/drivers/audio/k1_audio/*`,
+  `src/add-ons/kernel/drivers/audio/Jamfile`, `build/jam/packages/Haiku`.
+
+### K1 audio DMA on non-coherent memory: DMA straight over the multi_audio buffers, flushed per exchange; position from DSADR, no interrupt (2026-12-08) — first RV2 run plays (m3c, 13:31), measured-rate line not yet captured — **0.7.1 status: confirmed on hardware (Orange Pi RV2, m6: YouTube audio on the jack)**
+* **Seen:** the media node writes the hmulti buffers through a cached
+  user mapping; the K1 PDMA does not snoop caches and takes 32-bit
+  addresses inside the low-2-GiB window.
+* **Fix:** the buffers are one `B_32_BIT_CONTIGUOUS` area checked below
+  2 GiB; the PDMA loops over it (cyclic ring of 4 KiB descriptors on a
+  Svpbmt-NC page, `riscv_dma_area_uncached()`); at every
+  `B_MULTI_BUFFER_EXCHANGE` the driver flushes (`riscv_cache_flush_physical_range()`,
+  Zicbom) the buffer the node filled since the last exchange, one buffer
+  period before the DMA reaches it. The play position is the channel's
+  current source address (DSADR), polled with a snooze sized to the time
+  left in the buffer, so no PLIC wiring is needed. PIO fallback thread for
+  diagnosis. No copy and no bounce buffer.
+* **Files:** `src/add-ons/kernel/drivers/audio/k1_audio/Engine.cpp`, `K1Pdma.cpp`.
+
+### K1 HDMI audio needs the RCPU firmware: the ADMA is started through an RPMsg "startup" handshake with esos.elf (2026-12-08) — analysis, not implemented
+* **Seen:** HDMI audio on the K1 goes through the "ADMA" (0xc0883800) into
+  the RCPU audio SRAM (0xc08d0400) as IEC-958 subframes, with the HDMI
+  audio enable bit at 0xc0400500 + 0x30. Both vendor Linux adma-ky.c and
+  RT-Thread spacemit-snd-sspa.c boot the RCPU firmware (esos.elf,
+  remoteproc + mailbox) and wait for "startup-ok" from its adma service
+  before the first transfer.
+* **Why it matters:** an OS that only has U-Boot's HDMI framebuffer cannot
+  just program the HDMI audio registers; it needs remoteproc, mailbox and
+  RPMsg first. The display driver is not the blocker.
+* **Next step:** port the RT-Thread K1 rproc/RPMsg pieces (Apache-2.0),
+  then the HDMI audio sink; or test whether the ADMA runs without the RCPU
+  service.
+
+### K1 EMAC first run on the RV2: MAC up, but no PHY answered on MDIO; set the RGMII/MDIO pads and wait 100 ms after the PHY reset (2026-12-08) — fix pending (image test-k1-m0-2026-12-08-m4b) — **0.7.1 status: ROOT CAUSE confirmed on hardware (Orange Pi RV2, m4b: MDIO pads + PHY settle)**
+* **Seen (image m3c = m4 + Wi-Fi fix):** clock/reset, delay line and MAC
+  registers fine (APMU ctrl 0x2007), PHY reset GPIO110 pulsed (pin was an
+  input reading high), then every MDIO address 0-31 returned an empty ID
+  (the MDIO engine completed, so the MAC side ran). U-Boot printed "RGMII
+  interface" (its driver probed) but never used the network on this boot.
+* **Why (two causes, not yet told apart on hardware):** (1) the RGMII/MDIO
+  pads (eth0 GPIO0-14 function 1, GPIO110 function 0) are only set by
+  U-Boot's pinctrl when its driver probes; an OS must not rely on that.
+  (2) The vendor U-Boot waits only 15 ms after releasing the PHY reset;
+  the mainline RV2 DT (YT8531) asks for 100 ms, and MDIO before that sees
+  no PHY.
+* **Fix:** the driver now writes the pinctrl_gmac0/1 pad values itself
+  (MUX_MODE1 | EDGE_NONE | PULL_DIS | PAD_1V8_DS2 = 0x1041, function mask
+  0xff77) and puts the reset pad in GPIO mode, waits at least 100 ms after
+  the reset, and on an empty bus logs the raw PHYSID1 of all 32 addresses
+  (ffff = nobody drives MDIO, 0000 = MDIO stuck low) and retries once with a
+  50 ms + 300 ms pulse. Pad values, GPIO110 direction/level/pad before,
+  during and after the pulse are logged. Setting `k1_eth_pads keep` skips
+  the pad writes.
+* **Files:** `src/add-ons/kernel/drivers/network/ether/k1_emac/K1Emac.{h,cpp}`,
+  `kernel_interface.cpp`.
+
+### K1 EMAC on the Orange Pi RV2: working (2026-12-08) — confirmed on hardware (image test-k1-m0-2026-12-08-m4b)
+* Working on hardware 2026-12-08 13:56, m4b, DHCP OK; PHY is a Motorcomm
+  YT8531 at MDIO address 1 (the vendor U-Boot DT's RTL8211F compatible is
+  wrong); link 1000 full. The cause of the empty MDIO bus (previous entry)
+  was the pads and/or the reset wait; m4b fixes both.
+* Pitfall: the RV2 has two RJ45 jacks; only eth0 (ethernet@cac80000) is in
+  the vendor U-Boot DT. The eth1 jack's PHY is powered by firmware and
+  shows link LEDs and a switch link even though no OS driver runs it, so
+  "link down" with a lit jack usually means the cable is in eth1. On the RV2, eth0 is the jack next to the HDMI connector.
+* TODO (0.7.1): eth1 needs a DT node, pinmux GPIO29-43, PHY reset GPIO115
+  and IRQ 133. *Done in the driver (next entry), pending an image test.*
+
+### K1 EMAC: the Orange Pi RV2's second jack (eth1) is missing from the vendor U-Boot DT; add it from a built-in table on the RV2 only (2026-12-14) — confirmed on hardware (Orange Pi RV2, test-0.7.1-2026-12-14h: link 1000 full, DHCP, 64 MB over SSH, 0% loss; eth0 unchanged; Milk-V Jupiter still shows only eth0)
+* **Seen:** the DT the RV2's SPI U-Boot hands to the OS has only
+  `ethernet@cac80000`; eth1 (the jack farther from HDMI) is EMAC1 at
+  0xcac81000 and is never attached. U-Boot does not mux its pads either.
+* **Sources (survey):** Orange Pi vendor Linux `x1.dtsi` +
+  `x1_orangepi-rv2.dts` (eth1: `ky,x1-emac`, reg 0xcac81000/0x420,
+  interrupts 133, ctrl-reg 0x3ec, dline-reg 0x3f0, pinctrl_gmac1 =
+  GPIO29-43 MUX_MODE1, `emac,reset-gpio` 115 active low, reset delays
+  0/10000/100000 us, ref-clock-from-phy, delay line tx-phase 90 /
+  rx-phase 73, phy-mode rgmii, phy@1); mainline Linux `k1.dtsi` +
+  `k1-orangepi-rv2.dts` agree (IRQ 133, `spacemit,apmu` 0x3ec, mdio
+  reset-gpios K1_GPIO(115), phy@1, YT8531); `ccu-k1.c` /
+  `reset-spacemit-k1.c` give APMU_EMAC1_CLK_RES_CTRL bit 0 / bit 1.
+  OpenBSD smte, RT-Thread and RenkuOS have nothing eth1-specific; FreeBSD
+  and NetBSD have no K1 EMAC driver.
+* **Fix:** on the RV2 only (`beacon_k1_board()`), when the DT has no node
+  named `ethernet@cac81000`, `k1_emac_register_device()` for eth0's FDT
+  node registers a second driver node (attribute `k1_emac/port` = 1) whose
+  configuration comes from a built-in table with the values above
+  (eth0's working vendor-DT path: pads, ≥100 ms PHY settle, YT8531
+  handling). It publishes `/dev/net/k1_emac/1`, gets a MAC derived from the
+  board like eth0 with the low bit set, and its failure leaves eth0 alone.
+  A DT with its own eth1 node (mainline) attaches through the normal path;
+  the Milk-V Jupiter never gets the built-in node. Settings: `k1_eth1 off`,
+  `k1_eth1_mac`, `k1_eth1_tx_delay`, `k1_eth1_rx_delay` (the `k1_eth_*`
+  ones now apply to eth0 only).
+* **Lesson:** a board can have hardware its firmware DT omits; a small
+  per-board table keyed on the DT root identity, used only when the DT
+  has no node, adds it without touching other boards.
+* **Files:** `src/add-ons/kernel/drivers/network/ether/k1_emac/kernel_interface.cpp`,
+  `README.md`, `THIRD_PARTY.md`.
+
+## SpacemiT K1: M6 (all RAM, restart and power-off)
+
+### K1 low-DMA mode held back all RAM above 2 GiB: hold back only [dmaLimit, 4 GiB) and let Haiku's 32-bit restrictions do the rest (2026-12-08) — pending (image test-k1-m0-2026-12-08-m6) — **0.7.1 status: ROOT CAUSE confirmed on hardware (Orange Pi RV2, m6: ~8 GB seen, Netfarer + YouTube, no OOM)**
+* **Seen (RV2, 8 GB, 13:34):** Netfarer start -> "low resource memory", then a
+  kernel page fault (read of 0xffffffc080000000, no area there) and KDL. The
+  kernel had < 2 GB: the loader's M0 low-DMA mode marked every byte at or
+  above 2 GiB as allocated.
+* **Why it was not needed:** K1 DRAM is 0-2 GiB plus 4 GiB and up (2-4 GiB is
+  the MMIO hole; EFI map and DT memory nodes agree). Every K1 bus has an
+  identity 0-2 GiB DMA window (vendor `ky-dram-bus` dma-ranges). Haiku's
+  32-bit restrictions (B_32_BIT_FULL_LOCK/CONTIGUOUS, DMAResource
+  high_address UINT32_MAX) stop at 4 GiB, so with no RAM in 2-4 GiB every
+  32-bit allocation is already below 2 GiB. All K1 DMA users (USB stack
+  areas, xhci TD buffers, usb_disk bounce buffers, k1_emac, k1_audio) are
+  32-bit; sdhci_k1 is PIO through the physical map.
+* **Fix:** the loader holds back only RAM in [dmaLimit, 4 GiB) (0 bytes on
+  the K1), so the guarantee "32-bit = DMA-reachable" survives a board with
+  RAM in that range. K1 trace lines with RAM total, usable, the policy and
+  the physical-map range (loader), and what the kernel's page allocator got
+  (vm init end). The physical map already covered all RAM (lowest to
+  highest RAM byte); the faulting address is KERNEL_BASE + 2 GiB, a dynamic
+  kernel area, not the physical map: most likely a stale reference after
+  low-memory handling, not proven (ip unreadable on the noisy serial).
+* **Files:** `src/system/boot/platform/efi/arch/riscv64/arch_mmu.cpp`,
+  `src/system/kernel/arch/riscv64/arch_vm.cpp`.
+
+### K1 restart/power-off: the RV2 vendor OpenSBI has no system-reset device; write the P1 PMIC over TWSI8, SoC watchdog as fallback (2026-12-08) — pending (image test-k1-m0-2026-12-08-m6) — **0.7.1 status: ROOT CAUSE confirmed on hardware (Orange Pi RV2, m6: restart and power-off work)**
+* **Seen (RV2):** shutdown reached "file systems unmounted, restarting", then
+  nothing until a manual reset. SBI SRST returns on the vendor OpenSBI 1.3
+  (its lib/utils/reset has no SpacemiT driver; upstream OpenSBI added
+  `fdt_reset_spacemit_p1` only in 2026). OpenBSD's smtpmic(4) commit notes the
+  same for K3 firmware and overrides SRST.
+* **Facts:** SpacemiT P1 (spm8821) at I2C address 0x41 on TWSI8
+  (0xd401d800, pads PWR_SCL/PWR_SDA). PWR_CTRL2 0x7e: bit 1 SW reset, bit 2
+  SW shutdown (Linux spacemit-p1-reboot, OpenBSD smtpmic, OpenSBI, vendor
+  U-Boot). The vendor U-Boot's `reset` also sets bit 2 of the "alive"
+  register 0xab (SYS_REBOOT_FLAG) first. APBC_TWSI8_CLK_RST (APBC 0x20) is
+  write-only and reads 0 (Linux ccu-k1.c): write 0x3. SoC watchdog
+  0xd4080000: unlock 0xbaba/0xeb10 at 0xb0/0xb4 before each write, WSR 0xc0
+  = 0, WMR 0xbc = 1 (256 Hz ticks), WMER 0xb8 = 3, WCR 0xc8 = 1, MPMU_APRR
+  (0xd4051020) bit 4 lets it reset the chip; clocks MPMU_WDTPCR 0x200 bits
+  0-1, reset bit 2.
+* **Fix:** `arch_k1_restart.cpp` (ISC AND MIT; polled TWSI master from
+  OpenBSD smtiic.c via Beacon k1_audio) runs right before SRST with
+  interrupts off: P1 read-modify-write (3 attempts, 1 s wait), then on a
+  restart the watchdog (2 s), then SRST as before. Registers are mapped at
+  boot; no I2C traffic at boot. Settings `beacon_k1_no_pmic`,
+  `beacon_k1_no_wdt`. JH7110 path unchanged.
+* **Traces:** "K1: restart: paths: ...", "K1: restart: P1 PWR_CTRL2 = 0x..,
+  writing 0x.. (SW reset|SW shutdown)", failures name the step.
+* **Files:** `src/system/kernel/arch/riscv64/arch_k1_restart.cpp`,
+  `arch_cpu.cpp`, `Jamfile`.
+
+## SpacemiT K1: M7 (GPU, IMG BXE-2-32)
+
+### K1 GPU (IMG BXE-2-32): power domain first, or the SoC bus hangs (pending, K1 M7) — **0.7.1 status: confirmed on hardware (Orange Pi RV2, m7: powervr_test all checks passed)**
+
+* **Seen (others):** reading the K1 GPU registers (0xcac00000) while the APMU
+  GPU power domain is off hangs the SoC bus until a power cycle (NoBlobs
+  Imagination_BXE-2-32 docs, experiment E004). U-Boot leaves the domain as it
+  finds it.
+* **Fix:** `powervr_jh7110` (K1 path, `PowerVRDeviceK1.cpp`) powers the
+  domain (APMU+0xd0: SLEEP1, then SLEEP2, then isolation release, ~20 us
+  apart; APMU+0xf0 bit 0 = on), turns on the pll1 tap in MPMU_ACGR, sets
+  gpu_clk (APMU+0xcc: gate 4, mux 20:18, divider 14:12, FC 15), releases
+  reset bit 1, and only then reads CORE_ID. All on the first `open()`, never
+  at boot; every write traced before and after; `k1_gpu false` switches it
+  off. Expected CORE_ID 0x0024001d003400b6.
+* **Files:** `src/add-ons/kernel/drivers/gpu/powervr_jh7110/PowerVRDeviceK1.cpp`.
+
+### K1 GPU sees high RAM 2 GiB lower than the CPU (pending, K1 M7) — **0.7.1 status: confirmed on hardware (Orange Pi RV2, m7)**
+
+* **Seen:** the K1 puts RAM above 2 GiB at CPU physical 0x1_0000_0000; the
+  GPU/VPU/DPU interconnect (vendor x1.dtsi `dram_range1`) maps bus
+  0x8000_0000.. to CPU 0x1_0000_0000.. (the IMG DDK's `phys_cpu2gpu()` in
+  img-rogue/ky/sysconfig.c subtracts 0x8000_0000 at or above 4 GiB).
+  Physical addresses put into GPU page tables unchanged would point the GPU
+  at the wrong RAM (or at I/O) for any client page above 4 GiB.
+* **Fix:** `PowerVRDevice::BusAddress()` (identity on the JH7110) is applied
+  where client pages enter the GPU MMU (`map_buffer()`); firmware memory,
+  page tables and parameter-buffer pages are 32-bit allocations, which the
+  M6 DMA-limit policy keeps below 2 GiB, where bus = CPU address.
+* **Files:** `powervr_jh7110/driver.cpp`, `PowerVRDevice.h`,
+  `PowerVRDeviceK1.cpp`.
+
+### BXE-2-32 vs BXE-4-32: read the features from the firmware header (pending, K1 M7) — **0.7.1 status: confirmed on hardware (Orange Pi RV2, m7)**
+
+* **Seen:** the 0.7 driver hard-codes a BXE-4-32 device description. Decoding
+  the feature bits in both firmware images (rogue_36.29.52.182_v1.fw vs
+  rogue_36.50.54.182_v1.fw, header layout as Linux `pvr_fw_get_device_info()`)
+  shows the BXE-2-32 lacks `tpu_dm_global_registers` and
+  `tpu_cem_datamaster_global_registers`, has 2 ISP IPP pipes (4), 8
+  partitions (10), 2 ISP tiles in flight (4), a smaller common store, and
+  BRN 63553 only (the BXE-4-32 also has 71242). Everything else, including
+  the MIPS firmware processor, LAYOUT_MARS, phys_bus_width 36, SLC 16 KB, 1
+  cluster and FW 1.1 build 6976702, is the same. Mesa 26.2.8's bxe-2-32.h
+  agrees (Mesa needs no change; both cores are "non-conformant", run with
+  PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1 as on the JH7110).
+* **Fix:** `pvr_device_desc_init_bxe_2_32()`: the BXE-4-32 description without
+  `tpu_dm_global_registers` (the compute stream's `tpu_tag_cdm_ctrl` word is
+  then not expected), 2 ISP IPP pipes.
+* **Files:** `powervr_jh7110/rogue/pvr_stream.cpp/.h`, `driver.cpp`.
+
+### Svpbmt: B_UNCACHED_MEMORY is not uncached RAM on the K1 (note, K1 M7)
+
+* **Seen:** `riscv_pte_memory_type_bits(B_UNCACHED_MEMORY)` returns 0 (PMA,
+  so cached for RAM) on purpose; only `B_WRITE_COMBINING_MEMORY` gives
+  Svpbmt NC. A driver that maps client RAM "uncached" with
+  `B_UNCACHED_MEMORY` silently gets a cached mapping on a non-coherent SoC.
+* **Fix:** `powervr_jh7110` maps `POWERVR_BUFFER_UNCACHED` buffers with
+  `vm_set_area_memory_type(..., B_WRITE_COMBINING_MEMORY)` (as
+  `riscv_dma_area_uncached()` does) and drops the flag (cached + synced)
+  without Svpbmt. MMIO stays on plain mappings (NC is idempotent main
+  memory, wrong for registers).
+* **Files:** `powervr_jh7110/PowerVRDeviceK1.cpp`, `driver.cpp`.
+
+## SpacemiT K1: M8 (HDMI audio)
+
+### K1 HDMI audio does NOT need the RCPU firmware: esos.elf's adma service only forwards the ADMA interrupt (2026-12-08) — analysis; driver pending (image test-k1-m0-2026-12-08-m8, not yet on a board) — **0.7.1 status: ROOT CAUSE confirmed on hardware (Orange Pi RV2, m8: HDMI audio heard, no RCPU firmware)**
+* **Seen:** vendor Linux `adma-ky.c` and RT-Thread `spacemit-snd-sspa.c`
+  boot the RCPU firmware `esos.elf` (remoteproc, mailbox, RPMsg) and wait for
+  "startup-ok" from its `adma-service` before starting the HDMI audio DMA
+  ("ADMA", 0xc0883800). This looked like a hard dependency (M5 entry above).
+* **Why:** the esos.elf RT-Thread embeds (sha256 d643349c...8f9f, from
+  Bianbu's /lib/firmware) is not stripped. Its `rpmsg_endpoint_cb` on
+  "startup" writes 1 to 0xc0883880 (ADMA interrupt enable), registers RCPU
+  IRQ 55 and replies "startup-ok"; `adma_irq_handler` reads and clears
+  0xc08838a0 (interrupt status) and, for bit 0, a thread sends "#". Nothing
+  else in esos touches the ADMA, HDMI SSPA, HDMI TX or HDMI audio clock (its
+  embedded DT has no such nodes). Apache NuttX's RCPU port names IRQ 55
+  `SPACEMIT_K1X_RCPU_IRQ_HDMI_ADMA`. So the ADMA interrupt is wired to the
+  RCPU only, and the RCPU is a period-interrupt forwarder; ADMA, SSPA,
+  clocks and the TX enable bit are all programmed by the application CPU in
+  both reference drivers.
+* **Fix:** program the path from the AP and poll the ADMA's live source
+  address (SAR at +0x10, Marvell TDMA layout) for the position. The AP must
+  do what the remoteproc driver's prepare step did as a side effect: audio
+  power domain (APMU+0x378 hardware mode, status APMU+0xf0), PLL1 audio taps
+  (APB_SPARE2 bits 10/11), audio_clk gate + audio subsystem out of reset
+  (APMU+0x14c bits 12; 0,2,3) while ESOS_BOOTUP (0xc088c030) stays 0 so the
+  RCPU core never runs, AON clocks (0xc088c02c = 0xff), then the HDMI audio
+  clock 0xc0882044 = 24.576 MHz / 512 = 48 kHz (value 0x1ff7). No N/CTS or
+  audio infoframe registers exist in either reference driver: only HDMI TX
+  0x30 bit 0. Samples go through the 15 KiB audio SRAM (0xc08d0400) as
+  32-bit words: S16 << 8, V bit 24, C bit 26 in frames 25 and 32, even
+  parity bit 27 over bits 26..0 (vendor; RT-Thread's parity also covers bits
+  30/31), block start bit 30, present bit 31.
+* **Files:** `src/add-ons/kernel/drivers/audio/k1_audio/K1Hdmi.cpp`,
+  `K1HdmiRegs.h`, `Engine.cpp` (HDMI feeder thread, output selector).
+
+### K1: touch the audio subsystem only when the HDMI TX is clocked and the audio domain is up; firmware licence avoided (2026-12-08) — pending (image m8) — **0.7.1 status: confirmed on hardware (Orange Pi RV2, m8)**
+* **Seen:** registers in a powered-off or gated K1 block hang the bus
+  (M1/M7). The HDMI audio path spans three domains: display (HDMI TX,
+  0xc0400500), audio (0xc088xxxx, 0xc08dxxxx) and APMU.
+* **Fix:** read APMU 0x1b8 (HDMI mclk gate bit 0, reset bit 9) before any
+  HDMI TX access, power the audio domain and release its clock/reset before
+  any 0xc088xxxx access, and trace the next block before touching it. If
+  HDMI cannot come up, k1_audio falls back to the headphone output so the
+  media node stays usable. Not booting esos.elf also means Beacon needs no
+  vendor firmware blob: esos.elf carries no licence text (RT-Thread's
+  README asks to "confirm the vendor firmware redistribution terms").
+* **Files:** as above.
+
+
+## SpacemiT K1: M9 (0.7.1: the K1 work on the 0.7 tree, one card for four boards)
+
+### One GPT card for the JH7110 and K1 boards (2026-12-08) — **confirmed on hardware** (0.7.1/0.7.1b boot on the Orange Pi RV2 and on a JH7110 board)
+* **Seen:** K1 vendor U-Boot finds its boot partition by GPT partition
+  *name* (`bootfs`, `k1x.c _load_env_from_blk()`), so the K1 needs GPT;
+  0.7's JH7110 card was MBR.
+* **Fix:** build/scripts/beacon-gpt-image.py turns the finished MBR image
+  into a GPT card with the same entry numbers and physical order: p1 ESP
+  (GPT name `bootfs`: EFI loader, `uEnv.txt`, `env_x1.txt`, `env_k1-x.txt`,
+  `env_k1x.txt`, `fdt/`), p3 the VF2 FAT (`vf2_uEnv.txt`, StarFive U-Boot
+  `bootpart=3`), p2 BFS last. The JH7110 vendor U-Boots (StarFive SDK
+  2021.10 and the Orange Pi 2021.10 fork) come from StarFive's tree, whose
+  own Debian cards are GPT and whose `bootpart=3` is the GPT "image"
+  partition, so GPT is expected to work there; not yet tried on a JH7110
+  board.
+
+### Fill the card on a GPT disk: move the backup header (2026-12-08) — **confirmed on hardware** (Orange Pi RV2: beacon_growfs "done: the boot volume fills the card", /boot 29.0 GiB; JH7110 board: p2 29G)
+* **Seen:** beacon_growfs only knew MBR; on a GPT card the backup header
+  sits at the end of the *image*, not of the card, and the BFS entry cannot
+  grow past `last_usable_lba`.
+* **Fix:** src/bin/beacon_growfs.cpp: for a GPT disk whose last partition
+  is the boot BFS, it writes a new backup entry array + header at the end of
+  the card, then the primary header (new `last_usable_lba`,
+  `alternate_lba`, entry 2 end, CRCs), then the protective MBR size.
+
+### K1 board identification and per-board tables; unknown K1 boards fail safe (2026-12-08) — pending (Jupiter untested)
+* **Seen:** several K1 drivers keyed on RV2 facts (Wi-Fi power pin GPIO67,
+  ES8323 codec on TWSI2, P1 PMIC) or on the RV2 root compatible only.
+* **Fix:** arch/riscv64/arch_k1_board.cpp reads the DT root once
+  (`beacon_k1_board()`: Orange Pi RV2, Milk-V Jupiter, unknown). sdhci_k1
+  has an RV2 and a Jupiter Wi-Fi table (Jupiter: power GPIO67 + WL_REG_ON
+  GPIO116, vendor DT k1-x_milkv-jupiter.dts); k1_audio uses the ES8323 jack
+  only on the RV2 (HDMI everywhere); the P1 restart path runs only on the
+  RV2/Jupiter. dwc3_k1 (hub/VBUS GPIOs) and k1_emac (reset GPIO, phases,
+  PHY address) already take their facts from the DT.
+
+### K1 diagnostics off by default (2026-12-08) — pending
+* Heartbeat (`BEACON_K1_DIAG_HEARTBEAT`) and the bring-up traces
+  (`BEACON_K1_DIAG_TRACE`, beacon_k1_diag.h) default to 0; each K1 driver
+  prints one summary line and errors, and `verbose on` in its settings file
+  (`k1_verbose on` for powervr_jh7110) brings the traces back.
+
+### Milk-V Jupiter first boot (RV2 m8 card): U-Boot env import and an early loader fault (2026-12-08) — analysis; fixes pending
+* **Seen** (serial log `jupiter_2026-12-08_first-boot.log`, CP2102, ~30 %
+  garbled): vendor U-Boot "2022.10spacemit", 16384 MB DDR, SD "Card did not
+  respond to voltage select! -110", mmc_init -95, "Cannot find blk
+  device", "can not get available blk dev", then `## Error: "autoboot" not
+  defined` at the prompt.
+* **Why autoboot was undefined:** the SpacemiT U-Boot (board/spacemit/k1-x/
+  k1x.c, `import_env_from_bootfs()` from `board_late_init()`) loads
+  `env_<CONFIG_SYS_CONFIG_NAME>.txt` (`env_k1-x.txt` on the Jupiter) from the
+  GPT partition **named** `bootfs`, and only after `mmc_init()` of the boot
+  device worked. Here the SD did not initialise, so no env file was read;
+  the environment in use on this board has `bootcmd=run autoboot` but no
+  `autoboot` (SpacemiT's default env defines it in k1-x.env; Milk-V's
+  build or a saved env evidently does not). Our env files
+  define both, so with a working SD init the card autoboots. The SD init
+  failure is a firmware/card matter (the RV2 shows the same on some cold
+  boots); `mmc dev 0` at the prompt worked on retry.
+* **The fault:** booted by hand (`load mmc 0:1 ${kernel_addr_r}
+  EFI/BOOT/BOOTRISCV64.EFI; bootefi ${kernel_addr_r} ${fdtcontroladdr}`), the
+  loader got to `main()`, printed the GPT of the card, and trapped in
+  U-Boot's handler right after "Partition::Scan(): scan child ..." /
+  "check for partitioning_system: GUID Partition Map", i.e. while the GPT
+  module probed the first child partition. On the RV2 the same card goes on
+  to Intel/Intel Extended, mounts BFS and loads the kernel. The reloc-
+  adjusted EPC was negative (not U-Boot code), so the PC was in the loader;
+  TVAL read as zeros. **So it is a loader fault, not the kernel.** Root
+  cause not known yet (the log is too garbled to name the function).
+* **Not the cause (checked):** RAM size. The vendor U-Boot caps `ram_top`
+  at 2 GiB on 8 GB and 16 GB boards alike (`board_get_usable_ram_top()`),
+  so the loader's EFI allocations land in the same 0-2 GiB range on the RV2
+  and the Jupiter; banks are 0-2 GiB + 4-18 GiB, which the K1 low-DMA and
+  physMap code handle (span 18 GiB in a 256 GiB kernel space). The Jupiter
+  U-Boot DT root is `compatible = "spacemit,k1x", "riscv"`, model
+  `"Milk-V Jupiter"`, which the K1 detection (loader) and board id (kernel)
+  match; uart0/PLIC/CLINT/timebase nodes are the same as the RV2's.
+* **Fix (0.7.1 tree, pending):** (1) a loader trap handler on the K1
+  (src/system/boot/platform/efi/arch/riscv64/arch_dtb.cpp,
+  `beacon_loader_trap_install()`): on a fault before the kernel's stvec it
+  prints scause (named), sepc, stval, ra, sp, satp, the loader image base
+  and sepc/ra as `loader+offset` three times, on its own stack. ImageBase
+  is ELF address 0, so `addr2line -f -e boot_loader_efi <offset>` names
+  the function. (2) A run-time trace switch: `setenv bootargs beacon_trace`
+  before `bootefi` (U-Boot passes bootargs as the EFI load options); the
+  loader turns on its K1 trace lines and the trap handler on any board, and
+  passes `beacon_trace true` to the kernel as a safe mode setting, which
+  turns on the kernel's K1 trace lines (`gBeaconK1Trace`,
+  beacon_k1_diag.h). No rebuild needed for bring-up logs.
+
+### K1 USB on the Orange Pi RV2: no devices since 15:15 on 2026-12-08: the onboard GL3510 hub is electrically absent, not a 0.7 software change (2026-12-08, 0.7.1b/0.7.1c) — analysis; physical check pending
+* **Seen:** 0.7.1 and 0.7.1b on the RV2: Ethernet, desktop, timers fine;
+  listusb shows only the XHCI RootHub, on every port the user tried.
+* **First theory, disproven:** 0.7.1b waited 300 ms (and 1000 ms via the
+  `vbus_delay_ms` setting) for hub/VBUS before the xHCI starts, on the
+  idea that the removed bring-up prints had been a hidden delay. No
+  change on the board. The longer default wait is harmless and kept.
+* **Read from the live board** (read-only /dev/misc/mem): xHCI running
+  (USBCMD 0x0d, USBSTS 0, IMAN IE=1, ERST/ERDP set), both root ports
+  PORTSC 0x000002a0 (powered, link RxDetect, **no connect**), DWC3
+  GDBGLTSSM USB 3 state RxDetect, GCTL/GUSB2PHYCFG/GUSB3PIPECTL/USB 2 PHY
+  exactly the values dwc3_k1 logs it wrote and the same as the working
+  m6 boot; GPIO79 and GPIO123 (hub power + VBUS) output high with pads in
+  GPIO function. Nothing is on either root port: the onboard hub, which
+  should always connect, does not even present a receiver. Interrupts are
+  not the problem (no change was ever pending), and the PLIC is fine.
+* **History from the serial logs:** m6 (14:20) and m7 (14:26, 14:33,
+  including one boot right after a PMIC power-off) enumerated the GL3510
+  halves (05e3:0610/0620) plus keyboard and mouse. After the 14:49
+  power-off the card and the serial adapter went to the Milk-V Jupiter
+  and a JH7110 board; **every RV2 boot since shows no hub**: m8 at 15:15
+  (whose xHCI still printed every root port change: none), 0.7.1, 0.7.1b,
+  and 0.7.1b with `k1_audio off`. m8 changed only k1_audio/audio_output.
+  The USB sources of the 0.7.1 tree match the working k1-m0 tree apart
+  from trace gating.
+* **Conclusion so far:** a physical or board-state cause around 14:50
+  (hub power, cabling, power supply, or a PMIC rail that only a full
+  unplug resets), not the software. Test: unplug the RV2 fully for
+  30 s; boot the m7 card (known good). If m7 also shows no hub, it is
+  hardware.
+* **Diagnostic added (0.7.1c):** dwc3_k1 prints a one-line status every
+  second for 12 s after bring-up (`K1: usb: poll Ns: PORTSC … (ccs, pp,
+  pls), USBCMD, USBSTS (eint, pcd), IMAN, LTSSM, GPIO79, GPIO123`);
+  `status_poll off` in kernel/drivers/dwc3_k1 turns it off. File:
+  src/add-ons/kernel/busses/usb/dwc3_k1/dwc3_k1.cpp.
+* **Lesson for other ports:** before diffing drivers, read the port and
+  link registers on the live board; "no connect on any root port,
+  including the onboard hub" points at hardware, not the stack.
+
+### /dev/misc/mem writes hang the calling thread on RISC-V (2026-12-08) — confirmed on hardware (Orange Pi RV2), not fixed
+* **Seen:** writing a register through /dev/misc/mem (dd or perl syswrite)
+  never returns: the thread spins at 100 % in the kernel and ignores
+  kill -9; only a restart clears it. Reads work.
+* **Why (likely):** mem.c maps the target page with B_WRITE_AREA only. A
+  RISC-V PTE with W=1 and R=0 is a reserved encoding, so the store faults,
+  the fault handler sees a writable area and retries forever.
+* **Fix (not applied yet):** map with B_READ_AREA | B_WRITE_AREA in
+  mem_write (src/add-ons/kernel/drivers/misc/mem.c), and/or have the RISC-V
+  translation map add R whenever W is asked for.
+
+## SpacemiT K1: video codec (Arm China Linlon v52_v76 VPU, 0.7.1)
+
+### K1 VPU firmware: tag v2.0.4 is older than the branch head; ship c77a9486 (2026-12-09) — packaging only
+The SpacemiT `k1x-vpu-firmware` repository (BSD-3-Clause) has the tag
+`v2.0.4` and all `k1-bl-v2.1/v2.2.x-release` tags on commit 144f5fd
+(2024-08-29, "v2.0rc4"), while the branch `k1-bl-v2.2.y` head c77a9486
+(2026-10-27) carries a newer `hevcdec.fwb` (218880 -> 218752 bytes) and
+`jpegdec.fwb`. Beacon ships the c77a9486 files (all 16, 4.3 MB, 1.5 MB in
+the hpkg) in `k1x_vpu_firmware` at
+`/boot/system/data/firmware/linlon-v52_v76-80-2/`, with the licence and
+sha256s in PROVENANCE. The repo's `debian/copyright` is an unfilled
+template, so the repo-level LICENSE governs. Fetch only these files with a
+shallow, blob-filtered, sparse checkout (`git clone --filter=blob:none
+--no-checkout --depth 1`, `git sparse-checkout set --no-cone`).
+Files: `build/jam/packages/K1xVpuFirmware`,
+`data/beacon/k1x_vpu_firmware/PROVENANCE`.
+
+### K1 VPU bring-up: power domain APMU+0xa8 (status APMU+0xf0 bit 1), clock/reset APMU+0xa4, then the mvx core reset (2026-12-09) — confirmed on hardware (RV2, image 09b)
+The VPU has no node in the vendor U-Boot DTs (RV2 `x1.dtsi`, Jupiter
+`k1-x.dtsi`) or in mainline `k1.dtsi`, so `linlon_k1` is a legacy driver
+that attaches from `riscv_soc_is_k1()`; on the JH7110 it publishes
+nothing. Bring-up runs at the first open of `/dev/video/linlon/1`, never at
+boot:
+1. power domain SPT_PD_VPU: APMU+0xa8 |= SLEEP1 (bit 2), then SLEEP2
+   (bit 3), then isolation release (bit 1), ~20 us apart; wait for
+   APMU+0xf0 bit 1 (vendor x1-pm_domain.c order; the GPU domain at +0xd0
+   uses the same bits with status bit 0). No VPU register is read before
+   that bit is set: a K1 block accessed while its domain is off hangs the
+   bus (see the GPU entry above);
+2. MPMU_ACGR bit 14 (pll1_d3_819p2) on; APMU+0xa4: reset (bit 0) low, gate
+   (bit 3) on, mux bits 12:10 = 2 (819.2 MHz), divider bits 15:13 = 0, FC
+   bit 21, wait for FC to clear, reset bit 0 high (mainline ccu-k1.c /
+   reset-spacemit-k1.c; Linux mvx sets 819.2 MHz);
+3. read register 0x00: product 0x5662/0x5663 = v52_v76, revision bits
+   15:8 (80), patch bits 7:0 (2), which name the firmware folder
+   `linlon-v52_v76-80-2`;
+4. core reset as Linux `reset_hw()`: RESET (0x50) = 1, wait until CORELSID
+   (0x10) reads 0xf per core (all LSID slots free), CLKFORCE (0x24) = 0.
+   Beacon bounds the wait (100 ms).
+The last close puts the VPU back into reset (domain and clock stay on, as
+for the GPU). Off switch: `k1_vpu false` in
+`~/config/settings/kernel/drivers/linlon_k1`. Test: `linlon_test info`.
+Files: `src/add-ons/kernel/drivers/video/linlon_k1/{driver.cpp,k1_vpu_power.cpp}`.
+
+### K1 VPU decode core: what the Linlon (mvx) firmware needs from a host that is not Linux (2026-12-09) — confirmed on hardware (RV2, image 09b)
+Porting the GPL-2.0 Linux mvx driver (the only driver for this VPU) to a
+kernel without the Linux DMA API showed these rules, which any port needs:
+* **Firmware image.** The whole `.fwb` file from byte 0 (header included,
+  `rasc_jmp` is the first instruction) up to `text_length` goes to VPU VA
+  0x1000 of every core region (protocol v3: core n at n * 16 MiB, 1 MiB
+  long), executable, the same pages for all cores. BSS: one page per bit
+  of `bss_bitmap[0..bss_bitmap_size)` from `bss_start_address`; pages inside
+  `[master_rw_start, +master_rw_size)` are shared by all cores, other set
+  bits get private pages per core. All 16 SpacemiT files are protocol 3.5
+  (`r0p0-00eac0`); h264dec: 67 text pages, 12 private + 24 shared BSS.
+* **Page tables.** PTE = attr << 30 | (bus >> 12) << 2 | access (40-bit
+  bus addresses); L1 entries are attr 0 / access read-only; reserved but
+  unbacked pages map the dummy bus address 0x1000 with access 0, and a VA
+  that already holds a non-zero address counts as taken (the firmware's
+  RPC allocator walks past taken ranges on that). MMU_CTRL of the LSID =
+  PTE(attr 0, L1 bus address, read-write).
+* **Bus addresses on the K1:** RAM below 2 GiB is seen 1:1, RAM from 4 GiB
+  up 2 GiB lower (`phys_cpu2vpu()`); RAM at 2..4 GiB would alias, so refuse
+  it. Everything the VPU reads by DMA (tables, firmware, queues) must be
+  non-cacheable or flushed: Beacon maps it Svpbmt NC, so no `dma_sync` is
+  needed; fences (`fence rw,o`) sit before every register write.
+* **Start sequence** (Linux `fw_initial_setup()`): SET_OPTION watchdog 0,
+  JOB {cores, frames 1}, GO, PING; every request is followed by IRQHOST = 1
+  on the LSID and a job-queue add. SET_OPTION, GO/STOP and FLUSH answers
+  each decrement a pending count; the stream is up when it reaches 0 and
+  STATE_CHANGE said running. JOB_DEQUEUED must be answered with a new JOB.
+  Two IDLE messages in a row: send SWITCH; protocol 3.1+ also wants
+  IDLE_ACK after every IDLE.
+* **Frame buffers** are only handed over after FRAME_ALLOC_PARAM (planar
+  width/height, e.g. 1920x1088) and SEQUENCE_PARAMETERS (planar buffer
+  count), and after the OUTPUT_FLUSH the host sends on SEQUENCE_PARAMETERS
+  has been answered.
+Beacon's port bounds every wait (Linux polls `TERMINATE` forever), resets
+the cores if an LSID does not terminate before freeing its memory, and
+guards against an interrupt storm on PLIC 74. Host check:
+`tools/linlon_host_test.cpp` (33074 checks of tables, firmware mapping and
+queue wrap-around against these rules, with the real firmware files).
+Files: `src/add-ons/kernel/drivers/video/linlon_k1/{linlon_mmu,linlon_fw,linlon_hw,linlon_session,linlon_pool}.cpp`.
+
+### K1 VPU streaming ioctls share the wave511 contract (2026-12-09) — confirmed on hardware (RV2, image 09b)
+`linlon_ioctl.h` version 2 (MIT) keeps the calls, structures and flag
+values of `wave511_ioctl.h` version 7 (STREAM_OPEN, FEED, DECODE,
+GET_FRAME, GET_FRAME_PLANES, FLUSH, INFO; phases, SF_* and frame flags),
+so one FFmpeg wrapper shape serves the JH7110 and the K1. The Linlon
+firmware decodes on its own, so DECODE only waits; bitstream goes in 8
+slots (one FEED fills at most one), PTS travel in `user_data_tag`, which
+the firmware copies from bitstream to frame buffers. Test:
+`linlon_test decode clip.h264 --compare clip.framecrc` (ffmpeg framecrc
+with `-pix_fmt nv12`).
+Files: `src/add-ons/kernel/drivers/video/linlon_k1/linlon_ioctl.h`,
+`src/bin/linlon_test/linlon_test.cpp`.
+
+### K1 VPU on the Orange Pi RV2: bit-exact for every codec tried; 1080p at 92-95 fps through FFmpeg (2026-12-09) — confirmed on hardware (RV2, image 09b)
+`linlon_test` against ffmpeg's software framecrc (`-pix_fmt nv12`), all
+pictures matching:
+| Clip | Pictures | linlon_test | FFmpeg (h264/hevc/vp9_linlon) |
+|---|---|---|---|
+| H.264 1280x720 | 120/120, 150/150 | 102-104 fps | 196 fps |
+| H.264 1920x1080 | 120/120 | 47.3 fps | 94-95 fps |
+| HEVC 1920x1080 | 120/120 | 47.4 fps | 92-93 fps |
+| VP9 1920x1080 (libvpx) | 60/60 | 46.2 fps | 92-94 fps |
+| VP8 1280x720 (libvpx, IVF) | 60/60 | 95.3 fps | (no wrapper) |
+Also matching: FLUSH + restart (seek), GET_FRAME_PLANES (NV12 and I420),
+non-cacheable frames, 4 KiB feeds, 20 stream starts in a row, the polling
+fallback (`k1_vpu_irq false`), and in FFmpeg a 720p -> 1080p resolution
+switch inside one stream (new hardware stream, no software). The firmware
+is running 20-51 ms after STREAM_OPEN; HW id 0x56635002 (v52_v76 r80p2),
+2 cores, 4 LSIDs.
+**The VPU is not the limit at 47 fps.** In `linlon_test` the 1080p rate
+stayed at 47 fps whatever the VPU clock (409.6 MHz = 819.2 MHz), queue
+depth, feed size or interrupt mode, which first looked like a memory
+bandwidth limit. The FFmpeg wrapper on the same board and clips does
+twice that. It feeds one packet (one access unit, marked END_OF_FRAME)
+per FEED and looks at DECODE without waiting while it can feed;
+`linlon_test` fills all 8 input slots with 64 KiB pieces of the raw file
+(or whole IVF frames) and then waits in DECODE. So how the host feeds
+decides the rate; the exact cause in the test loop is not pinned down yet.
+Copy-out of a cached 1080p frame costs 1.4-3 ms (cache invalidation
+0.3 ms): about 15-28 % of a picture's time at 94 fps, so zero copy would
+help somewhat but is not essential. Non-cacheable frame buffers make the
+copy 6.5x slower (9 ms per picture): keep frames cached and invalidate.
+The clock-change "FC not acknowledged" log line (APMU+0xa4 reads 0x200808
+right after the write) is harmless: the FC bit clears once the VPU leaves
+reset (it reads 0x809 later).
+Test clips: `~/beacon/local-build/k1-video_v1/vpu/board-test_v1/`.
+
+### FFmpeg on the K1: hardware H.264/HEVC/VP9 through h264_wave511's fallback slot, JH7110 untouched (2026-12-09) — confirmed on hardware (RV2, image 09b; JH7110 not re-run yet)
+Firefox and the Media Kit open the first decoder `avcodec_find_decoder()`
+(or a walk of `av_codec_iterate()`) gives for a codec id, and that is
+`h264_wave511` / `hevc_wave511`. Adding a K1 decoder in front would put
+an extra layer into the JH7110 path, so instead the Wave511 wrappers'
+software fallback picks `h264_linlon` / `hevc_linlon` when
+`/dev/video/linlon/1` exists (no Wave511 node on the K1) and the plain
+software decoder otherwise, exactly as in 0.7. `vp9_linlon` sits in front
+of `vp9` and opens the software decoder at once when there is no node.
+Both pass the caller's `get_buffer2` down, so the driver copies each
+picture straight into Firefox's texture (or an overlay buffer). Sequence
+changes (adaptive streaming) open a new hardware stream on the same
+descriptor and replay the packets since the last keyframe; pictures shown
+already are dropped by PTS. When building a test clip by concatenating
+two TS files, give the second a larger `-output_ts_offset`: overlapping
+timestamps make that PTS check drop real pictures. A second process gets
+B_BUSY and decodes in software. `BEACON_LINLON=0` forces software.
+Test: `ll_avtest --compare clip_i420.framecrc clip.mp4` (framecrc with
+`-vsync passthrough -pix_fmt yuv420p`).
+Files: `~/beacon/local-build/ffmpeg-media_v2/` (patch
+`patches/ffmpeg-4.3-linlon_v1.patch`, test `avtest/ll_avtest.c`).
+
+### Netfarer does not use the system FFmpeg: it loads its own bundled libavcodec (2026-12-09) — confirmed on hardware (RV2, image 09d)
+Netfarer's launcher puts `/boot/system/apps/Netfarer/lib` first in
+LIBRARY_PATH, and that folder carries its own `libavcodec.so.58`
+(`ffmpeg-wave511_v3`, 2026-12-04, h264_wave511 only), so a new system
+ffmpeg package changes nothing in the browser. On the K1 that copy found no
+Wave511 node and decoded H.264 in software (two libavcodec threads, ~13
+fps at 1080p in a test with the same library), while the overlay worked.
+Fix without a Firefox rebuild: Netfarer 0.2-9 = 0.2-8 with only that file
+replaced by `ffmpeg-wave511_v4` (the v3 tree plus `h264_linlon`; v3's
+wave511dec.c changed only in which "software" decoder its fallback opens,
+h264_linlon when `/dev/video/linlon/1` exists). Same library set as
+Netfarer on the RV2: 1080p H.264 92.7 fps on the Linlon, 120/120 pictures
+bit-exact. The JH7110 keeps the exact 0.2-8 decoder path. Firefox opens
+only libavcodec and libavutil from that folder (the bundled libavformat
+needs libssl.so.1.1, which the image does not have, and is never loaded).
+The Netfarer release script (`nf-release_v1/make_release.sh`, NF_AVCODEC)
+still defaults to the v3 library: point it at
+`ffmpeg-wave511_v4/build/libavcodec/libavcodec.so.58` for later releases.
+
+## SpacemiT K1: display video layer (Saturn DPU, 0.7.1)
+
+### K1 hardware video layer on the Saturn DPU next to U-Boot's desktop; one SoC-neutral overlay device for all boards (2026-12-09) — **confirmed on hardware** (Orange Pi RV2, image 09c; I420/YUY2/crop by registers only)
+Goal: zero-copy video on the Orange Pi RV2 / Milk-V Jupiter as on the
+JH7110 (dc8200_overlay), without taking the desktop away from the EFI GOP
+frame buffer U-Boot set up.
+Facts used (offsets from the HDMI DPU at 0xc0440000; computed with gcc from
+the Linux Saturn bitfield headers, checked against RT-Thread fb-spacemit.c
+and vendor U-Boot spacemit_dpu.c):
+* U-Boot drives one plane only: RDMA3 (0xd80) -> composer 2 (0x4c00) layer
+  0, CTL2 (0x560) = 0x40008 (RDMA3 + output control). RDMA1 (0xb80) and
+  layers 1.. are free. On Saturn-LE, RDMA1 is the channel that reads raw YUV.
+* Commit = write shadow registers, then CFG_READY (0x56c) = 1. The hardware
+  latches at vsync and clears the bit, so "previous commit latched" can be
+  polled without an interrupt. ONLINE interrupt = PLIC 139; status 0x938
+  (write 1 to clear), mask 0x910, bit 0 vsync, bit 9 underflow.
+* RDMA formats: NV12 37, I420 38, YUYV 34, XRGB8888 8 (ARGB8888 4 is the
+  desktop). Plane bases are 34-bit (low word + 2 bits). Crop is a bounding
+  box (start, inclusive end). The CSC is six words of two 14-bit coefficients
+  (Linux spacemit_yuv2rgb_coefs).
+* fbc line memory is shared per RDMA pair (bank 0: RDMA0+1, 44544 bytes;
+  bank 1: RDMA2+3, 35712). Linux gives an odd RDMA with an idle even partner
+  the whole bank from 0, unshared: RDMA1 = start 0, size 1392 units (32 B),
+  map 0. U-Boot never writes FBC_MEM_SIZE; the reset value on the RV2 is
+  0x440 (start 0, 1088 units) for RDMA1 and RDMA3.
+* The DPU MMU TBU for RDMA n is 2n (control at 0x1780 + 2n*0x40). Writing 0
+  bypasses it for contiguous buffers.
+* **Composer layer 0 is the TOP of the z order** (layer 7 the bottom;
+  Linux spacemit_planes.c: hw_pid = n_planes - 1 - i, the primary plane
+  uses layer 7). U-Boot puts its opaque desktop on layer 0. Seen on the
+  RV2 (image 09b): a video layer on composer layer 1 showed nothing,
+  although CTL2 (0x4000a), the layer word (0x3), its rectangle, RDMA1
+  and the pool contents all read back right and CFG_READY cleared. Fix:
+  "on top" = video on layer 0 with the desktop words moved to layer 1, in
+  one commit; "keyed" = desktop (key on) on layer 0, video on layer 1.
+  **Confirmed on hardware** (RV2, image 09c: XRGB, NV12, scaled, keyed and
+  moving NV12 stream seen on HDMI, no tearing).
+* Reading DPU registers through /dev/misc/mem: one sysread per block works
+  (perl sysseek + sysread); dd bs=4 returns 0xffffffff after the first word.
+* Composer colour key: layer word +0x10 bit 0 enables it, and the R/G/B
+  thresholds (12-bit) live in the layer processor (0x2000 + n*0x300,
+  +0x134..+0x140, enable bit 5 of +0). The Linux driver never uses it, so
+  the LP index and scale are settings (`key_lp`, `key_bits`) until checked.
+* Read APMU 0x1b8 (gate bit 0, reset bit 9) before touching the DPU; a gated
+  block hangs the bus.
+* Overlay memory: B_32_BIT_CONTIGUOUS (below 2 GiB on the K1) plus
+  map_physical_memory(B_WRITE_COMBINING_MEMORY | B_CLONEABLE_AREA) gives an
+  Svpbmt NC pool, and userland clones inherit NC (vm_clone_area copies the
+  device area's memory type). Flush the cached alias once before first use.
+  B_UNCACHED_MEMORY would be cached (see the M7 entry).
+ABI: `headers/private/drivers/video_overlay_ioctl.h` (MIT) is
+dc8200_overlay_ioctl.h v4 byte for byte (host static_assert test), with
+the reserved words of GET_INFO turned into a capability block. A zero block
+means a 0.7 DC8200 driver. Both drivers publish `/dev/misc/video_overlay` and
+`/dev/misc/video_overlay_capture`. dc8200 keeps its old names. Clients try
+the generic name first.
+Files: `src/add-ons/kernel/drivers/graphics/saturn_overlay/` (GPL-2.0),
+`headers/private/drivers/video_overlay_ioctl.h`,
+`src/bin/video_overlay_test/`, dc8200_overlay.cpp (aliases),
+`src/servers/app/drawing/OverlayCapture.cpp`,
+`src/apps/videowallpaper/VideoWallpaper.cpp`.
+
+## Media Kit: restarting the audio output crashed media_addon_server (0.7.1)
+
+### Mixer output reconnect -> output restart -> timeline reset -> BTimeSource debugger() (2026-12-09) — cause confirmed on hardware (VisionFive 2); fixes pending (in test-0.7.1-2026-12-09b, not yet run)
+
+* **Seen:** Beacon Screen Recorder 0.1 put a pass-through node between the
+  system mixer and the audio output (mixer -> tap -> output) while YouTube
+  played in Netfarer. The recording had no audio at all ("0 chunks") and
+  the sound stopped. When recording stopped, syslog showed
+  `jh7110_audio: stop (hdmi)` (at the start) and `start on hdmi` (at the
+  end), then `DEBUGGER: BTimeSource::RealTimeFor: performance time too
+  large` in three threads of media_addon_server: "Beep control", "Startup
+  control" (the system sound players) and "Audio Mixer control". All were
+  in `BMediaEventLooper::ControlLoop`. The team stayed in the debugger, so
+  there was no sound until the media services were restarted.
+* **Why:**
+  1. Disconnecting the mixer's output makes Haiku's AudioMixer auto-stop the
+     node it fed (`AudioMixer::Disconnect` -> `_AutoStop` ->
+     `StopNode(output)`). MultiAudioNode stops its output thread and
+     publishes (perf 0, real 0, drift 1). The mixer's auto-start after the
+     new connection goes to the *new* downstream node, not to the output.
+     So the mix thread waits for a valid time source
+     (`MixerCore::_MixThread`) for as long as the tap stays in: no buffers
+     and no sound.
+  2. Reconnecting mixer -> output auto-starts the output. Its output thread
+     calls `TimeComputer::Init(rate, system_time())`, which sets the
+     performance time back to 0. Every node slaved to the system time
+     source still has events queued at the old performance times, minutes
+     ahead of the new timeline. `BTimeSource::RealTimeFor()` computes the
+     difference in float, and it calls `debugger()` when the difference is
+     2^24 us (16.8 s) or more and the drift is not exactly 1.0. On the
+     JH7110 the drift is never 1.0 (the I2S clock runs at 48339.8 Hz for
+     48 kHz, published drift 1.00725), so a restart after more than
+     16.8 s of playback is always fatal. Stock Haiku rarely sees this,
+     because the mixer auto-stops the output only after its last input is
+     gone.
+* **Fixes:**
+  1. libmedia `TimeSource.cpp`: `RealTimeFor()` and `PerformanceTimeFor()`
+     scale the difference in double (exact to 2^53 us), clamp the result,
+     and print one warning per team instead of calling `debugger()`. Exported
+     symbols and the class layout are unchanged (checked against the board's
+     libmedia). Unit test (`tstest`, patched libmedia via LIBRARY_PATH on the
+     VF2): differences of +1 s, +60 s, +1400 s and -60 s with drift 1.007247
+     all give the expected times. The old code calls debugger() on the +60 s
+     and +1400 s cases.
+  2. multi_audio (the root cause): `_StopOutputThread()` remembers where the
+     performance timeline stands, and the next `_OutputThread()` start
+     continues it (`TimeComputer::Init(rate, now, performanceBase)`) instead
+     of starting again at 0. Queued events stay roughly on time across an
+     output restart.
+  3. Recorders should not reconnect the mixer at all. Beacon Screen Recorder
+     0.2 records from a loopback input of the audio output instead (a
+     consumer connection, so playback is never touched). Its old tap mode
+     (`--audio tap`) is used only on request. A loopback input for the JH7110
+     driver (channels 2/3 return each buffer just played) is prepared as
+     `local-build/screenrec-audio_v1/pwmdac_jh7110-loopback-input.patch`.
+* **Files:** `src/kits/media/TimeSource.cpp`,
+  `src/add-ons/media/media-add-ons/multi_audio/{MultiAudioNode,TimeComputer}.{cpp,h}`.
+* **Recording "what you hear" on other systems:** PulseAudio/PipeWire
+  monitor sources, Windows WASAPI loopback, ALSA snd-aloop, and macOS
+  virtual drivers (BlackHole, Soundflower) all capture next to the
+  playback path or inside the driver. None of them re-wires the
+  application mixer.
+
+### K1: media_addon_server dies with "BTimeSource::PublishTime: drift must be > 0" after `audio_output jack` (2026-12-09) — confirmed fixed on the Orange Pi RV2 (test-0.7.1-2026-12-10b/c: media_addon_server survives repeated switches) (seen once on the RV2, image 09d; fixed in test-0.7.1-2026-12-10b)
+* **Seen:** on the RV2 with Netfarer playing, `audio_output jack` (switch the
+  K1 audio output from HDMI to the headphone jack) crashed
+  media_addon_server in `BTimeSource::PublishTime()`, which calls
+  `debugger()` for drift <= 0. The team had to be killed and the media
+  services restarted (the setting then read "output headphones").
+* **Probable cause (read, not proven):** multi_audio's
+  `TimeComputer::AddTimeStamp()` computes
+  `drift = (performance now - performance at the oldest entry) / (real now -
+  real at the oldest entry)`. Since the continuous-timeline change in the
+  entry above, the performance time is carried across an output restart,
+  while the frame count the driver reports after the switch starts again.
+  Then the new performance time can stand at or behind the oldest entry,
+  and the drift becomes 0 or negative and is published as it is.
+* **Fix to try:** in `TimeComputer`, when the frame count goes backwards
+  (or the driver was restarted), reset the time base and the entry ring
+  (`fResetTimeBase`) instead of adding an entry; never publish a drift
+  outside e.g. 0.5..2 (keep the last good one). Then test `audio_output`
+  switches during playback on the K1 and the JH7110.
+* **Files:** `src/add-ons/media/media-add-ons/multi_audio/TimeComputer.cpp`,
+  `MultiAudioNode.cpp` (PublishTime calls).
+* **Fix (2026-12-10):** `TimeComputer::AddTimeStamp()` rebases on the
+  extrapolated time when the frame count goes backwards (no uint64
+  wrap-around), skips the drift update when no real time has passed, keeps
+  the last good drift for an implausible one (outside 0.5..2) and rebases
+  only for a broken one (outside 0.1..10), so late buffers on a jittery
+  driver do not restart the averaging. `BTimeSource::PublishTime()`
+  (`src/kits/media/TimeSource.cpp`) no longer calls `debugger()` for a
+  drift <= 0 or NaN: it logs once per team and publishes 1.0.
+
+## SpacemiT K1: overlay buffer pool from the Beacon DMA pool (0.7.1)
+
+### saturn_overlay: "pool: create_area failed: Out of memory" with 6 GiB free, once Netfarer had run (2026-12-10) — **confirmed on hardware** (Orange Pi RV2, image test-0.7.1-2026-12-10: `pool: 12533760 bytes at 0x1740c000 (Beacon DMA pool, Svpbmt NC)` with Netfarer 0.2-9 decoding on the VPU)
+
+* **Seen:** Netfarer 0.2-9 played YouTube with the K1 hardware decoder (linlon_k1, very smooth, ~5% CPU on its busiest thread), but the video layer never came up: 21 × `saturn_overlay: ERROR: pool: create_area failed: Out of memory`, while `sysinfo` showed 6.7 GiB free. Netfarer fell back to its normal drawing path.
+* **Why:** the overlay needs one 12 MiB physically contiguous run below 2 GiB (the K1 has RAM at 0–2 GiB and from 4 GiB up; the Saturn DPU is given addresses below 2 GiB). saturn_overlay is a legacy driver loaded on first open, so it asked for that run only after the browser had scattered wired and user pages over low memory. Haiku cannot move pages, so no such run was left. It had worked in 09d only because a test tool opened the device first. This is the same failure the JH7110 had (see "Beacon DMA pool"), but the boot-time pool defaulted to JH7110 only.
+* **Fix:** `beacon_dma_pool` now also defaults on for SpacemiT K1 roots (`spacemit,k1*`, `ky,x1`; 256 MiB on 8 GiB boards, all below 2 GiB on the K1) (`src/system/kernel/vm/beacon_dma_pool.cpp`, `kPoolSocs`). saturn_overlay takes its pool from it as a long-lived block, the way dc8200_overlay does, and falls back to `create_area(B_32_BIT_CONTIGUOUS)` as before (`src/add-ons/kernel/drivers/graphics/saturn_overlay/saturn_overlay.cpp`, `ensure_pool()`, `release_pool_memory()`). Log line: `saturn_overlay: pool: ... (Beacon DMA pool, Svpbmt NC)`. linlon_k1 has its own IOMMU and does not need the pool.
+
+### K1 GPU: pvr refused the BXE-2-32 without PVR_I_WANT_A_BROKEN_VULKAN_DRIVER (2026-12-10) — confirmed fixed (test-0.7.1-2026-12-10b: vkcube 128 fps without the variable) (driver confirmed on hardware with the variable: vkcube 125 fps, Orange Pi RV2, test-0.7.1-2026-12-10)
+
+* **Seen:** on the RV2, `vulkaninfo` failed with `powervr is not a conformant Vulkan implementation for BXE-2-32 ... (VK_ERROR_INCOMPATIBLE_DRIVER)`; with `PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1` it lists `PowerVR B-Series BXE-2-32 MC1` and `vkcube_beacon` ran steadily at ~125 fps for 20 s, drawn correctly (user).
+* **Why:** Beacon's Mesa patch (mesa-beacon-system-driver.patch) made pvr the system Vulkan driver only for the JH7110's BVNC 36.50.54.182. Without it, apps, zink (desktop GL) and WebGL on the K1 fall back to software.
+* **Fix:** the same exception for the K1's BVNC 36.29.52.182 (`src/imagination/vulkan/pvr_physical_device.c`, patch `docs/beacon/vulkan/v4/mesa-beacon-k1-system-driver.patch`); package mesa_powervr-26.2.8-107 in `~/beacon/vulkan/pkg/hpkg_v13` (v12b otherwise unchanged).
+
+### k1_audio: switching HDMI <-> headphones during playback started a second HDMI feeder: 2x speed, jack never started, next switch hung (2026-12-10) — confirmed fixed (Orange Pi RV2, test-0.7.1-2026-12-10c: switches instant at normal speed; 4 more switches during playback, 0 underruns, user heard no pops; one 47-minute HDMI run had 1 underrun)
+
+* **Seen:** with the audio-switch crash fixed, four `audio_output` switches during Netfarer playback (hdmi, headphones, hdmi, headphones) kept media_addon_server alive, but after the second switch the sound stayed on HDMI, after the third it played about twice as fast (user), and the fourth `audio_output headphones` never returned.
+* **Why:** `SetOutput()` set `fRunning = false` and called `_StopLocked()`, which drops the device lock while it waits for the HDMI feeder thread. In that gap the media node's `WaitBuffer()` saw a stopped stream and called `Start()` on the old output (HDMI): a second feeder thread whose id then replaced and lost the first, and `_StartLocked()` for the jack returned at once because `fRunning` was already true. The next switch to HDMI started yet another feeder; two feeders each advance `fPioOffset`, so the ring is consumed at 2x. The last switch waited in `wait_for_thread()` for a feeder that a racing restart had told to keep running (`fHdmiRun = true`). The JH7110 driver (pwmdac_jh7110) is not affected: it keeps the stream running and swaps the sink under a spinlock.
+* **Fix:** `fSwitching` is set from stop to restart in `SetOutput()`; `Start()` refuses (B_BUSY) and `WaitBuffer()` waits (up to 2 s) while it is set, so only `SetOutput()` restarts the stream, on the new output. `_HdmiStartLocked()` refuses to start a feeder while one exists. Files: `src/add-ons/kernel/drivers/audio/k1_audio/Engine.cpp`, `K1Audio.h`.
+
+## Milk-V Jupiter (SpacemiT K1): first boots of the one-card image (0.7.1)
+
+### EFI loader: load fault in BootVolume::_SetTo() on the Jupiter, same card fine on the Orange Pi RV2 (2026-12-11) — fixed in test-0.7.1-2026-12-11a (loader reaches the kernel on the Jupiter; boot volume root and vtable sane)
+
+* **Seen:** booted by hand from the Jupiter U-Boot prompt (`load mmc 0:1 ${kernel_addr_r} EFI/BOOT/BOOTRISCV64.EFI; bootefi ${kernel_addr_r} ${fdtcontroladdr}`), the loader scanned the GPT correctly and then trapped: `scause 0x5 (load access fault) stval 0x60` at `loader+0x13de2` = `BootVolume::_SetTo()` calling `fRootDirectory->Lookup("system")`. The root Directory the BFS mount returned had a NULL vtable.
+* **Why (best reading):** the K1's SD DMA does not snoop the CPU caches. `EfiDevice::ReadAt()` read through U-Boot's `ReadBlocks()` into a variable-length array on the firmware stack and trusted the firmware to keep the caches right. The Jupiter's U-Boot (SpacemiT 2022.10) and the RV2's (Orange Pi 2021.10) differ there, and on the Jupiter the loader ended up with stale or overwritten lines.
+* **Fix:** `ReadAt()` reads through a 64 KiB `.bss` bounce buffer in chunks (no large stack arrays) and calls the weak hook `beacon_dma_read_sync()` before and after each `ReadBlocks()`. On the K1 that does `cbo.flush` over the buffer (write back, then invalidate), so no dirty line can later overwrite the DMA data and the CPU reads what the DMA wrote. Other SoCs and architectures: no-op. Files: `src/system/boot/platform/efi/devices.cpp`, `src/system/boot/platform/efi/arch/riscv64/arch_dtb.cpp`; trace line `BEACON-TRACE: boot volume root ... vtable ...` in `src/system/boot/loader/vfs.cpp`.
+
+### k1_emac: kernel panic "page fault ... at 0x1e4" in _ClockAndReset() on the Jupiter (2026-12-11) — fix in test-0.7.1-2026-12-11b (untested)
+
+* **Seen:** kernel up on the Jupiter, then `PANIC: vm_page_fault ... 'Bad address' on fault at 0x1e4` in `K1EmacDevice::_ClockAndReset() + 0x1ea`, called from `K1EmacDevice::Init()`.
+* **Why:** the Jupiter's U-Boot leaves `ethernet@cac80000` clocked and out of reset (the RV2's removes it). `_ClockAndReset()` then stops the MAC's DMA first with `_ResetHw()`, which writes MAC registers, but `Init()` mapped those registers (`fRegs`) only after `_ClockAndReset()`, so the write went through NULL.
+* **Fix:** `Init()` maps the MAC registers before `_ClockAndReset()` (mapping touches no hardware). File: `src/add-ons/kernel/drivers/network/ether/k1_emac/K1Emac.cpp`. Lesson for every driver: a "firmware left it running" path must not run before the registers it touches are mapped; test on a board whose firmware leaves the device on.
+
+### Serial console on K1 boards with CP2102 adapters (2026-12-11)
+
+* CP2102 USB-serial adapters gave ~50–75% garbled text on both K1 boards at the documented 115200 8N1 (every parity, stop-bit and data-bit setting and 100k–130k baud tried: none clean), while the same adapters were clean on the JH7110 boards and a different adapter (CDC-ACM, `ttyACM0`) was 99.9% clean on the RV2. One CP2102 was outright faulty (identical bytes at every baud). Typing into the Jupiter U-Boot over a CP2102 loses the last character before Enter: end commands with two spaces. Use the CDC-ACM adapter for K1 work.
+
+### Jupiter: no USB at all, "K1: usb: spacemit,k1-x-dwc3 node not enabled in the device tree" (2026-12-11) — fix in test-0.7.1-2026-12-11d (untested)
+
+* **Seen:** Beacon reached the desktop on the Jupiter, but no USB device worked. With `verbose on` in `~/config/settings/kernel/drivers/dwc3_k1` the only line was `K1: usb: spacemit,k1-x-dwc3 node not enabled in the device tree`; the kernel also said `unknown K1 board (DT model "spacemit k1-x evb board")`.
+* **Why:** this Jupiter's EEPROM holds no board name (U-Boot: `read tlvinfo from eeprom failed`, `Cannot find TLV data: product_name`), so the SpacemiT U-Boot falls back to its generic `k1-x_evb` device tree and passes that to the OS. In that tree `usbdrd3` (the DWC3 host behind every USB port on the Jupiter) is `disabled`; in the Jupiter tree it is `okay`. The driver correctly refused a disabled node.
+* **Fix:** the card's ESP carries `fdt/k1-x_milkv-jupiter.dtb`, built unmodified from Milk-V's **U-Boot** tree (`milkv-jupiter/uboot-2022.10`; `data/beacon/k1_dtb/PROVENANCE`). The first try (12-11c) used Milk-V's Linux 6.1 tree: the loader went silent after ExitBootServices, because that tree names the UART, SD and other nodes differently from the U-Boot trees Beacon's drivers follow. The U-Boot Jupiter tree has the same /soc nodes as the EVB tree that boots, plus `usb3@0` okay and the `usb3hub` GPIO node. The SpacemiT U-Boot has no `fdt_addr_r`; it uses `dtb_addr`, and `env_k1-x.txt` / `env_k1x.txt` (read only by the SpacemiT U-Boot, i.e. the Jupiter) boot with it when `product_name` is unset, an EVB name or the Jupiter's; otherwise U-Boot's own DT as before (`build/scripts/beacon-gpt-image.py`). By hand: `load mmc 0:1 ${dtb_addr} fdt/k1-x_milkv-jupiter.dtb` and `bootefi ${kernel_addr_r} ${dtb_addr}`. The RV2 (`env_x1.txt`) is unchanged.
+
+### Jupiter: never autoboots the card; stops at "=>" with `## Error: "nand_boot" not defined` (2026-12-11)
+
+* **Why:** the Jupiter boots U-Boot from SPI NOR. In NOR mode `board_late_init()` looks for a block device with a `bootfs` partition (`get_available_boot_blk_dev()`), imports `env_k1-x.txt` from it and sets `boot_device`. But the SD card fails its first probe (`Card did not respond to voltage select! : -110`), so U-Boot reports `can not get available blk dev`, never imports Beacon's env, leaves `boot_device` empty, and `autoboot` falls through to the `nand_boot` test. `mmc rescan` at the prompt then reads the card fine.
+* **Options:** a card that answers the first probe; or one U-Boot env change in SPI NOR (`setenv bootcmd "mmc rescan; ..."; saveenv`), reversible with `env default -a; saveenv`. Decision with the user.
+* **Fix (pending):** Milk-V's own Bianbu card boots this board without help because it carries the whole K1 SD boot chain, and the K1 BootROM tries the SD card before SPI NOR (serial: `try sd ... invalid bootinfo magic code: 0x0`, then NOR). Beacon's GPT card now carries the same chain, copied unchanged from Bianbu 2.1.1: the BootROM header in bytes 0-79 of sector 0 (the protective MBR's partition table at 446 is untouched), and GPT partitions `fsbl` (LBA 256), `env` (768), `opensbi` (2048) and `uboot` (4096). The SPL finds OpenSBI and U-Boot by GPT partition **name** (`CONFIG_SYS_LOAD_IMAGE_PARTITION_NAME="opensbi"`, `..._SEC_PARTITION_NAME="uboot"`), so these entries sit after Beacon's own in the table and partitions 1-3 keep their numbers. In SD mode this U-Boot (Jan 2025, spacemit-com/uboot-2022.10 aebacc0c) imports `env_k1-x.txt` from the partition named `bootfs`, which runs `beacon_boot`. Even without that, its stock `mmc_boot` finds `EFI/BOOT/BOOTRISCV64.EFI` and runs `bootefi`. The Orange Pi RV2 has the same BootROM and will also run this chain from the card, so it must be tested there too. Files: `data/beacon/k1_boot/` (+ PROVENANCE with GPL source pointers), `build/scripts/beacon-gpt-image.py`.
+
+### Milk-V Jupiter: GPU, VPU, HDMI audio, restart (2026-12-11, confirmed)
+
+* With the Jupiter device tree from Milk-V's U-Boot tree (12-11d), the same drivers as on the RV2 work unchanged: `powervr_test` "all checks passed" and `vulkaninfo` shows "PowerVR B-Series BXE-2-32 MC1"; `linlon_test decode` on a 720p H.264 clip is bit-exact (120/120 at 82 fps); HDMI audio plays (user); USB 3 hub, keyboard and mouse work; `shutdown -r` restarts the board.
+* Test tip: `linlon_test --compare` wants an ffmpeg framecrc made with `-pix_fmt nv12`. A yuv420p framecrc gives 0/120 with the low 16 bits of every Adler-32 matching (same bytes, different order).
+
+### K1: CPU at 1229 MHz instead of the rated 1.6 GHz, "no valid cpufreq module found" (2026-12-11) — fix built, **untested on hardware**
+
+* **Seen:** on the Jupiter, `rdcycle` against wall time gave 1229 MHz; the kernel logs `no valid cpufreq module found` (as on every riscv64 board: Beacon has no dynamic cpufreq module, the JH7110 boost is also a one-shot in the loader).
+* **Why:** the board SPL leaves cluster 0 on `pll1_d2` (2457.6 MHz / 2 = 1228.8 MHz; APMU `CPU_C0_CLK_CTRL` 0xd4282b8c mux 4), and the vendor SPL's own default for cluster 1 is 614.4 MHz (`pll1_d4`). 1.6 GHz needs PLL3 (3.2 GHz) / 2 through the cluster "hi" mux and 1.05 V on P1 BUCK1 (it boots lower; 0.95 V is the OPP voltage for 1228.8 MHz and below).
+* **Facts (all sources agree):** OPP table 0 (any K1; "M1" parts have extra 1.8 GHz tables we do not use): 614.4/819/1000/1228.8 MHz at 0.95 V, **1600 MHz at 1.05 V**, both clusters on one supply (vendor `k1-x_opp_table.dtsi`, mainline `k1-opp.dtsi`; mainline Jupiter/RV2 DTs cap `buck1` at 1.05 V). P1 BUCK1: ctrl 0x47 bit 0 = enable, VSEL 0x48, 500 mV + 5 mV × code (0x6e = 1.05 V), ramp 5 mV/µs (vendor `spm8821.h`, mainline `spacemit-p1.c`). `CPU_Cn_CLK_CTRL` (APMU 0xd4282800 + 0x38c / 0x390): bits 2:0 core mux (0 pll1_d4, 1 pll1_d3, 2 pll1_d6, 3 pll1_d5, 4 pll1_d2, 5 pll3_d3, 6 pll2_d3, 7 hi), 8:6 ACE div − 1, 11:9 TCM div − 1, bit 12 frequency-change request (self-clearing), bit 13 hi mux (0 pll3_d2, 1 pll3_d1). PLL3: APBS 0xd4090000 SWCR1 0x124 = 0x0050dd67 and SWCR3 0x12c = 0x43eaaaab (+ bit 31 enable) for 3.2 GHz, SWCR2 0x128 bit 1 = pll3_d2 gate, lock = MPMU POSR (0xd4050010) bit 29. Vendor SPL `raise_cpu_frequency()` enables PLL3 + pll3_d2, writes mux 7 with bit 13 clear, then bit 12 and waits; vendor Linux `spacemit-cpufreq.c` keeps ACE/TCM at core/2 and the OPP core raises the voltage before the clock.
+* **Fix (loader, like the JH7110 one):** `src/system/boot/platform/efi/arch/riscv64/arch_k1_cpufreq.cpp`, called from `arch_dtb.cpp` for K1 only (after the 24 MHz timebase fix). Proceeds only on a known board (Jupiter / RV2) with the P1 at TWSI8 0x41 in the DT, both clusters on muxes 0–4 with no pending change, and PLL3 already holding the 3.2 GHz setting (never reprogrammed). Order: BUCK1 to 1.05 V (only if lower; read back, else the old code is written back and nothing else changes) → PLL3 on + lock (else off again, voltage restored) → pll3_d2 gate → per cluster (the other cluster first, the boot cluster last) ACE/TCM to /2 if /1, mux 7 + change request (100 ms bounded wait). Voltage is never lowered after a cluster clock was touched; no clock is ever lowered. The result goes to `kernel_args.cpuFrequency` (sysinfo). Opt-out: safe mode, `beacon_no_cpu_boost` (both SoCs) or `beacon_k1_no_cpu_boost true` in `~/config/settings/kernel/drivers/kernel` (also a boot-menu item).
+* **Side fix:** `arch_jh7110_restart_init()` used `cpuFrequency != 0` to mean "this is a JH7110"; it now also checks `socId == kRiscvSocJh7110`, otherwise the K1 boost would have switched on the JH7110 I2C5 restart path on K1 boards (`src/system/kernel/arch/riscv64/arch_jh7110_restart.cpp`).
+* **Not done:** no thermal throttling on the K1 yet (vendor trips 95/105 °C passive, 115 °C critical); CCI550 left at the firmware clock (vendor Linux sets 614 MHz); no runtime DVFS.
+
+## Milk-V Jupiter Wi-Fi: Realtek RTL8852BS on sdhci1 (2026-12-11)
+
+### Which driver to port — survey (2026-12-11)
+* **Chip:** SDIO 0x024c:0xb852 = RTL8852BS (802.11ax 2x2, SoftMAC with firmware offloads). Board wiring (SpacemiT vendor Linux 6.1 `k1-x_milkv-jupiter.dts`; the U-Boot DT has no Wi-Fi node): `rf-pwrseq` power GPIO67 (high first), `wlan-pwrseq` regon GPIO116, host wake GPIO66 (falling edge, pinctrl IRQ 268), BT reset GPIO63; sdhci1 4-bit, non-removable, `no-mmc`/`no-sd`, I/O 1.8 V on DCDC3, pins `pinctrl_mmc2` GPIO15..20. The vendor DT loads module `8852bs` (Realtek's out-of-tree driver). These pins are already in `sdhci_k1` (`beacon_k1_board()`).
+* **Linux mainline rtw89** (7.4-rc6): 8852B on PCIe and USB only; **no SDIO HCI** (only enum placeholders). Licence **GPL-2.0 OR BSD-3-Clause**. 8852B-relevant code ~72k lines + ~24k lines of tables. mac80211-based.
+* **Realtek vendor rtl8852bs** (Armbian `wifi-rtl8852bs`, also in SpacemiT's Bianbu kernel): GPL-2.0, ~500k lines incl. tables, own 802.11 stack (`core/`), OS layer split (`phl/pltfm_ops_*.h`), firmware compiled in as C arrays. Has the only SDIO code: register domains, indirect access, SDIO power on, TX FIFO/page accounting.
+* **FreeBSD:** rtw89 through LinuxKPI 802.11 (PCIe only). **OpenBSD/NetBSD:** no rtw89 (rtwn covers older chips). **Haiku:** nothing. **Zephyr, RT-Thread, U-Boot:** nothing for 8852B.
+* **Plan:** chip logic from rtw89 (dual licence, current, clean), SDIO transport from the vendor driver, net80211 (OpenBSD glue, like iwx/aic8800) instead of mac80211. Firmware: linux-firmware `rtw89/rtw8852b_fw-1.bin` (Realtek binary licence, redistributable unmodified with notice, no reverse engineering) — can ship as a separate package like `aic8800_firmware`.
+
+### SDIO access rules of the RTL8852BS (from the vendor driver) — pending (milestone 1 built, not run) — **0.7.1 status: confirmed on hardware (Milk-V Jupiter, 12-11w, 2026-12-14: WPA2 join, Netfarer over Wi-Fi)**
+* Function 1, 17-bit addresses. 0x1000-0x1eff = SDIO-local registers (CMD52 direct, always reachable). WLAN/MAC registers: while the MAC is off or switching power, only through the indirect window (address 0x1040..43 with bit 31 set, data 0x1044.., control 0x1048 = 0x08 read / 0x04|size write, done when 0x1043 bit 7 is set again). Once on, CMD53 at the register's own address.
+* Chip id without power on: indirect read of 0x00fc (0x51 = 8852B), cut = 0x00f1 >> 4.
+* SDIO power on differs from PCIe: first leave HCI suspend (0x1084 bit 16 clear, wait bit 17), HIMR (0x1100) = 0 during the switch.
+* MAC address: logical e-fuse **0x41a** for SDIO (PCIe/USB differ).
+* Files: `src/add-ons/kernel/drivers/network/wlan/rtw89/` (README.md, THIRD_PARTY.md).
+
+### RTL8852BS: "4-bit bus does not work, back to 1-bit" is a false negative; keep 4-bit for Realtek cards — pending (built, not run) — **0.7.1 status: confirmed on hardware (Milk-V Jupiter runs the card at 4-bit, 25 MHz, 12-11u/w)**
+* **Seen (Jupiter serial):** after the CCCR bus-width write the 4-bit CMD53 data check failed, a CMD52's R5 then reported ILLEGAL_COMMAND "on the previous command", and the bus went back to 1-bit.
+* **Why (likely):** `SdioCard::_CheckDataLines()` proves the data lines with a CMD53 *to function 0* (CCCR, byte mode). The card does not answer an illegal command; the flag shows up in the next R5, which is the CCCR ABORT CMD52 that `_Extended()` sends after any failed CMD53. Realtek's SDIO core apparently does not accept CMD53 on function 0 at all (Realtek's driver reads function 0 only with CMD52, `sdio_f0_readb`), so the check fails at any width. The high-speed path that would have tested 1-bit CMD53 first is disabled, so this was never seen in 1-bit.
+* **Fix (narrow):** `SdioCard` keeps a sticky `fR5IllegalSeen` (set in `_Direct()` when a CMD52 R5 has ILLEGAL_COMMAND, cleared just before the 4-bit check). If the 4-bit check fails **and the card's CIS vendor is 0x024c (Realtek)**, one more CMD52 (CCCR 0) is sent; if ILLEGAL_COMMAND was seen, the bus stays 4-bit and logs `sdio: 4-bit CMD53 check on function 0 inconclusive: the Realtek card answered ILLEGAL_COMMAND ...; keeping 4-bit`. A Realtek failure without the flag logs `Realtek card: 4-bit CMD53 check failed without ILLEGAL_COMMAND` and falls back as before. All other cards (RV2 AP6256, VF2 Lite AIC8800) behave exactly as before. The rtw89 driver must verify CMD53 on function 1 itself (milestone 2 does).
+* **File:** `src/add-ons/kernel/bus_managers/mmc/sdio.cpp`, `sdio.h`.
+* **Superseded 2026-12-11 (card 12-11i): the function-0 CMD53 itself breaks the card. Fix pending (built, not run).** On 12-11i the rtw89 milestone 2 CMD53 check failed: its first CMD53 (fn1 write 0x1100, 4 bytes) got **no response at all** (command timeout), and the next R5 again said ILLEGAL_COMMAND, while CMD52 kept working (M1, e-fuse all fine). The boot's very first CMD53, the bus manager's 1-bit fn0 check, *was* answered but sent no data (buffer read timeout, DAT lines idle high). From then on the card ignored every CMD53: the 4-bit fn0 check and rtw89's fn1 write died at the command phase. Reading: the fn0 CMD53 leaves the Realtek SDIO core stuck (most likely in its transfer state, which the CCCR abort for function 0 does not clear), and in that state CMD53 is illegal and CMD52 is not. Linux's mmc core and Realtek's driver never send CMD53 to fn0, which is why nobody else sees it. **Fix:** `SdioCard::_Fn0Cmd53Safe()` is false for vendor 0x024c; then neither the 1-bit nor the 4-bit `_CheckDataLines()` runs, the bus is set to 4-bit by the CCCR write alone (`sdio: Realtek card: no CMD53 data check on function 0 ...` and `... 4-bit set without a function-0 CMD53 check ...`), and rtw89's fn1 check (CMD53 write + CMD52 read back, reverse, chip id) is the first CMD53 the card sees. Other cards are unchanged. The boot-chain change in 12-11i (card U-Boot + Jupiter DT instead of SPI U-Boot + evb DT) is probably not the cause: the fn0 failure was already seen on the earlier boot, and no earlier Jupiter boot ran M2. If 12-11j still fails at the fn1 CMD53, the shape of the error tells the next suspect: a command timeout again points at card state, while a data CRC error or buffer timeout points at the DAT path (pads, or the DCDC3 IO rail voltage, which the Jupiter DT leaves at 0.5-1.8 V and Linux's rf-pwrseq sets to 1.8 V).
+* **Diagnostics for the next step (built 2026-12-11, in an image only if 12-11j still fails at the fn1 CMD53):** (1) the EFI loader logs the P1 rails the Wi-Fi module hangs off, read-only over TWSI8 before the kernel starts: `K1 cpufreq: P1 BUCK3 (DCDC3: Wi-Fi IO / vqmmc, wants 1.8 V): on|OFF, ctrl .. vsel .. (N uV)` and BUCK4 (spm8821: BUCK3 ctrl 0x4d / vsel 0x4e, BUCK4 0x50 / 0x51; code <= 0xaa: 0.5 V + 5 mV steps, above: 1.375 V + 25 mV steps, 1.8 V = 0xbc). The Jupiter DT leaves DCDC3 at "0.5-1.8 V, always-on" and only Linux's rf-pwrseq sets 1.8 V, so the firmware value is what Beacon gets. Skipped on no-boost/safe-mode boots. (2) sdhci_k1 setting `k1_sdio_verbose on|off` (default on on the Milk-V Jupiter only): the SDIO host's pad, 1.8 V, bus power, power-sequence, GPIO and clock lines without making the SD/eMMC hosts verbose. Files: `src/system/boot/platform/efi/arch/riscv64/arch_k1_cpufreq.cpp`, `src/add-ons/kernel/busses/mmc/sdhci_k1/{kernel_interface,SdhciK1,K1Board}.cpp`.
+
+### Orange Pi RV2 AP6256 stops answering CMD5 under spacemit's U-Boot: P1 SWITCH1 — not the cause (kept for parity); real cause GPIO116, CONFIRMED 12-11o (see part 2)
+* **Seen (12-11k, RV2):** `sdio: no answer to CMD5 (Operation timed out), not an SDIO card` on mmc@d4280800. Worked under the RV2's own Orange Pi U-Boot v2022.10-ky; 12-11k boots Bianbu's SPL/OpenSBI/U-Boot (spacemit aebacc0c), which does not know x1_orangepi-rv2 and runs with the k1-x_deb1 DT. BUCK3 (DCDC3, Wi-Fi IO) 1.8 V and BUCK4 3.3 V were on.
+* **Only P1 difference between the two U-Boots:** both call `regulators_enable_boot_on()`; Orange Pi's `x1_spm8821.dtsi` marks `SWITCH_REG1` ("switch1") `regulator-boot-on`, spacemit's `k1-x_spm8821.dtsi` does not. The RV2 Linux DT keeps switch1 boot-on + always-on. Beacon has no PMIC driver, so it runs with whatever U-Boot left. (Orange Pi's U-Boot DT also drives GPIO116 high as vcc3v3_pcie; in the RV2 Linux DT that is PCIe1 power, not Wi-Fi. WL_REG_ON GPIO67 and the pads are set by sdhci_k1 itself on both.)
+* **Diagnostic (built):** the EFI loader logs all P1 rails read-only: `K1 cpufreq: P1 bucks: 1 on N mV ...`, `P1 LDOs: 1 .. 11 ...`, `P1 SWITCH1: on|OFF (reg 0x59 = ..)` (spm8821: LDO1-4 = ALDO ctrl 0x5b+3n, LDO5-11 = DLDO ctrl 0x67+3n, volt = ctrl+1, 0.5 V + 25 mV from code 0x0b; SWITCH1 enable 0x59 bit 0).
+* **Fix (landed 2026-12-11, compiled, not run):** on the RV2 only, the loader sets 0x59 bit 0 when it is clear, reads back and logs `RV2: P1 SWITCH1 was off, now on`, which is what Orange Pi's U-Boot does; works under either U-Boot.
+* **Result 12-11l:** SWITCH1 went 0x0 -> 0x1 as intended, but CMD5 still timed out: not the (only) cause. See "part 2: GPIO116" below.
+
+### RTL8852BS milestone 4a: net80211 receive path and software scan over SDIO — pending (built 2026-12-11, not run) — **0.7.1 status: confirmed on hardware (Milk-V Jupiter, 12-11w, 2026-12-14: WPA2 join, Netfarer over Wi-Fi)**
+* **Confirmed before it (12-11k, Jupiter):** fn0-skip fix works; CMD53 check, firmware (FW_INIT_RDY 101 ms), MAC init, BB/RF tables (112 ms), RF calibration (34 ms), channel switch (54 ms) all pass; the channel-6 sniff heard a real AP (74 frames, 0 CRC errors). So rtw89's PHY code runs unchanged over SDIO.
+* **RX frame layout (for anyone porting rtw89 receive):** WiFi packets (RX type 0) carry the 802.11 frame after the descriptor (16/32 bytes) + drv_info (8-byte units) + shift (2-byte units), **with the FCS appended** (the MAC init sets `B_AX_APPEND_FCS`; Linux tells mac80211 `RX_INCLUDES_FCS`), so strip 4 bytes before net80211. RSSI is not in the frame descriptor: it comes in the separate PPDU status packet (type 1), matched by the 3-bit PPDU counter (RX descriptor dword1 bits 6:4): skip the MAC info (8 bytes + 4 per user, padded to 8, + 96 if RX_CNT_VLD, + PLCP length x 8) when MAC_INFO_VLD (dword0 bit 23) is set, then PHY status header word 0 bits 31:24 = RSSI_AVG, dBm = raw / 2 - 110.
+* **net80211 integration (Haiku OpenBSD compat):** `splnet()` there disables interrupts, so newstate must not do SDIO I/O: it records the state and runs the radio work (RX filter, channel switch) in a systq task, as OpenBSD's iwm does. Received frames are queued by the polling thread under the SDIO lock and handed to net80211 from a systq task outside it (net80211 can call straight back into if_start). Software scan: newstate(SCAN) tunes, a 200 ms timeout -> task -> `ieee80211_next_scan()`.
+* **File:** `src/add-ons/kernel/drivers/network/wlan/rtw89/if_rtw89_sdio.c` (README "Milestone 4a").
+
+### RTL8852B firmware as a separate package (like aic8800_firmware) — pending (package built 2026-12-11, not yet on a board) — **0.7.1 status: confirmed on hardware (Milk-V Jupiter, 12-11w, 2026-12-14: WPA2 join, Netfarer over Wi-Fi)**
+* `rtw89_firmware.hpkg` carries linux-firmware's `rtw89/rtw8852b_fw-1.bin` (unmodified, sha256 5b68415e…d5d3a, v0.29.29.15) with `LICENCE.rtlwifi-firmware.txt` (Realtek: binary redistribution without modification, notice + disclaimer reproduced, no reverse engineering) and PROVENANCE (WHENCE excerpt) in `/boot/system/data/firmware/rtw89/`, the licence also in `/boot/system/data/licenses/`. Built only when `BEACON_RTW89_FIRMWARE_DIR` points at a folder with both files (local: `~/beacon/firmware-local/rtw89_v1`).
+* Files: `build/jam/packages/Rtw89Firmware`, `src/data/package_infos/any/rtw89_firmware`, `data/beacon/rtw89_firmware/PROVENANCE`, `build/jam/HaikuPackages`, `build/jam/images/HaikuImage`; driver `rtw89` added to `build/jam/images/definitions/minimum` (riscv64).
+
+### RTL8852BS firmware download over SDIO (no upstream SDIO code in rtw89) — pending (milestone 2 built 2026-12-11, not run) — **0.7.1 status: confirmed on hardware (Milk-V Jupiter, 12-11w, 2026-12-14: WPA2 join, Netfarer over Wi-Fi)**
+
+Linux rtw89 only has PCIe/USB; the SDIO transport for the firmware download
+had to be pieced together from the vendor driver. What matters:
+
+* H2C/FWDL packets go to the TX FIFO by one CMD53 write at
+  `(12 << 12) | 0x10000 | ceil(len / 8)` (AGG TX mode, set by
+  `sdio_pre_init_8852b` clearing 0x1000 bit 13). The length lives in the
+  address, so a packet must be one CMD53: pad to 8 bytes and, above 512,
+  to whole blocks (one block-mode command), never split.
+* Packet = 24-byte WD body (dword0 CHANNEL_DMA 12, FW_DL bit 20 for section
+  data; dword2 TXPKT_SIZE) + 8-byte H2C header (header packet only) +
+  payload. Before sending, 0x1110[28:16] (free H2C pages) must be
+  >= ceil(pkt / 128) * 2.
+* DLE quota for the download on SDIO is the vendor `dle_mem_sdio_8852b`
+  DLFW set (same numbers as rtw89's USB DLFW set), with the WCPU WDE
+  minimum (8) taken from the SDIO SCC set.
+* rtw89 downloads only the base header (32 + 16 x sections = 80 bytes for
+  0.29.29.15) even though the image header is 144 bytes (dynamic header).
+* linux-firmware `rtw8852b_fw-1.bin` 0.29.29.15: both NORMAL_CE images have
+  3 sections and the security section has mssc 0 (no key pool), so no
+  MSS key handling is needed for non-secure-boot chips.
+* CMD53 is proven with a write/read-back of 0x1100 and a CMD53 read of the
+  chip id before any WLAN register uses it.
+
+### Porting rtw89 MAC init to a non-Linux SDIO driver: copy the functions, shim the I/O — pending (built 2026-12-11, not run) — **0.7.1 status: confirmed on hardware (Milk-V Jupiter, 12-11w, 2026-12-14: WPA2 join, Netfarer over Wi-Fi)**
+
+rtw89's AX MAC init (sys_init_ax / trx_init_ax and helpers, ~800 lines)
+only needs register read/write/mask helpers, read_poll_timeout, a chip id
+and a few dle_info fields. Copying the functions verbatim into one file
+with a ~120-line compat header (`rtw89_compat.h`) and resolving the
+#defines automatically from reg.h/mac.h/core.h (compile, collect
+undeclared names, pull their #define, repeat: 311 defines) is far less
+error-prone than retyping register sequences. Only the DLE/HFC step needs
+SDIO-specific tables, which rtw89 lacks; those come from the vendor driver
+(dle_mem_sdio_8852b SCC, hfc_*_sdio_8852b). Same approach should carry the
+BB/RF table code (rtw8852b_table.c) for milestone 3c.
+
+### RTL8852BS: PHY (BB/RF) registers over SDIO, and loading rtw89's 8852B tables — pending (built 2026-12-11, not run) — **0.7.1 status: confirmed on hardware (Milk-V Jupiter, 12-11w, 2026-12-14: WPA2 join, Netfarer over Wi-Fi)**
+
+- PHY registers are the BB address + 0x10000 (rtw89 `rtw89_phy_gen_ax.cr_base`), RF direct access at 0xe000/0xf000 + 0x10000. That overlaps the SDIO TX FIFO address range (`(ch_dma << 12) | 0x10000`), but Realtek's vendor driver (`reg_read32_sdio()`/`reg_write32_sdio()`, `_sdio.c`) still accesses them by CMD53 at that address on the 8852B: the WLAN register domain goes up to 0x1ffff, and `chk_patch_reg_sdio()` (which would send 0x10000+ to the indirect window) is disabled for all 8852B cuts. Beacon's rtw89 does the same, but first compares four PHY registers read by CMD53 and through the indirect window (0x1040/0x1044/0x1048), and keeps 0x10000+ on the indirect window if any differ.
+- The 8852B BB/RF/NCTL tables (rtw89 `rtw8852b_table.c`, ~14.5k entries) choose their branches by RFE type (logical e-fuse 0x2ca, `rtw8852bx_efuse.rfe_type`) and chip cut. RF writes go through the SWSI registers (2-4 SDIO transfers each), so loading the RF tables costs several thousand CMD53s.
+- Porting method, the same as the MAC init: copy the rtw89 functions and tables verbatim into one file, resolve names with a script that pulls only the `#define`s and enums gcc reports as missing, and replace the chip-ops indirections with `#define`s. Every step ends with an SDIO error count, so a failed step returns an error instead of running on.
+- The 8852B calibration data is partly outside the logical WiFi e-fuse map: rtw89 reads 128 physical bytes at 0x580 ("phycap": thermal / PA bias trim, TSSI trim, gain compensation) separately. A driver that only dumps the 0x000-0x4bf WiFi map and converts it to the logical map misses them; Beacon now reads them with the rest of the e-fuse.
+- The RF calibration (`rtw8852b_rfk.c`) builds unchanged on top of the same shim once rtw89's state structs (DACK, IQK, DPK, TSSI, RFK MCC, e-fuse gain, power trim, one channel context) are in the device struct. Linux upstream rtw89 has no SDIO for the 8852B: `__rtw8852bx_read_efuse()` returns -EOPNOTSUPP for any HCI other than PCIe/USB, so an SDIO port must parse the e-fuse itself.
+- The RX filter bits in R_AX_RX_FLTR_OPT (0xce20) are "check" bits: set = drop what fails the check. rtw89 clears A1_MATCH (bit 1), BC (bit 2) and BCN_CHK_EN (bit 7) while scanning so beacons from every BSS reach the host; the default after MAC init only passes your own BSS's beacons.
+- Status: steps 1 (tables), 2 (RF calibration), 3 (channel switch) and 4 (beacon sniff on channel 6) compile; not yet run on hardware (first card with them: 12-11i).
+
+### K1: no thermal protection for the 1.6 GHz boot clock (2026-12-11) — k1_thermal guard built, **pending (untested on hardware)**
+
+* **Why:** the loader boost (entry above) runs both clusters at 1.6 GHz / 1.05 V, and Beacon had no K1 temperature reading at all. The vendor U-Boot device trees Beacon boots with have no sensor node (only mainline and vendor Linux DTs do).
+* **Sensor facts:** block at 0xd4018000; clocks/reset APBC 0x6c (bit 0 bus, bit 1 core, bit 2 reset, set = held). Init: INT_EN 0x14 = 0xffffffff (all masked), TIME 0x0c low 24 bits = filter period 3 << 20 | 0xf << 4 | 0xf, PCTRL 0x00 clear SW_CTRL 21:18 and CTUNE 11:8, set RAW_SEL bit 7 + TEMP_MODE bit 3 + ENABLE bit 0, PCTRL2 0x04 bits 15:14 = 0 (24 MHz), EN 0x08 |= 0x1f, then PCTRL HW_AUTO bit 23. Sensor n: 16-bit field at 0x20 + (n / 2) × 4 (odd n: bits 31:16), °C = value − 278. Sensors 3 and 4 are the clusters (vendor `sensor_range = <3 4>`). Trips: vendor 95/105 °C passive, 115 °C critical; mainline 85 °C passive, 115 °C critical.
+* **Fix:** new driver `src/add-ons/kernel/drivers/power/k1_thermal/` (README there): `/dev/power/k1_thermal/0` (pch_thermal interface) + guard thread (urgent-display priority, 1 s): ≥ 95 °C 1.6 GHz → 1228.8 MHz, ≥ 110 °C → 614.4 MHz, < 85 °C one step up per second, never above the start clock; unreadable cluster sensor → 1228.8 MHz and no step up. Voltage untouched (1.05 V). Clock changes = vendor SPL sequence, serialized under one lock in one thread, 100 ms bounded; a timeout stops all further changes. On the vendor U-Boot DTs it binds to the clock-controller node (`spacemit,k1x-ccu` / `ky,x1-ccu`).
+* **Known gap:** if the driver does not attach, nothing guards the 1.6 GHz clock: check for the `k1_thermal: CPU thermal guard on` line on every K1 test.
+
+### Orange Pi RV2 USB under Milk-V's card U-Boot: no firmware regression found; the board's hub has also been missing under Orange Pi's own U-Boot since 2026-12-08. dwc3_k1 now also drives vcc5v_otg and dumps PHY and pin state once (2026-12-11) — pending (not yet on a board)
+* **Seen (12-11k, card U-Boot = spacemit uboot-2022.10 aebacc0c, kernel DT = Orange Pi `x1_orangepi-rv2.dtb`):** dwc3_k1 brings the xHCI up and GPIO79 and GPIO123 read 1. For 12 s both root ports stay at `PORTSC 0x2a0` (powered, RxDetect, no connect), with LTSSM in RxDetect and no port change. 12-11i (deb1 DT, GPIO79 0) looked the same.
+* **This is not caused by the card U-Boot.** The logs show the same thing under Orange Pi's SPI U-Boot ever since 2026-12-08 ~14:50 (see the entry "K1 USB on the Orange Pi RV2: no devices since 15:15"). In `serial-logs/rv2_2026-12-09_195551_ttyUSB0.log`, 21:47:22-21:47:26, Orange Pi's U-Boot (model "... orangepi-rv2 board") prints `SWITCH_REG1@switch1: enabling` and `vcc3v3-pcie ... enabling`, initialises DWC3 + USB 2 PHY + "USB3 PHY init", and then `scanning bus dwc3@c0a00000 for devices... 1 USB Device(s) found`. That one device is the root hub; on 12-08 before 14:50 it found 5 (root hub, both GL3510 halves, keyboard, mouse). On 12-09 20:01, after the board had been unplugged, Orange Pi's own Linux image had no USB either. No RV2 boot after 12-08 14:50 in `serial-logs/` or PROGRESS.md shows any USB device. The GL3510's USB 2 half needs nothing from the SoC except power to pull D+ up, and it is missing under every firmware. So the 12-11k result is the same old fault, not a new regression.
+* **P1 SWITCH1 does not fix USB:** Orange Pi's U-Boot turned SWITCH1 on in the 12-09 boot above and still found no hub. The loader's RV2 SWITCH1-on fix may still matter for the AP6256 Wi-Fi (see the Wi-Fi entry). No RV2 DT names a consumer for switch1; the vendor Linux DT keeps it boot-on + always-on without one.
+* **What the two U-Boots actually do differently for RV2 USB** (sources: Orange Pi `x1_orangepi-rv2.dts`, `drivers/power/regulator/ky-hub-regulator.c` and `drivers/phy/ky/*` at 89bff4a7; Milk-V `k1-x_deb1.dts`; vendor Linux `x1_orangepi-rv2.dts`):
+  * Orange Pi: drives `ky,usb-hub` vbus GPIO123 and GPIO79 high (hub regulator, default 10 ms delay). Drives the fixed regulator `vcc5v_otg` (GPIO126, always-on, boot-on, `u-boot,dm-spl`) high and `vcc3v3_pcie` (GPIO116) high. Puts pads 79/123/124/126 in GPIO function (mux 0).
+  * Milk-V deb1: drives `spacemit,usb-hub` hub-gpios 123 + 124 and vbus GPIO97, with `regulator-force-boot-off` (switched off again before the OS starts). Has no regulator on GPIO126 or GPIO116, and GPIO79's pad is not in its gpio-range.
+  * Vendor Linux: `usb3hub` uses vbus GPIO123 only ("usb3 hub pwr and output vbus"). GPIO79 is `earphone-sw-gpio` (audio), GPIO126 is the OTG controller's VBUS, GPIO116 is PCIe1 power and GPIO124 is a camera power-down.
+  * The USB 2 PHY and combo PHY drivers are the same code in both U-Boots: 0xbec4 PLL divider, REG01 0x60ef, REG0D 0x1c and REG04 auto-clear on the USB 2 PHY; combo 0x68=0, 0x48=0x603a2276, 0x08=0x97c, 0x18=0. dwc3_k1 writes the same USB 2 PHY values and does Linux's read-modify-write of the combo PHY. The USB 2 path does not depend on the combo PHY, and both ports show no connect.
+* **Change (dwc3_k1):**
+  1. For parity with Orange Pi's U-Boot: if the DT has a `regulator-fixed` named `vcc5v_otg` with always-on/boot-on, its `gpio` is driven to the active level (`enable-active-high`). It is logged as `K1: usb: vbus: regulator vcc5v_otg (always-on in the DT) GPIO126 driven high`. Only that exact name is matched. The Jupiter DT has no regulator-fixed node, and JH7110 boards never load the driver.
+  2. A read-only state dump, at most twice per boot: after bring-up, and at 3 s if neither port has connected. It prints APMU USB words; DWC3 GCTL/GSTS/GUSB2PHYCFG/GUSB3PIPECTL/LTSSM/LNMCC; USB 2 PHY 0x00-0x20/0x34/0x88/0x98; combo PHY 0x08/0x18/0x48/0x68/0x84; and the level, direction and MFPR pad word of GPIO 79/97/116/123/124/126.
+* **Reading the dump:** on the USB 2 PHY line, bit 0 of 04 = PLL ready. `GPIO123 1 out` with a pad mux (bits 2:0) of 0 means the hub enable really reaches the pin. If all of that is right and the ports still show `ccs 0/0`, the hub is unpowered or broken. Measure the GL3510 supplies (5 V in, 3.3 V/1.2 V) and VBUS on the USB-A ports, and compare with the Jupiter's dump (same driver, working hub).
+* **Files:** `src/add-ons/kernel/busses/usb/dwc3_k1/dwc3_k1.cpp`, `src/add-ons/kernel/busses/usb/dwc3_k1/README.md`.
+* **Lesson:** before calling something a firmware regression, find the last boot where it worked under the old firmware, not just the last boot that ran the old firmware.
+
+### CONFIRMED (12-11o): Orange Pi RV2 AP6256 CMD5 under spacemit U-Boot, part 2: GPIO116
+
+**Cause:** Orange Pi's U-Boot DT has a fixed regulator "vcc3v3_pcie" on
+GPIO116, and that rail also powers the AP6256 module, even though the RV2
+Linux DT names it as PCIe1 power. Spacemit's k1-x_deb1 DT never drives
+GPIO116, so under spacemit's U-Boot the module has no power and stays
+silent. **Fix:** sdhci_k1 drives GPIO116 high on the RV2 before the
+WL_REG_ON cycle. **Result 12-11o (RV2, spacemit U-Boot):** GPIO116 went
+from input, 0, pad 0xb040 to output, 1, pad 0xd040. CMD5 answered on the
+first try (OCR 0xb0ffff00), the bwfm firmware came up (BCM4345 rev 9), and
+the scan listed 4 WPA2 networks. P1 "other" registers, read-only: 0x97=0x0
+0x9e=0xc0 0x1d=0x3 0x92=0x0 0x99=0x0 0x7e=0x0 0xab=0xf0. SWITCH1 (0x59
+bit 0): 12-11l showed it is not enough on its own, and no boot has tested
+GPIO116 without it. The loader still sets it, because then both rails
+match the known-good Orange Pi U-Boot state. Lesson for other boards: when
+a radio is silent under a different U-Boot, compare the fixed regulators
+in the two U-Boot DTs, not only the PMIC; a rail named for one device can
+power another.
+
+Investigation notes, as written before the test:
+
+SWITCH1 on (12-11l) did not bring CMD5 back. Comparing the good 12-09 boot
+(Orange Pi SPI U-Boot) with 12-11l: same APMU SDH1 clock, same pads (we set
+GPIO15-20 and GPIO67 ourselves; those pads are not in a switchable K1 IO
+power domain), same failure shape before (card silent: CMD8/CMD5 time out,
+CMD0 fine). SPL and board code of the two U-Boots are the same; the
+difference is the U-Boot DT. Orange Pi's x1_orangepi-rv2.dts has a fixed
+regulator "vcc3v3_pcie" on GPIO116 (active high, always-on, boot-on) that
+its U-Boot drives high ("vcc3v3-pcie-regulator ... enabling" in the good
+log); spacemit's k1-x_deb1 DT has nothing on GPIO116. On the Jupiter (same
+reference design) GPIO116 is the Wi-Fi WL_REG_ON. Fix tried for the next
+image: sdhci_k1 drives GPIO116 high (pad MUX0, pull-up, 1.8 V DS2 as the
+vendor Linux DT) before the WL_REG_ON cycle on the RV2 only; settings
+`k1_sdio_power_gpio none` turns it off. SDIO bring-up traces are now on by
+default on the RV2 too, and the loader logs the other spm8821 "switch"
+registers (0x97 0x9e 0x1d 0x92 0x99 0x7e 0xab) read-only.
+
+### PENDING (12-11): RTL8852BS milestone 4b: SDIO TX on the 8852B (rtw89) — **0.7.1 status: confirmed on hardware (Milk-V Jupiter, 12-11w, 2026-12-14: WPA2 join, Netfarer over Wi-Fi)**
+
+How the TX path is built, for anyone porting rtw89 to SDIO (Linux rtw89 has
+no SDIO transport): rtw89's AX `rtw89_core_fill_txdesc` WD (24-byte body +
+24-byte info) plus STF_MODE (body dword 0 bit 10; the vendor driver sets it
+for SDIO, rtw89 for USB), then one CMD53 to the channel FIFO
+`(ch << 12) | 0x10000 | ceil(len/8)`. Management frames: channel 8 (B0MG),
+QSEL 0x12, HW SSN select/mode 1. Data: channel 0 (ACH0), QSEL 0. Room check
+(vendor `tx_allow_data_ch`): public pages in `R_AX_SDIO_TXPG_WP` (0x1110,
+bits 12:0) >= ceil((len + 32 + 24) / 128) * 2, and the channel's used WD
+pages (0x1114 + ch/2*4, low/high half) below the HFC max. Before TX:
+WL-only antenna/PTA (GNT_WL SW high, GNT_BT SW low via the LTE indirect
+register 0x38; `B_AX_LTE_MUX_CTRL_PATH`, 0x70 bit 26: without it BT owns
+the arbiter and management TX stalls, as reported by the LiberNT driver on
+the same K1 board family) and rtw89's default CMAC table for MAC ID 0.
+Not yet run on hardware. Files: src/add-ons/kernel/drivers/network/wlan/
+rtw89/rtw89_tx_ax.c, if_rtw89_sdio.c (rtw_tx_room, rtw_tx_frame,
+rtw_tx_task, rtw_tx_setup).
+
+### PENDING (12-11): RTL8852BS milestone 4c: address CAM, role and join info (rtw89) — **0.7.1 status: confirmed on hardware (Milk-V Jupiter, 12-11w, 2026-12-14: WPA2 join, Netfarer over Wi-Fi)**
+
+On AX chips there is no MAC-address register: A1 matching (and so the
+hardware ACK) comes from the address CAM, which the firmware writes from
+the H2C_CL_MAC_ADDR_CAM_UPDATE (class 6, func 0) body; on the 8852B the
+body is the 60-byte v0 layout (addrcam_ver 0, no w15 update mode). Order
+used (rtw89 `rtw89_mac_vif_init` / `rtw89_core_sta_link_assoc`, station
+subset): port 0 update (R_AX_PORT_CFG_P0 0xC400: net type, RX BSSID fit,
+TSF sync, FUNC_EN; BCN_SPACE 0xC414), role maintain (class 8 func 4)
+CREATE, join info (class 8 func 0, 1 word on AX) disconnected, address CAM
+with our MAC; BSSID into the CAM before sending AUTH; at RUN: port INFRA,
+join info connected, CAM with the AID. Not yet run on hardware. Files:
+rtw89/rtw89_join_ax.c, if_rtw89_sdio.c (rtw_h2c_mac, rtw_join_update).
+
+### PENDING (12-11): RTL8852BS milestone 4d: assoc CMAC table and firmware RA (rtw89) — **0.7.1 status: confirmed on hardware (Milk-V Jupiter, 12-11w, 2026-12-14: WPA2 join, Netfarer over Wi-Fi)**
+
+The 8852B firmware does rate adaptation itself once it gets the RA H2C
+(cat OUTSRC 2, class RA 1, func MACIDCFG 0; 16-byte AX body: mode bits
+CCK/OFDM/HT, BW, MAC ID, SS, SGI/LDPC/STBC, 64-bit rate mask in rtw89's
+bit order: CCK 0-3, OFDM 4-11, HT 1SS 12-19, HT 2SS 24-31). Data frames
+then go out with the WD's USE_RATE off and fallback on. Before it, rtw89
+sends the "assoc" CMAC table (CCTLINFO_UD with RTS/data fallback,
+RTS lowest rate, UL/DL, port). The C2H receive ack echoes the H2C's
+category, so the same ack wait works for cat 2. Not yet run on hardware.
+Files: rtw89/rtw89_tx_ax.c (rtw89_ax_assoc_cmac_tbl, rtw89_ax_ra),
+if_rtw89_sdio.c (rtw_h2c_send, rtw_ra_start).
+
+### PENDING (12-11): RTL8852BS on 12-11p: unexpected join, TX unproven, a network missing (rtw89) — **resolved: no driver bug (the network was the user's own; the gate stays), TX fixed by 4f**
+
+* **Update 12-11:** the "stranger's" network was the user's own (they
+  clicked it), so there was no auto-join bug; the gate and logging stay.
+  The missing network (Steelers) is a neighbour's and is dropped.
+
+* **Join with a stranger's network:** OpenBSD net80211 (Haiku compat)
+  reaches AUTH only when `ic_des_essid` matches the BSS and, for a WPA2
+  BSS, `IEEE80211_F_RSNON` is set (`ieee80211_match_bss()`: no SSID ->
+  ASSOCFAIL_ESSID; privacy without RSN -> ASSOCFAIL_PRIVACY). Both are set
+  only by ioctl: `IEEE80211_IOC_HAIKU_JOIN` (wpa_supplicant, on net_server's
+  join) -> SIOCS80211NWID / WPAPSK / WPAPARMS, each ENETRESET (the
+  repeated "interface up" lines). The syslog shows `wlan_control 16`
+  (ROAMING) and `78` (STA_INFO) just before, i.e. wpa_supplicant's bsd
+  driver attaching. No network is saved in the settings, so the join was
+  requested at run time (Deskbar/Network or a command). bwfm and aic8800
+  join the same way (from ic_des_essid). The driver now gates AUTH on an
+  ioctl-chosen SSID and logs the requesting team.
+* **TX:** the 8852B TX power tables (by-rate, offset, limits, RU limits,
+  TX shape: rtw89 `rtw8852bx_set_txpwr()` per channel; the LiberNT driver
+  also programs them on every channel switch) are never written by this
+  port; only the 0 dBm reference is. TSSI is not run either. Suspect #1
+  for "frames counted as sent, no probe responses". The 4b2 TX report and
+  register check tell MAC-side loss from air-side weakness.
+* **Missing "Steelers":** 3c heard 1 beacon in 3 s on channel 6 (74
+  frames); a 100 TU beacon should give ~30. Suspects: CCK reception
+  (beacons at 1 Mbit/s), no DIG/dynamic gain, weak signal. The 4b2 scan
+  log counts CCK vs OFDM beacons.
+
+### CONFIRMED (12-11, source comparison): RTL8852BS SDIO TX page rules, SpacemiT v1.19.17-248 vs Armbian
+
+Same in both: chk_rqd_pg_num formula (ple_rqd = ceil((pkt + WP_OFFSET + ple_rsvd 32
++ pd 24)/128) * 2, wde_rqd = 1), hfc_chcfg_sdio_8852b (ACH0-7/B0MG/B0HI min 2 max 102),
+hfc_pubcfg_sdio_8852b (112/0/112/0), dle_mem_sdio_8852b SCC (wde_size13 126+2 x64,
+ple_size13 688+16 x128, wde_qt12, ple_qt34/35), WP_SEC_RSVD 32 / WP_PLD_DESC 24, STF_MODE.
+SpacemiT differences: (1) chk_fs_enuf wants wp_aval >= ple_rqd + MAC_AX_SDIO_CHECK_ENOUGH_SIZE,
+but that is 0 unless CONFIG_PHL_WKARD_TXEN_ISSUE, which no SpacemiT Makefile sets;
+(2) ud_fs refreshes only the H2C or only the data counters per call, and the room
+re-check loop sleeps 5 ms (1 CPU) / 200 us between reads instead of spinning;
+(3) sdio_pre_init moved to common code and adds set_sd_reset_sdio (0x04 bit 15 APDM_HPDN
+per platform setting); (4) u16 -> u32 sizes. Result: Beacon rtw_tx_room() and the
+HFC/DLE tables need no change (our WP_OFFSET is 0; we re-poll every 100 us, 50 ms cap).
+
+### RTL8852BS: TX power tables never written (PENDING, 4f, 12-11) — **0.7.1 status: confirmed on hardware (Milk-V Jupiter, 12-11w, 2026-12-14: WPA2 join, Netfarer over Wi-Fi)**
+
+Symptom (12-11p, Jupiter): scan worked, but no probe response to our own
+probe requests and no auth answer, even from a strong AP (signal 96).
+Cause suspected: the port wrote only the 0 dBm TX power reference. rtw89
+writes the by-rate table (MAC 0xD2C0), rate offsets (0xD204), TX shape,
+limit pages (0xD2EC) and RU limit pages (0xD33C) on every channel switch
+(`__rtw8852bx_set_txpwr`); without them the limits keep their power-on
+value. 4f copies that code and the 8852B tables (rtw8852b_table.c) and runs
+it in `rtw89_ax_set_channel()`, regulatory domain WW (rtw89's default with
+no country). Check on the board: the `4b2 TX check` 0xd2c0/0xd2ec values
+from 12-11q (before) against the `txpwr ch N` lines (after).
+Source: Linux rtw89 phy.c / rtw8852b_common.c / rtw8852b_table.c.
+
+### RTL8852BS: WPA2 path and a dead 4b2 diagnostic (PENDING, 4e prep, 12-11) — **0.7.1 status: confirmed on hardware (Milk-V Jupiter, 12-11w, 2026-12-14: WPA2 join, Netfarer over Wi-Fi)**
+
+* With no keys in the security CAM, OpenBSD net80211 (Haiku compat) runs
+  the 4-way handshake in the kernel and does CCMP in software; the driver
+  must hand protected frames up untouched (RX descriptor SW_DEC, as rtw89
+  sees with no key) and send EAPOL-Key frames as plain data. 4e logs each
+  EAPOL-Key frame (message 1/4..4/4), sends EAPOL at the lowest basic rate
+  with a TX report, and counts protected data, MAC-decrypted/ICV-flagged
+  frames and net80211's EAPOL/CCMP counters (`4e stats`).
+* Bug found in 4b2: the "first probe response to our own probe request"
+  line was unreachable because the scan diagnostics branch took every
+  probe response first; 12-11r cannot print it. Fixed in 4e.
+
+### Haiku WPA2 join on OpenBSD-stack drivers times out if the driver restarts on ENETRESET (PENDING, 4e2, 12-11) — **0.7.1 status: confirmed on hardware (Milk-V Jupiter, 12-11w, 2026-12-14: WPA2 join, Netfarer over Wi-Fi)**
+
+* Haiku's wpa_supplicant joins OpenBSD-stack drivers with the HAIKU_JOIN
+  ioctl (the 4-way handshake runs in the kernel's net80211) and gives up
+  after 15 s without B_NETWORK_WLAN_JOINED (leave + "Failed to join
+  network. (Incorrect password?)"). The compat layer issues three ioctls
+  (SSID, PSK, WPA parameters); each returns ENETRESET (-2147454950, normal).
+* rtw89 (12-11r) did stop + init on each ENETRESET: net80211 freed all
+  nodes (INIT) and began a new 38-channel pass (~15 s), so association
+  finished as the timeout fired and the handshake never had time.
+* Fix: while scanning, keep the scan and node table on those ioctls and
+  call `ieee80211_end_scan()` at the next dwell tick so net80211 picks from
+  the networks already heard. Other OpenBSD-stack ports with slow scans
+  (many channels, slow bus) should do the same.
+
+### RTL8852BS: station RX filter at RUN blocks EAPOL 3/4 and own beacons (PENDING, 4e3, 12-11) — **0.7.1 status: workaround confirmed on hardware (12-11w, 2026-12-14); restoring the station filter is the follow-up**
+
+12-11t: after ASSOC -> RUN the driver restored the RX filter value it had
+before scanning (R_AX_RX_FLTR_OPT 0xCE20 with A1 match, broadcast check,
+beacon BSSID check: rtw89's station value). EAPOL 1/4 arrived, 2/4 was sent
+and ACKed, then nothing: own-BSS beacons fell to ~0 and the AP's 3/4 came
+up only after the scan reopened the filter (three unACKed copies). The
+filter now stays open while joined (net80211 filters in software; hardware
+ACKs come from the address CAM). Likely root cause, to confirm: the
+address/BSSID CAM fields the MAC uses for these checks (rtw89 v0 CAM:
+BSSID CAM, port/band, A1 SMA) do not match what the checks expect.
+* **Follow-up (after 0.7.1):** restore the station RX filter at RUN once our
+  address/BSSID CAM entry matches rtw89's (`rtw89_cam_fill_addr_cam_info()`,
+  `rtw89_cam_fill_bssid_cam_info()`); test that own-BSS beacons and unicast
+  EAPOL still arrive with the checks on. Until then every frame on the
+  channel crosses the SDIO bus (more CPU and bus load, no functional loss).
+  `if_rtw89_sdio.c`, `rtw_newstate_task()`.
+
+### OpenBSD net80211 ports: encapsulate in the start routine, or EAPOL 4/4 goes out encrypted (PENDING, 4e4, 12-11) — **0.7.1 status: confirmed on hardware (Milk-V Jupiter, 12-11w, 2026-12-14: WPA2 join, Netfarer over Wi-Fi)**
+
+`ieee80211_recv_4way_msg3()` queues message 4/4 (`ieee80211_send_eapol_key()`
+-> `ifq_enqueue()` + `if_start()`) and only afterwards installs the PTK and
+sets `IEEE80211_NODE_TXPROT`. `ieee80211_encap()` marks a frame protected
+when TXPROT is set, so a driver that defers `ieee80211_encap()` to a task
+(needed on SDIO/USB, where the bus I/O sleeps) sends 4/4 encrypted with the
+new PTK; the AP drops it, repeats 3/4 and never installs our key (12-11u on
+the RTL8852BS: 3/4 retried at +1.4, +6.4, +16.4, +26.4 s; net80211 counted
+CCMP errors). OpenBSD's own drivers encapsulate in `if_start`. Fix in rtw89:
+`rtw_start()` now runs `ieee80211_encap()`/`ieee80211_encrypt()` when the
+frame is queued and hands the 802.11 frame to the TX task.
+Haiku-side OpenBSD-stack drivers whose start routine defers encap have the same race.
+
+### SpacemiT K1 TWSI8 / P1: polled I2C must wait for ICR.TB and the STOP, or restart and power-off fail (PENDING, 12-11)
+
+Seen on the Milk-V Jupiter (Bianbu 2.1.1 SPL + OpenSBI + U-Boot on the SD
+card): power-off ends on "you can now turn off the computer"; restart looks
+like power-off. Serial (12-11 21:30): the P1 PWR_CTRL2 *read* works (0x0),
+the P1 "alive" read right after it fails silently, and every PWR_CTRL2
+*write* times out (3 attempts); afterwards ICR 0x202000, ISR 0xc000x (UB +
+ACKNAK: unit still busy), SDA stuck low. The SoC watchdog fallback then
+resets the SoC, but the SPL fails with "mmc block read error" / "Unsupported
+Boot Device". The same code worked on the Orange Pi RV2 on 12-08 (timing
+luck; it booted from SPI NOR).
+
+Why: the polled master (OpenBSD smtiic.c style) returned from a byte as soon
+as ISR showed TX empty / RX full and then cleared ICR.IUE. Those ISR bits
+come before the controller has clocked the ACK/NAK bit and the STOP, so the
+unit was switched off in mid-byte with ICR.TB/STOP still set; the next
+transfer started on a busy bus and timed out, and the P1, sending the last
+bit of 0x00 / 0xf0 (a 0), kept SDA low. Only the first transfer after each
+unit reset worked, which is exactly the log. The Bianbu OpenSBI has no K1
+SRST device, so with the P1 write failed SRST returns and power-off stops at
+the "safe to turn off" screen.
+
+Why a SoC-only reset cannot boot the card: U-Boot switches the SD card to
+1.8 V UHS (P1 LDO1 = vqmmc reads 1800 mV at loader time). The card leaves
+1.8 V mode only on a power cycle, but vmmc is P1 DCDC4, the always-on 3.3 V
+system rail; no GPIO card switch on these boards. The SPL sets LDO1 back to
+3.3 V (u-boot,dm-spl, init 3.3 V) and talks 3.3 V to a card still in 1.8 V
+mode. So restart must go through the P1 SW reset (full power cycle); the
+watchdog stays only as a last resort (fine for SPI NOR boot).
+
+Fix (`src/system/kernel/arch/riscv64/arch_k1_restart.cpp`): transfer method
+of upstream OpenSBI `fdt_i2c_spacemit.c` + vendor Linux PIO: unit reset
+before every transfer, unit enabled for the whole transfer, a byte is done
+when the hardware clears ICR.TB (then ISR ACKNAK/BED/ALD checked), after the
+STOP wait for ISR.UB/IBB clear and SDA/SCL high before IUE off; bounded bus
+recovery before each transfer and after errors (unit reset, then up to 9
+SCL pulses with RST_CYC = 1 + ICR.RSTREQ, bit 11, as the vendor driver
+does); 3 tries per register with the failing step logged; PWR_CTRL2 written
+"blind" (only our bit) if it cannot be read. The loader's copy
+(`arch_k1_cpufreq.cpp`) has the same race but hides it with re-init retries
+and read-back checks.
+
+## Milk-V Mars: no USB-A ports, the firmware DT disables PCIe 0 (the VL805) (2026-12-14) — CONFIRMED on the Mars (12-14c: link Gen2 x1, VL805 found, USB works)
+
+* **Seen (Mars, image 12-14b, factory Milk-V U-Boot 2021.10 of Jul 22 2023 / OpenSBI 1.2):** desktop and Ethernet work, keyboard and mouse on the USB-A ports do not. Only one `starfive_pcie: init` runs, for `apb 0x2c000000` (PCIe 1): "no perst-gpios in DT, assuming GPIO 28", "port 1 link down (LNKSTA 0x140)", "current Gen1 x0". U-Boot also prints only `starfive_pcie pcie@2C000000: Starfive PCIe bus probed.`, where the VisionFive 2 and Orange Pi RV print it for `pcie@2B000000` too. The same image finds the VL805 on those boards, always on PCIe 0 (`apb 0x2b000000`, "port 0 link up").
+* **Why:** the Mars's VIA VL805 is on **PCIe 0**, as on the VisionFive 2 (mainline `jh7110-milkv-mars.dts` enables pcie0 + pcie1 with the common pins, PERST# GPIO 26/28; RenkuOS's PLDA driver says the same: "the factory U-Boot of the Milk-V Mars ... [leaves] PCIe0, the VL805 USB 3 controller" off). The factory U-Boot is built from the StarFive VF2_v3.0.4 tree, whose `starfive_visionfive2.dts` had `&pcie0 { status = "disabled"; }` and cdns3 `dr_mode = "host"`; StarFive enabled pcie0 only on 2023-08-10 (milkv-mars/mars-buildroot-sdk commit f4abec39, "dts: starfive: Enable pcie0 and set cdns3 mode to device"), after the factory build. Beacon uses the firmware's DT, and our driver skipped every node that is not "okay", so PCIe 0 was never touched. PCIe 1 has nothing on it, so its link-down is normal; the PERST# guess was not the problem.
+* **Fix:** `starfive_pcie` accepts the disabled `pcie@2B000000` node when the DT root is a Milk-V Mars (compatible `milkv,mars` or a model starting "Milk-V Mars" without "CM"; not the Mars CM). Mars only: PERST# held 300 ms and 300 ms after release (U-Boot `starfive_pcie_init_port()` / RenkuOS cold start; no firmware ever enabled this port), link polled up to 2 s, and new log lines: "Milk-V Mars: pcie@2b000000 is "disabled" ... enabling it", "Milk-V Mars: port 0 = VL805 ...", "Mars: PHY0 mode word ...", "Mars pins (firmware / PERST# asserted / PERST# released): GPIO26/27/32/28/29/21 ...", "port 0 link up after N polls". VisionFive 2, VF2 Lite and Orange Pi RV take none of these paths. `src/add-ons/kernel/busses/pci/starfive/StarFivePCIe.{cpp,h}`.
+* **Watch for:** the VisionFive 2 showed false USB over-current on every VL805 port when the OS cold-started PCIe 0 without U-Boot's `pci enum` (entry above). The Mars always cold-starts this port. If the next Mars log shows "in an over current state" on the VL805 hub ports, the next step is RenkuOS's hub over-current re-power (their `bus_managers/usb/Hub.cpp`, MIT) or finding what U-Boot's enumeration does for the VL805.
+* **Not this:** the cdns3_jh7110 `ControllerReset() failed CMD_HCRST` on the USB-C / USB 2 port at 0x10110000 is a separate problem (also on other boards).
+
+## Milk-V Mars: VL805 MSI never arrives when the OS cold-starts PCIe 0 — root port Memory Space bit (2026-12-14) — CONFIRMED on the Mars (12-14d: 0 missed interrupts, keyboard and mouse normal, user)
+
+* **Seen (Mars, image 12-14c):** with PCIe 0 brought up by the OS (entry above), the VL805 enumerates and xhci says "using message signaled interrupts", but the mouse moves in big fast jumps and keys lag (same devices fine on the VisionFive 2). The log has "VL805: missed event interrupt #1..#20" from the first event on, each with `STS 0x8`/`0x18` (EINT set) and `IMAN 0x2` (IP set): the VL805 raised every interrupt and none reached the CPU, so xhci only saw events through its 100 ms fallback poll. No "bridge error event" lines. On the Orange Pi RV / VF2 the same image shows only a handful of misses over a whole session, with `STS 0x0` (late, not lost).
+* **Why:** on the boards that work, U-Boot's PCI auto-config enumerated PCIe 0 and set the root port's command register to Memory Space + Bus Master (also visible: root port `line_size 08`, which only U-Boot writes). Haiku's PCI bus manager never sets Memory Space on a bridge on riscv64 (bus enumeration is PowerPC/m68k only), and only adds Bus Master to the parent bridges when a driver enables bus mastering (the Mars log shows "enabled bus-mastering for bridge 0 0:0:0", which never appears on the RV, where it was already on). So on the Mars the root port ran with Memory Space off: inbound DMA (event ring writes) worked, but the MSI memory write to the bridge doorbell (IMSI_ADDR 0x190, decoded through root-port BAR0 at PCI address 0) was not latched. RenkuOS's PLDA driver sets both bits on a cold start (`PldaPCIController::ConfigureJH7110Bridge()`), and Linux enables them through `pci_enable_device()` on the port. Strong circumstantial evidence; the next Mars log decides it.
+* **Fix:** `starfive_pcie` sets Memory Space + Bus Master in the root port command register after setting up the bus numbers and windows, when either is off (status half written as 0, since its bits are RW1C). On firmware-initialised ports it only logs the value. New decisive log lines: "root port command 0x0000 -> 0x0006 ...", "port N: PLIC 56 handler install: No error", "port N: IMASK_LOCAL ... IMSI_ADDR register ...", "port N PLIC 56 interrupt #1..#8 (then #100, #1000, ...): ISTATUS_LOCAL ..., ISTATUS_MSI ...". `src/add-ons/kernel/busses/pci/starfive/StarFivePCIe.{cpp,h}`.
+* **Safety net (xhci, VL805 only):** the fallback poll is now adaptive: after 3 misses in a row with no real event interrupt in between it polls every 4 ms ("polling every 4 ms until one arrives"), and the first real interrupt drops it back to 100 ms ("back to 100 ms fallback polling"). Cost while fast: 250 wake-ups/s, each a ring read plus one PCIe register read (well under 1% of one core). Also a per-second summary "VL805: last 1000 ms: N event interrupts, M missed ..." (first 30 active seconds, then once a minute and only with misses). `src/add-ons/kernel/busses/usb/xhci.{cpp,h}`.
+* **Next Mars log:** expect "root port command 0x0000 -> 0x0006" (or 0x0004 -> 0x0006) for port 0, "PLIC 56 interrupt #1" lines with ISTATUS_LOCAL bit 28 (0x10000000) and a non-zero ISTATUS_MSI, and per-second summaries with event interrupts > 0 and missed 0. If the PLIC 56 lines never appear and "polling every 4 ms" shows up, MSI is still lost (look next at IMSI_ADDR register value and the STG syscon AXI slave settings); input should still feel normal thanks to the 4 ms poll.
+
+### USB gamepad unplugged while open: update thread outlives its data (taken from RenkuOS)
+
+*Pending* (2026-12-14). Seen: none on Beacon yet; RenkuOS fixed it this month. Cause: after the last close, `JoystickProtocolHandler`'s update thread can still be on its way out when a pad is unplugged, and the handler's data is freed under it. Fix: remember the last update thread and wait for it (1 s timeout) before the data goes. File: `src/add-ons/kernel/drivers/input/hid_shared/JoystickProtocolHandler.{cpp,h}`. Source: RenkuOS/Source (MIT, merged 2026-12-13, PR #1000 by atomozero); taken unchanged.
+
+### Unplugging a USB gamepad panics "USB object did not become idle!" (2026-12-14)
+
+*Pending* (built; seen on a Milk-V Mars, 12-14e). Seen: pulling a USB pad (HORIPAD for Switch) out of the VL805 → `PANIC: USB object did not become idle!` from `Pipe::~Pipe()` ← `Device::ClearEndpoints()` ← `XHCI::FreeDevice()` in the usb explore thread. KDL also listed 18 "joystick update" threads, one per game launch.
+Causes:
+1. `Object::WaitForIdle()` (`src/add-ons/kernel/bus_managers/usb/Object.cpp`, also linked into the host-controller drivers) waited only 20 × 100 µs = 2 ms for cancelled transfers to be freed, and tested the retry counter, which panics even when the object went idle on the last try. **Fix taken from RenkuOS (MIT, merged 2026-12-13):** wait up to 2 s and test the reference count.
+2. `JoystickProtocolHandler::_Update()` waited for a report with `B_INFINITE_TIMEOUT`. Many pads only report changes, so after the last close the update thread never re-checked `fUpdateThread` and stayed behind; each open spawned another. Fix (Beacon): wait at most 100 ms (a timeout just loops), and `Open()` waits up to 500 ms for the previous thread to finish before spawning a new one.
+Files: `bus_managers/usb/Object.cpp`, `drivers/input/hid_shared/JoystickProtocolHandler.cpp`. Rebuild `usb`, `usb_hid` and the host drivers (`<usb>xhci` etc.).

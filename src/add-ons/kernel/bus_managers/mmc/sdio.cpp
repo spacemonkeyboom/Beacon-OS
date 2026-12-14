@@ -78,6 +78,9 @@ static const uint8 kBusWidthMask		= 0x03;
 static const uint8 kBusWidth4			= 0x02;
 static const uint8 kAbortRes			= 1 << 3;
 
+// Beacon: CISTPL_MANFID of Realtek SDIO cards (RTL8852BS: 0x024c:0xb852)
+static const uint16 kVendorRealtek		= 0x024c;
+
 // CIS tuples
 static const uint8 kTupleNull			= 0x00;
 static const uint8 kTupleVers1			= 0x15;
@@ -108,7 +111,8 @@ SdioCard::SdioCard(MMCBus* bus)
 	fIrqTrace(kIrqTraceBudget),
 	fPollNoticeShown(false),
 	fSpurious(0),
-	fErrorStreak(0)
+	fErrorStreak(0),
+	fR5IllegalSeen(false)
 {
 	memset(&fInfo, 0, sizeof(fInfo));
 	memset(fCccr, 0, sizeof(fCccr));
@@ -199,6 +203,8 @@ SdioCard::_Direct(bool write, uint8 function, uint32 address, uint8 in,
 		return (response & kR5FunctionNumber) != 0 ? B_BAD_VALUE
 			: B_IO_ERROR;
 	}
+	if ((response & kR5IllegalCommand) != 0)
+		fR5IllegalSeen = true;
 	if ((response & (kR5ComCrcError | kR5IllegalCommand)) != 0) {
 		// These describe the previous command; log only.
 		SDIO_TRACE("CMD52 fn%u %#" B_PRIx32 ": R5 reports %s%s on the "
@@ -460,6 +466,16 @@ SdioCard::_ReadCis(uint8 function, uint32 pointer)
 }
 
 
+/*!	Whether the CMD53 data-line checks may use function 0 on this card
+	(Beacon: not on Realtek cards, see Enumerate()).
+*/
+bool
+SdioCard::_Fn0Cmd53Safe() const
+{
+	return fInfo.vendor != kVendorRealtek;
+}
+
+
 status_t
 SdioCard::_CheckDataLines(const char* when)
 {
@@ -542,6 +558,14 @@ SdioCard::_SetupBus()
 	}
 	fBus->SetBusWidth(4);
 	fCccr[SDIO_CCCR_BUS_INTERFACE] = (width & ~kBusWidthMask) | kBusWidth4;
+	if (!_Fn0Cmd53Safe()) {
+		// See Enumerate(): no function-0 CMD53 on Realtek cards.
+		fInfo.bus_width = 4;
+		SDIO_TRACE("Realtek card: 4-bit set without a function-0 CMD53 "
+			"check; the function driver must verify CMD53\n");
+		return;
+	}
+	fR5IllegalSeen = false;
 	if (_CheckDataLines("4-bit") == B_OK) {
 		fInfo.bus_width = 4;
 		return;
@@ -652,9 +676,21 @@ SdioCard::Enumerate(uint32 ocr)
 		fn0Block = fn0Block == 0 ? 64 : 512;
 	_SetBlockSizeLocked(0, fn0Block);
 
-	if (_CheckDataLines("1-bit, 400 kHz") != B_OK)
-		SDIO_ERROR("CMD53 does not work at 400 kHz, 1 bit; data transfers "
-			"will fail\n");
+	// Beacon (2026-12-11, Milk-V Jupiter RTL8852BS, card 12-11i): never send
+	// CMD53 to function 0 of a Realtek card. Linux's mmc core and Realtek's
+	// own driver read function 0 with CMD52 only. The RTL8852BS answers a
+	// function-0 CMD53 but sends no data, and from then on it ignores every
+	// CMD53 (no response; the next R5 says ILLEGAL_COMMAND) while CMD52
+	// still works, so the firmware download fails. The function driver
+	// proves CMD53 on its own function instead.
+	if (_Fn0Cmd53Safe()) {
+		if (_CheckDataLines("1-bit, 400 kHz") != B_OK)
+			SDIO_ERROR("CMD53 does not work at 400 kHz, 1 bit; data transfers "
+				"will fail\n");
+	} else {
+		SDIO_TRACE("Realtek card: no CMD53 data check on function 0 (it "
+			"breaks CMD53 on this card); the function driver checks CMD53\n");
+	}
 
 	// FBR + per-function CIS
 	for (uint8 function = 1; function <= fFunctionCount; function++) {

@@ -11,6 +11,9 @@ UseHeaders [ FDirName $(HAIKU_TOP) src servers app drawing Painter ] ;
 UseHeaders [ FDirName $(HAIKU_TOP) src servers app drawing Painter drawing_modes ] ;
 UseHeaders [ FDirName $(HAIKU_TOP) src servers app drawing Painter font_support ] ;
 UseBuildFeatureHeaders freetype ;
+# Beacon: OverlayCapture.cpp uses the SoC-neutral video layer ioctl header
+# (headers/private/drivers/video_overlay_ioctl.h, MIT)
+UsePrivateHeaders drivers ;
 
 Includes [ FGristFiles AlphaMask.cpp AlphaMaskCache.cpp DrawingEngine.cpp ]
 	: [ BuildFeatureAttribute freetype : headers ] ;
@@ -31,6 +34,7 @@ StaticLibrary libasdrawing.a :
 	BitmapHWInterface.cpp
 	BBitmapBuffer.cpp
 	HWInterface.cpp
+	OverlayCapture.cpp
 	ParallelRows.cpp
 ;
 

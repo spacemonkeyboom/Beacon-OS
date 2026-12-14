@@ -35,7 +35,8 @@ JoystickProtocolHandler::JoystickProtocolHandler(HIDReport &report)
 	fMaxButton(0),
 	fButtons(NULL),
 	fOpenCount(0),
-	fUpdateThread(-1)
+	fUpdateThread(-1),
+	fLastUpdateThread(-1)
 {
 	mutex_init(&fUpdateLock, "joystick update lock");
 	memset(&fJoystickModuleInfo, 0, sizeof(joystick_module_info));
@@ -119,6 +120,16 @@ JoystickProtocolHandler::JoystickProtocolHandler(HIDReport &report)
 
 JoystickProtocolHandler::~JoystickProtocolHandler()
 {
+	// The update thread can still be on its way out after the last close:
+	// it must be gone before its data is. The device is removed by now, so
+	// waiting for a report returns at once.
+	if (fLastUpdateThread >= 0) {
+		fUpdateThread = -1;
+		status_t result;
+		wait_for_thread_etc(fLastUpdateThread, B_RELATIVE_TIMEOUT, 1000000,
+			&result);
+	}
+
 	free(fCurrentValues.data);
 	free(fAxis);
 	free(fHats);
@@ -190,6 +201,14 @@ JoystickProtocolHandler::Open(uint32 flags, uint32 *cookie)
 	if (fCurrentValues.data == NULL)
 		return B_NO_INIT;
 
+	// Beacon: let a previous update thread finish exiting first (it leaves
+	// within 100 ms of the last close), so threads never pile up.
+	thread_id last = fLastUpdateThread;
+	if (fUpdateThread < 0 && last >= 0) {
+		status_t exitValue;
+		wait_for_thread_etc(last, B_RELATIVE_TIMEOUT, 500000, &exitValue);
+	}
+
 	status_t result = mutex_lock(&fUpdateLock);
 	if (result != B_OK)
 		return result;
@@ -200,8 +219,10 @@ JoystickProtocolHandler::Open(uint32 flags, uint32 *cookie)
 
 		if (fUpdateThread < 0)
 			result = fUpdateThread;
-		else
+		else {
+			fLastUpdateThread = fUpdateThread;
 			resume_thread(fUpdateThread);
+		}
 	}
 
 	if (result == B_OK)
@@ -285,6 +306,8 @@ JoystickProtocolHandler::Control(uint32 *cookie, uint32 op, void *buffer,
 			if (!IS_USER_ADDRESS(buffer)
 				|| user_memcpy(&fJoystickModuleInfo, buffer,
 					sizeof(joystick_module_info)) != B_OK) {
+				mutex_unlock(&fUpdateLock);
+					// Beacon 2026-12-14: this error path left the lock held
 				return B_BAD_ADDRESS;
 			}
 
@@ -349,7 +372,13 @@ JoystickProtocolHandler::_UpdateThread(void *data)
 status_t
 JoystickProtocolHandler::_Update()
 {
-	status_t result = fReport.WaitForReport(B_INFINITE_TIMEOUT);
+	// Beacon: wait at most 100 ms, so that the update thread notices a close
+	// (fUpdateThread reset) even when the pad sends no reports, as many pads
+	// only report changes. With an infinite wait every game launch left one
+	// "joystick update" thread behind (18 seen on a Milk-V Mars, 2026-12-14).
+	status_t result = fReport.WaitForReport(100000);
+	if (result == B_TIMED_OUT)
+		return B_OK;
 	if (result != B_OK) {
 		if (fReport.Device()->IsRemoved()) {
 			TRACE("device has been removed\n");

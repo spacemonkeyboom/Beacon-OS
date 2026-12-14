@@ -26,6 +26,7 @@
 #include "RenderingBuffer.h"
 
 #include "drawing_support.h"
+#include "OverlayCapture.h"
 
 
 #if DEBUG
@@ -1372,7 +1373,8 @@ DrawingEngine::DumpToBitmap()
 
 
 status_t
-DrawingEngine::ReadBitmap(ServerBitmap* bitmap, bool drawCursor, BRect bounds)
+DrawingEngine::ReadBitmap(ServerBitmap* bitmap, bool drawCursor, BRect bounds,
+	bool frontBufferOnly)
 {
 	ASSERT_EXCLUSIVE_LOCKED();
 
@@ -1384,10 +1386,30 @@ DrawingEngine::ReadBitmap(ServerBitmap* bitmap, bool drawCursor, BRect bounds)
 	bounds = bounds & clip;
 	AutoFloatingOverlaysHider _(fGraphicsCard, bounds);
 
-	status_t result = bitmap->ImportBits(buffer->Bits(), buffer->BitsLength(),
-		buffer->BytesPerRow(), buffer->ColorSpace(),
+	// Beacon: the front buffer may be mapped uncached (JH7110), where
+	// reading it is very slow. With 32-bit modes the back buffer holds the
+	// same bytes (_CopyToFront() copies them unchanged) minus the floating
+	// overlays, which are hidden here anyway; only direct windows and
+	// BWindowScreen write the front buffer alone, and the caller tells.
+	RenderingBuffer* source = buffer;
+	RenderingBuffer* back = fGraphicsCard->BackBuffer();
+	color_space frontSpace = buffer->ColorSpace();
+	if (!frontBufferOnly && fGraphicsCard->IsDoubleBuffered() && back != NULL
+		&& (frontSpace == B_RGB32 || frontSpace == B_RGBA32)
+		&& back->Width() == buffer->Width()
+		&& back->Height() == buffer->Height()) {
+		source = back;
+	}
+
+	status_t result = bitmap->ImportBits(source->Bits(), source->BitsLength(),
+		source->BytesPerRow(), frontSpace,
 		bounds.LeftTop(), BPoint(0, 0),
 		bounds.IntegerWidth() + 1, bounds.IntegerHeight() + 1);
+
+	// Beacon: mix in a display-controller overlay plane (DC8200 video or
+	// fullscreen GL scan-out), which the frame buffer never contains.
+	if (result == B_OK)
+		composite_hardware_overlay(bitmap, bounds);
 
 	if (drawCursor) {
 		ServerCursorReference cursorRef = fGraphicsCard->Cursor();

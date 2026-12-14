@@ -23,12 +23,62 @@
 
 #include "xhci.h"
 
+#if defined(__riscv)
+#include <arch/riscv64/arch_memory_attr.h>
+#include <arch/riscv64/beacon_k1_diag.h>
+#endif
+
 // Beacon diagnostics/experiments for the VIA VL805 (see PROGRESS.md 2026-11-20)
 #define BEACON_FS_ESIT 1
 #define BEACON_XHCI_DIAG 1
 
 
 #define CALLED(x...)	TRACE_MODULE("CALLED %s\n", __PRETTY_FUNCTION__)
+
+
+// Beacon K1 M2: "K1: usb: ..." trace lines and non-coherent DMA upkeep for
+// physical (scatter/gather) transfers. Both only act on the SpacemiT K1
+// (loader socId / dmaNonCoherent); other SoCs and architectures are
+// unchanged.
+#if defined(__riscv)
+static inline bool
+k1_trace()
+{
+	// M9: bring-up lines only with BEACON_K1_DIAG_TRACE or beacon_trace.
+	return BEACON_K1_TRACE_ON() && riscv_soc_is_k1();
+}
+
+static inline bool
+riscv_soc_is_k1_port_log()
+{
+	return riscv_soc_is_k1();
+}
+
+static inline bool
+dma_non_coherent()
+{
+	return riscv_dma_non_coherent();
+}
+#	define K1_TRACE(x...) \
+	do { if (k1_trace()) dprintf("K1: usb: " x); } while (false)
+
+//! Write back + invalidate the CPU caches over a transfer's physical vectors.
+static void
+dma_flush_physical_vectors(const generic_io_vec* vecs, size_t count)
+{
+	if (!riscv_dma_non_coherent())
+		return;
+	for (size_t i = 0; i < count; i++)
+		riscv_cache_flush_physical_range(vecs[i].base, vecs[i].length);
+}
+#else
+static inline bool k1_trace() { return false; }
+static inline bool riscv_soc_is_k1_port_log() { return false; }
+static inline bool dma_non_coherent() { return false; }
+#	define K1_TRACE(x...) do { } while (false)
+static inline void
+dma_flush_physical_vectors(const generic_io_vec*, size_t) {}
+#endif
 
 
 #define USB_MODULE_NAME	"xhci"
@@ -592,6 +642,7 @@ XHCI::XHCI(pci_info* info, pci_device_module_info* pci, pci_device* device,
 	// kernel works around). Our own implementation; see _VL805TTWait().
 	fVL805 = false;
 	fVL805HubTT = false;
+	fVL805Interrupts = 0;
 	if (fPCIInfo != NULL
 		&& fPCIInfo->vendor_id == 0x1106 && fPCIInfo->device_id == 0x3483) {
 		fVL805 = true;
@@ -809,6 +860,25 @@ XHCI::Start()
 		portFound += count;
 	}
 
+	if (k1_trace()) {
+		uint32 usb3Ports = 0;
+		for (uint32 i = 0; i < fPortCount && i < XHCI_MAX_PORTS; i++) {
+			if (fPortSpeeds[i] == USB_SPEED_SUPERSPEED)
+				usb3Ports++;
+		}
+		K1_TRACE("xhci version %#06" B_PRIx32 ", %u root ports (%" B_PRIu32
+			" USB 3, %" B_PRIu32 " USB 2), %u slots, page size reg %#"
+			B_PRIx32 "\n",
+			HCI_VERSION(ReadCapReg32(XHCI_HCI_VERSION)), fPortCount, usb3Ports,
+			(uint32)fPortCount - usb3Ports, fSlotCount,
+			ReadOpReg(XHCI_PAGESIZE));
+		for (uint32 i = 0; i < fPortCount && i < XHCI_MAX_PORTS; i++) {
+			K1_TRACE("root port %" B_PRIu32 " (%s): PORTSC %#010" B_PRIx32
+				"\n", i, fPortSpeeds[i] == USB_SPEED_SUPERSPEED
+					? "USB 3" : "USB 2", ReadOpReg(XHCI_PORTSC(i)));
+		}
+	}
+
 	uint32 params2 = ReadCapReg32(XHCI_HCSPARAMS2);
 	fScratchpadCount = HCS_MAX_SC_BUFFERS(params2);
 	if (fScratchpadCount > XHCI_MAX_SCRATCHPADS) {
@@ -955,6 +1025,9 @@ XHCI::Start()
 	fRootHub->RegisterNode(Node());
 
 	TRACE_ALWAYS("successfully started the controller\n");
+	K1_TRACE("xhci started: usbcmd %#010" B_PRIx32 ", usbsts %#010" B_PRIx32
+		", irq %" B_PRIu32 "\n", ReadOpReg(XHCI_CMD), ReadOpReg(XHCI_STS),
+		(uint32)fIRQ);
 
 #ifdef TRACE_USB
 	TRACE("No-Op test...\n");
@@ -1294,6 +1367,11 @@ XHCI::SubmitNormalRequest(Transfer* transfer)
 		WriteDescriptor(td, transfer->Vector(),
 			transfer->VectorCount(), transfer->IsPhysical());
 	}
+
+	// Beacon K1 M2: the controller reads/writes these buffers directly;
+	// on non-coherent SoCs no dirty or stale line may cover them.
+	if (transfer->IsPhysical())
+		dma_flush_physical_vectors(transfer->Vector(), transfer->VectorCount());
 
 	td->transfer = transfer;
 	status = _LinkDescriptorForPipe(td, endpoint);
@@ -2062,6 +2140,17 @@ XHCI::AllocateDevice(Hub* parent, int8 hubAddress, uint8 hubPort, usb_speed spee
 
 	deviceObject->RegisterNode();
 
+	K1_TRACE("device enumerated: %04x:%04x class %u, %s speed, slot %u, "
+		"address %u, hub address %d port %u, depth %d%s\n",
+		deviceDescriptor.vendor_id, deviceDescriptor.product_id,
+		deviceDescriptor.device_class,
+		speed == USB_SPEED_LOWSPEED ? "low"
+			: speed == USB_SPEED_FULLSPEED ? "full"
+			: speed == USB_SPEED_HIGHSPEED ? "high" : "super",
+		slot, device->address + 1, hubAddress, hubPort,
+		parent->Depth() + 1,
+		deviceDescriptor.device_class == 0x09 ? " (hub)" : "");
+
 	TRACE("AllocateDevice() port %d slot %d\n", hubPort, slot);
 	return deviceObject;
 }
@@ -2783,6 +2872,21 @@ XHCI::GetPortStatus(uint8 index, usb_port_status* status)
 	status->status = status->change = 0;
 	uint32 portStatus = ReadOpReg(XHCI_PORTSC(index));
 	TRACE("port %" B_PRId8 " status=0x%08" B_PRIx32 "\n", index, portStatus);
+	// 0.7.1b: on the K1 the first 12 root port changes always print (one
+	// line each, so a log shows whether devices appear); more with
+	// beacon_trace.
+	if (riscv_soc_is_k1_port_log()
+		&& (portStatus & (PS_CSC | PS_PEC | PS_PRC | PS_OCC)) != 0) {
+		static int32 sK1PortTraces = 0;
+		if (atomic_add(&sK1PortTraces, 1) < (k1_trace() ? 40 : 12)) {
+			dprintf("K1: usb: root port %u: PORTSC %#010" B_PRIx32 " (%sconnected, "
+				"%s, speed id %" B_PRIu32 ", link state %" B_PRIu32 ")\n",
+				index, portStatus, (portStatus & PS_CCS) != 0 ? "" : "not ",
+				(portStatus & PS_PED) != 0 ? "enabled" : "disabled",
+				(uint32)PS_SPEED_GET(portStatus),
+				(uint32)((portStatus & PS_PLS_MASK) >> 5));
+		}
+	}
 
 	// build the status
 	switch (PS_SPEED_GET(portStatus)) {
@@ -2998,6 +3102,8 @@ XHCI::Interrupt()
 	}
 
 	TRACE("Event Interrupt\n");
+	if (fVL805)
+		atomic_add(&fVL805Interrupts, 1);
 	release_sem_etc(fEventSem, 1, B_DO_NOT_RESCHEDULE);
 	return B_INVOKE_SCHEDULER;
 }
@@ -3576,13 +3682,48 @@ void
 XHCI::CompleteEvents()
 {
 	int32 missed = 0;
+	// Beacon MARS-IRQ: adaptive fallback. After 3 misses in a row with no
+	// event interrupt in between, interrupts are taken to be dead and the
+	// ring is polled every 4 ms (input then lags by at most 4 ms instead of
+	// 100 ms). The first real interrupt drops back to 100 ms. Cost while
+	// fast: 250 wake-ups/s, each one cached ring read + one PCIe IMAN read.
+	int32 missedInARow = 0;
+	bool fastPolling = false;
+	// per-second summary (first 30 seconds with activity, then 1/min)
+	bigtime_t summaryStart = system_time();
+	int32 summaryMissed = 0;
+	int32 summaryIrqBase = fVL805Interrupts;
+	int32 summaryLines = 0;
+	int32 lastIrqSeen = fVL805Interrupts;
 	while (!fStopThreads) {
 		// Beacon: on the VIA VL805 behind the StarFive PCIe bridge, event
 		// interrupts can stop arriving; then every device on the bus stalls
 		// (stuck keys, dead mouse, hub timeouts). Wake up every 100 ms and
 		// look at the event ring ourselves when no interrupt came.
 		status_t acquired = acquire_sem_etc(fEventSem, 1, B_RELATIVE_TIMEOUT,
-			fVL805 ? 100000 : B_INFINITE_TIMEOUT);
+			fVL805 ? (fastPolling ? 4000 : 100000) : B_INFINITE_TIMEOUT);
+
+		if (fVL805) {
+			bigtime_t now = system_time();
+			bigtime_t period = summaryLines < 30 ? 1000000 : 60000000;
+			if (now - summaryStart >= period) {
+				int32 irqs = fVL805Interrupts - summaryIrqBase;
+				if (summaryMissed > 0 || summaryLines < 30) {
+					if (summaryMissed > 0 || irqs > 0) {
+						TRACE_ALWAYS("VL805: last %" B_PRId64 " ms: %" B_PRId32
+							" event interrupts, %" B_PRId32 " missed (total "
+							"missed %" B_PRId32 "), polling every %d ms\n",
+							(now - summaryStart) / 1000, irqs, summaryMissed,
+							missed, fastPolling ? 4 : 100);
+						summaryLines++;
+					}
+				}
+				summaryStart = now;
+				summaryMissed = 0;
+				summaryIrqBase += irqs;
+			}
+		}
+
 		if (acquired == B_TIMED_OUT) {
 			uint32 flags = B_LENDIAN_TO_HOST_INT32(fEventRing[fEventIdx].flags);
 			uint8 cycle = (flags & TRB_3_CYCLE_BIT) != 0 ? 1 : 0;
@@ -3597,6 +3738,14 @@ XHCI::CompleteEvents()
 					cycle == fEventCcs ? "pending" : "empty");
 			}
 			missed++;
+			summaryMissed++;
+			if (++missedInARow >= 3 && !fastPolling) {
+				fastPolling = true;
+				TRACE_ALWAYS("VL805: %" B_PRId32 " missed event interrupts in "
+					"a row (%" B_PRId32 " interrupts so far): polling every "
+					"4 ms until one arrives\n", missedInARow,
+					fVL805Interrupts);
+			}
 			// Acknowledge like Interrupt() would, so the controller can
 			// signal again, then process what is there.
 			WriteOpReg(XHCI_STS, ReadOpReg(XHCI_STS) & STS_EINT);
@@ -3606,6 +3755,19 @@ XHCI::CompleteEvents()
 		}
 		if (acquired < B_OK)
 			continue;
+
+		// Only a real event interrupt (not another release of the
+		// semaphore) proves that interrupts work again.
+		if (fVL805 && fVL805Interrupts != lastIrqSeen) {
+			lastIrqSeen = fVL805Interrupts;
+			missedInARow = 0;
+			if (fastPolling) {
+				fastPolling = false;
+				TRACE_ALWAYS("VL805: event interrupt arrived (%" B_PRId32
+					" so far): back to 100 ms fallback polling\n",
+					fVL805Interrupts);
+			}
+		}
 
 		// eat up sems that have been released by multiple interrupts
 		int32 semCount = 0;
@@ -3642,6 +3804,11 @@ XHCI::ProcessEvents()
 		uint8 k = (temp & TRB_3_CYCLE_BIT) ? 1 : 0;
 		if (j != k)
 			break;
+
+		// Beacon K1 M2: the event ring is non-cacheable (weakly ordered)
+		// memory there; read the rest of the TRB only after its cycle bit.
+		if (dma_non_coherent())
+			memory_read_barrier();
 
 		switch (event) {
 			case TRB_TYPE_COMMAND_COMPLETION:
@@ -3725,6 +3892,13 @@ XHCI::FinishTransfers()
 					actualLength = transfer->FragmentLength() - td->trb_left;
 				TRACE("transfer not successful, actualLength=%" B_PRIuSIZE "\n",
 					actualLength);
+			}
+
+			// Beacon K1 M2: drop lines a speculative fill may have brought
+			// in while the controller was writing (non-coherent SoCs only).
+			if (directionIn && actualLength > 0 && transfer->IsPhysical()) {
+				dma_flush_physical_vectors(transfer->Vector(),
+					transfer->VectorCount());
 			}
 
 			if (directionIn && actualLength > 0 && !transfer->IsPhysical()) {

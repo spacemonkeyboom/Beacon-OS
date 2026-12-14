@@ -18,6 +18,10 @@
 #include <arch/debug.h>
 #include <util/AutoLock.h>
 #include <platform/sbi/sbi_syscalls.h>
+#include <arch/riscv64/beacon_k1_timer.h>
+#include <arch/riscv64/beacon_k1_diag.h>
+#define K1_PLIC_TRACE(x...) \
+	do { if (BEACON_K1_TRACE_ON()) dprintf(x); } while (false)
 #include <Htif.h>
 #include <Plic.h>
 #include <Clint.h>
@@ -69,6 +73,75 @@ extern uint32 gPlatform;
 
 
 static uint32 sPlicContexts[SMP_MAX_CPUS];
+
+// Beacon (K1 M1d): SpacemiT K1 only. The firmware (vendor U-Boot/OpenSBI)
+// may leave PLIC sources enabled with a non-zero priority; Haiku only ever
+// touched sources it installed handlers for. On the K1 the kernel clears all
+// firmware-left enables/priorities at init, remembers which sources it
+// enabled itself, and masks (with a trace line) any claimed source it did
+// not enable. Other boards (JH7110) behave exactly as before.
+static bool sPlicK1 = false;
+static const uint32 kK1PlicSources = 160;	// vendor DT riscv,ndev = <159>
+static uint32 sPlicK1Enabled[kK1PlicSources / 32];
+static int32 sPlicK1Masked = 0;
+
+
+static void
+plic_k1_mask_unexpected(uint32 irq, uint32 context)
+{
+	// Called from the external interrupt handler for a claimed source the
+	// kernel never enabled: mask it everywhere so it cannot storm.
+	gPlicRegs->priority[irq] = 0;
+	for (int32 i = 0; i < smp_get_num_cpus(); i++) {
+		gPlicRegs->enable[sPlicContexts[i]][irq / 32]
+			&= ~(1u << (irq % 32));
+	}
+	if (atomic_add(&sPlicK1Masked, 1) < 32) {
+		dprintf("K1: plic: claimed source %" B_PRIu32 " (context %" B_PRIu32
+			") had no kernel enable: masked\n", irq, context);
+	}
+}
+
+
+static void
+plic_k1_clear_firmware_state(kernel_args* args)
+{
+	uint32 words = kK1PlicSources / 32;
+	for (uint32 cpu = 0; cpu < args->num_cpus; cpu++) {
+		uint32 sContext = sPlicContexts[cpu];
+		// Context layout on the K1: 2*hart = M-mode, 2*hart+1 = S-mode
+		// (interrupts-extended <&cpuN_intc 11 &cpuN_intc 9>). M-mode
+		// enables are only reported (priorities are global, see below).
+		for (uint32 w = 0; w < words; w++) {
+			uint32 sBits = gPlicRegs->enable[sContext][w];
+			uint32 mBits = (sContext & 1) != 0
+				? gPlicRegs->enable[sContext - 1][w] : 0;
+			if (sBits != 0 || mBits != 0) {
+				K1_PLIC_TRACE("K1: plic: firmware enables cpu %" B_PRIu32 " word %"
+					B_PRIu32 " (sources %" B_PRIu32 "-%" B_PRIu32 "): S ctx %"
+					B_PRIu32 " %#" B_PRIx32 ", M ctx %#" B_PRIx32 "\n", cpu, w,
+					w * 32, w * 32 + 31, sContext, sBits, mBits);
+			}
+			gPlicRegs->enable[sContext][w] = 0;
+		}
+		K1_PLIC_TRACE("K1: plic: cpu %" B_PRIu32 " S ctx %" B_PRIu32 " threshold "
+			"was %" B_PRIu32 "\n", cpu, sContext,
+			gPlicRegs->contexts[sContext].priorityThreshold);
+	}
+
+	int32 nonZero = 0;
+	for (uint32 irq = 1; irq < kK1PlicSources; irq++) {
+		uint32 priority = gPlicRegs->priority[irq];
+		if (priority != 0) {
+			nonZero++;
+			K1_PLIC_TRACE("K1: plic: firmware priority source %" B_PRIu32 " = %"
+				B_PRIu32 " -> 0\n", irq, priority);
+			gPlicRegs->priority[irq] = 0;
+		}
+	}
+	dprintf("K1: plic: %" B_PRId32 " firmware priorities cleared, all S "
+		"enables cleared; unexpected sources get masked\n", nonZero);
+}
 
 
 //#pragma mark -
@@ -306,13 +379,16 @@ STrap(iframe* frame)
 		case causeInterrupt + sSoftInt: {
 			ClearBitsSip(1 << sSoftInt);
 			// dprintf("sSoftInt(%" B_PRId32 ")\n", smp_get_current_cpu());
+			beacon_k1_note_ipi(smp_get_current_cpu());	// Beacon: K1 trace
 			smp_intercpu_interrupt_handler(smp_get_current_cpu());
 			AfterInterrupt();
 			return;
 		}
 		case causeInterrupt + sTimerInt: {
 			ClearBitsSie(1 << sTimerInt);
-			if (gPlatform == kPlatformSbi)
+			// Beacon: on the K1 disarm with the path arch_timer.cpp chose.
+			if (!beacon_k1_timer_irq_ack(smp_get_current_cpu())
+				&& gPlatform == kPlatformSbi)
 				sbi_set_timer(UINT64_MAX);
 
 			// dprintf("sTimerInt(%" B_PRId32 ")\n", smp_get_current_cpu());
@@ -322,7 +398,14 @@ STrap(iframe* frame)
 		}
 		case causeInterrupt + sExternInt: {
 			uint64 irq = gPlicRegs->contexts[sPlicContexts[smp_get_current_cpu()]].claimAndComplete;
-			io_interrupt_handler(irq, B_LEVEL_TRIGGERED);
+			if (sPlicK1 && irq != 0 && (irq >= kK1PlicSources
+					|| (sPlicK1Enabled[irq / 32] & (1u << (irq % 32))) == 0)) {
+				if (irq < kK1PlicSources) {
+					plic_k1_mask_unexpected((uint32)irq,
+						sPlicContexts[smp_get_current_cpu()]);
+				}
+			} else
+				io_interrupt_handler(irq, B_LEVEL_TRIGGERED);
 			gPlicRegs->contexts[sPlicContexts[smp_get_current_cpu()]].claimAndComplete = irq;
 			AfterInterrupt();
 			return;
@@ -378,6 +461,10 @@ arch_int_init(kernel_args* args)
 	// of 128; the JH7110 has 136 and its PCIe/USB/MMC IRQs sit above 128.
 	reserve_io_interrupt_vectors(1024, 0, INTERRUPT_TYPE_IRQ);
 
+	sPlicK1 = args->arch_args.socId == kRiscvSocK1;
+	if (sPlicK1)
+		plic_k1_clear_firmware_state(args);
+
 	for (uint32 i = 0; i < args->num_cpus; i++)
 		gPlicRegs->contexts[sPlicContexts[i]].priorityThreshold = 0;
 
@@ -410,6 +497,8 @@ void
 arch_int_enable_io_interrupt(int32 irq)
 {
 	dprintf("arch_int_enable_io_interrupt(%" B_PRId32 ")\n", irq);
+	if (sPlicK1 && irq > 0 && irq < (int32)kK1PlicSources)
+		atomic_or((int32*)&sPlicK1Enabled[irq / 32], 1 << (irq % 32));
 	gPlicRegs->priority[irq] = 1;
 	gPlicRegs->enable[sPlicContexts[0]][irq / 32] |= 1 << (irq % 32);
 }
@@ -421,6 +510,8 @@ arch_int_disable_io_interrupt(int32 irq)
 	dprintf("arch_int_disable_io_interrupt(%" B_PRId32 ")\n", irq);
 	gPlicRegs->priority[irq] = 0;
 	gPlicRegs->enable[sPlicContexts[0]][irq / 32] &= ~(1 << (irq % 32));
+	if (sPlicK1 && irq > 0 && irq < (int32)kK1PlicSources)
+		atomic_and((int32*)&sPlicK1Enabled[irq / 32], ~(1 << (irq % 32)));
 }
 
 

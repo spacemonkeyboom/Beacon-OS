@@ -1,0 +1,18 @@
+name			k1x_vpu_firmware
+version			2.2-1
+architecture	any
+summary			"Firmware for the SpacemiT K1 video codec (Linlon v52_v76 VPU)"
+description		"The 16 Arm China Linlon v52_v76 (revision 80, patch 2) video decoder and encoder firmware files used by the linlon_k1 driver on SpacemiT K1 boards (Orange Pi RV2, Milk-V Jupiter): H.264, HEVC, VP8, VP9, MPEG-2, MPEG-4, VC-1, RealVideo, AVS, AVS2 and JPEG decoding; H.264, HEVC, VP8, VP9 and JPEG encoding. BSD-3-Clause binaries from SpacemiT, redistributed unmodified; see data/firmware/linlon-v52_v76-80-2/LICENSE.k1x-vpu and PROVENANCE."
+
+packager		"The Beacon build system"
+vendor			"Beacon"
+
+copyrights		"2024 SpacemiT"
+licenses		"BSD (3-clause)"
+
+provides {
+	k1x_vpu_firmware=2.2
+}
+
+requires {
+}

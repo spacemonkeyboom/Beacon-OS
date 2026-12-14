@@ -1,0 +1,37 @@
+--- /home/nelahi/beacon/vulkan/notes/pvr_physical_device.c.pre-k1-gate	2026-12-10 18:57:13.455814780 -0500
++++ /home/nelahi/beacon/vulkan/src/mesa-26.2.8-wsi_v5/src/imagination/vulkan/pvr_physical_device.c	2026-12-10 18:57:13.467814587 -0500
+@@ -1195,20 +1195,26 @@
+       goto err_pvr_winsys_destroy;
+ 
+ #if DETECT_OS_HAIKU
+-   /* Beacon: Mesa does not call this conformant; Beacon ships it as the
+-    * system Vulkan driver on the JH7110 (BXE-4-32, BVNC 36.50.54.182), so
+-    * applications and zink find it without PVR_I_WANT_A_BROKEN_VULKAN_DRIVER.
+-    * Other unconformant cores still need the variable. One info line per
+-    * process (MESA_VK_IGNORE_CONFORMANCE_WARNING=1 silences it).
++   /* Beacon: Mesa does not call these conformant; Beacon ships pvr as the
++    * system Vulkan driver on the StarFive JH7110 (BXE-4-32, BVNC
++    * 36.50.54.182) and the SpacemiT K1 (BXE-2-32, BVNC 36.29.52.182;
++    * Orange Pi RV2, Milk-V Jupiter), so applications and zink find it
++    * without PVR_I_WANT_A_BROKEN_VULKAN_DRIVER. Other unconformant cores
++    * still need the variable. One info line per process
++    * (MESA_VK_IGNORE_CONFORMANCE_WARNING=1 silences it).
+     */
+-   if (pvr_get_packed_bvnc(&pdevice->dev_info) == PVR_BVNC_PACK(36, 50, 54, 182)) {
++   const uint64_t beacon_bvnc = pvr_get_packed_bvnc(&pdevice->dev_info);
++   if (beacon_bvnc == PVR_BVNC_PACK(36, 50, 54, 182) ||
++       beacon_bvnc == PVR_BVNC_PACK(36, 29, 52, 182)) {
+       static bool beacon_info_printed = false;
+       if (!beacon_info_printed &&
+           !debug_get_bool_option("MESA_VK_IGNORE_CONFORMANCE_WARNING", false)) {
+          beacon_info_printed = true;
+-         fprintf(stderr, "INFO: powervr: %s (JH7110) is Beacon's system Vulkan "
++         fprintf(stderr, "INFO: powervr: %s (%s) is Beacon's system Vulkan "
+                          "driver; Mesa does not list it as conformant.\n",
+-                 pdevice->dev_info.ident.public_name);
++                 pdevice->dev_info.ident.public_name,
++                 beacon_bvnc == PVR_BVNC_PACK(36, 29, 52, 182) ? "K1"
++                                                               : "JH7110");
+       }
+    } else
+ #endif

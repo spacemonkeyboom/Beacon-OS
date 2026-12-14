@@ -20,6 +20,11 @@
 #include <stdio.h>
 #include <string.h>
 
+#if defined(__riscv)
+#include <arch/riscv64/arch_memory_attr.h>
+#include <arch/riscv64/beacon_k1_diag.h>
+#endif
+
 
 struct device_cookie {
 	ProtocolHandler*	handler;
@@ -169,6 +174,17 @@ usb_hid_device_added(usb_device device, void **cookie)
 
 					gDeviceList->AddDevice(handler->PublishPath(), handler);
 					devicesFound = true;
+#if defined(__riscv)
+					// Beacon K1 M2: one line per HID device (SpacemiT K1
+					// only; 0.7.1b: always, so a log shows USB input)
+					if (riscv_soc_is_k1()) {
+						dprintf("K1: usb: HID attached: %04x:%04x handler %"
+							B_PRIu32 " -> /dev/%s\n",
+							deviceDescriptor->vendor_id,
+							deviceDescriptor->product_id, i,
+							handler->PublishPath());
+					}
+#endif
 				}
 			} else
 				delete hidDevice;

@@ -1,0 +1,38 @@
+SubDir HAIKU_TOP src add-ons kernel drivers network wlan rtw89 ;
+
+# Beacon: Realtek RTL8852BS (802.11ax) Wi-Fi on SDIO (Milk-V Jupiter),
+# milestone 1 (probe: chip id, power on, e-fuse MAC, firmware file).
+# Register sequences from Realtek's rtl8852bs vendor driver (GPL-2.0) and
+# Linux rtw89 (GPL-2.0 OR BSD-3-Clause). See README.md and THIRD_PARTY.md.
+#
+# No firmware in the tree: the driver loads linux-firmware's
+# rtw89/rtw8852b_fw-1.bin from /boot/system/non-packaged/data/firmware/rtw89/.
+
+UseHeaders [ FDirName $(HAIKU_TOP) src libs compat openbsd_network compat ] : true ;
+UseHeaders [ FDirName $(HAIKU_TOP) src libs compat openbsd_wlan ] : true ;
+UseHeaders [ FDirName $(HAIKU_TOP) src libs compat freebsd_network compat ] : true ;
+UsePrivateHeaders net system drivers ;
+UsePrivateKernelHeaders ;
+
+SubDirCcFlags [ FDefines _KERNEL=1 _XOPEN_SOURCE ]
+	-Wno-unused -Wno-sign-compare ;
+
+UseHeaders [ FDirName $(SUBDIR) ] : true ;
+# the shared OpenBSD sdmmc shim (dev/sdmmc/sdmmcvar.h, sdmmc_io_haiku.c)
+UseHeaders [ FDirName $(SUBDIR) $(DOTDOT) broadcomfullmac ] : true ;
+SEARCH_SOURCE += [ FDirName $(SUBDIR) $(DOTDOT) broadcomfullmac dev sdmmc ] ;
+
+KernelAddon rtw89 :
+	if_rtw89_sdio.c
+	rtw89_mac_ax.c
+	rtw89_phy_ax.c
+	rtw89_txpwr_tbl_ax.c
+	rtw89_tx_ax.c
+	rtw89_join_ax.c
+	rtw_sdmmc_io.c
+	glue.c
+	:
+	openbsd_wlan.a
+	freebsd_sdio.a
+	libfreebsd_network.a
+	;

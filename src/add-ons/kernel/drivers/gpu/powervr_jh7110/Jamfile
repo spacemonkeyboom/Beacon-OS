@@ -18,6 +18,7 @@ local libFDTSources =
 KernelAddon powervr_jh7110 :
 	driver.cpp
 	PowerVRDevice.cpp
+	PowerVRDeviceK1.cpp		# Beacon K1 M7 (SpacemiT K1 glue, MIT)
 
 	# Rogue firmware interface, GPU MMU and contexts, ported from Linux'
 	# drm/imagination (GPL-2.0-only OR MIT, used under MIT)
