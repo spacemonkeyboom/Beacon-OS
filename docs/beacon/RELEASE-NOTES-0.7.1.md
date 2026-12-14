@@ -18,10 +18,15 @@ at 1.6 GHz).
 
 ## In short
 
-* **Two new boards: Orange Pi RV2 and Milk-V Jupiter.** Both boot straight
-  from the card: the card carries SpacemiT's SD boot chain (from Milk-V's
-  Bianbu 2.1.1), which the K1 runs before its own flash. Nothing on the board
-  is changed, and nothing on the card writes the board's SPI flash.
+* **Three new boards: Milk-V Mars, Orange Pi RV2 and Milk-V Jupiter.**
+  * **Milk-V Mars** (JH7110) boots the card from its factory firmware, with
+    USB keyboard, mouse and game pad, Ethernet, HDMI audio, the PowerVR GPU,
+    YouTube in Netfarer, restart and power-off (see "Milk-V Mars" below).
+  * **Orange Pi RV2 and Milk-V Jupiter** (SpacemiT K1) boot straight from the
+    card: the card carries SpacemiT's SD boot chain (from Milk-V's Bianbu
+    2.1.1), which the K1 runs before its own flash.
+  * Nothing on any board is changed, and nothing on the card writes a
+    board's SPI flash.
 * **On both K1 boards:** HDMI desktop at 1080p60, the PowerVR BXE-2-32 GPU with
   **Vulkan**, **hardware video decoding** (the K1 VPU) with the display's
   hardware video layer, **HDMI audio**, Ethernet, restart and power-off, all
